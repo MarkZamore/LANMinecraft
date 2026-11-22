@@ -47,8 +47,8 @@
       FullyQualifiedName=Minecraft.Tests.IdentityAdapterLanTransportGuardTests.NativeInitRedirectGuard_RequiresExactLengthAndPinnedBytes|
       FullyQualifiedName=Minecraft.Tests.IdentityAdapterLanTransportGuardTests.NativeInitRedirectGuard_RejectsMissingTransport|
       FullyQualifiedName=Minecraft.Tests.IdentityAdapterNamedRuntimeTests.NativeTargets_UseOnlyExactNeoForgePatchedClient|
-      FullyQualifiedName=Minecraft.Tests.IdentityAdapterChunkPacingTests.BackpressureUsesTheMappedGameConnection_OnlyWhenTheWholeChainExists|
-      FullyQualifiedName=Minecraft.Tests.IdentityAdapterChunkPacingTests.UnwritableNetworkPausesAndResumesHeldChunks_WithoutChangingNativeViewOrFallbacks|
+      FullyQualifiedName=Minecraft.Tests.IdentityAdapterChunkPacingTests.Forge1201_UsesNativeChunkDeliveryWithPerPlayerDistance|
+      FullyQualifiedName=Minecraft.Tests.IdentityAdapterChunkPacingTests.NativeDelivery_HandsOverEveryOfferedChunkWithoutALauncherQueue|
       FullyQualifiedName=Minecraft.Tests.WindowTitleAdapterTests.Native_title_producer_keeps_only_pack_name_across_simulated_lifecycle_without_changing_connections|
       FullyQualifiedName=Minecraft.Tests.WindowTitleMappingServiceTests.Forge1201_PrefersExactPatchedLoaderClientOverSrgIntermediate|
       FullyQualifiedName=Minecraft.Tests.WindowTitleMappingServiceTests.OlderNeoForge_UsesExactPatchedLoaderClient|

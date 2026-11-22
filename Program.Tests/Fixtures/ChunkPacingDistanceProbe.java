@@ -25,16 +25,22 @@ public final class ChunkPacingDistanceProbe {
         byte[] changed = new PortablePerPlayerChunksTransformer().transform(null, null, TARGET, null, null, original);
         check(changed != null, "Native field consumer was not transformed");
         var node = new ClassNode(); new ClassReader(changed).accept(node, 0);
-        int nativeReads = 0, passThroughCalls = 0, unrelatedCalls = 0;
+        int nativeReads = 0, passThroughCalls = 0, unrelatedCalls = 0, rangeFilterCalls = 0;
         for (MethodNode method : node.methods) for (AbstractInsnNode instruction : method.instructions) {
             if (method.name.equals("distanceFor") && instruction instanceof FieldInsnNode field && field.getOpcode() == Opcodes.GETFIELD && field.name.equals("viewDistance")) nativeReads++;
-            if (instruction instanceof MethodInsnNode call && call.name.equals("radiusFor")) {
-                if (method.name.equals("distanceFor") && call.desc.equals("(Ljava/lang/Object;ILjava/lang/Object;)I")) passThroughCalls++;
-                if (method.name.equals("unrelatedDistance")) unrelatedCalls++;
+            if (instruction instanceof MethodInsnNode call) {
+                if (call.name.equals("radiusFor")) {
+                    if (method.name.equals("distanceFor") && call.desc.equals("(Ljava/lang/Object;ILjava/lang/Object;)I")) passThroughCalls++;
+                    if (method.name.equals("unrelatedDistance")) unrelatedCalls++;
+                }
+                if (method.name.equals("handChunk") && call.name.equals("shouldSend")) rangeFilterCalls++;
+                check(!Set.of("admit", "deliverHeld", "cancelHeld").contains(call.name),
+                    "Adapter still owns chunk delivery: " + call.name);
             }
         }
         check(nativeReads == 1 && passThroughCalls == 1, "Original GETFIELD value was removed or helper signature changed");
         check(unrelatedCalls == 0, "Unrelated native distance read changed");
+        check(rangeFilterCalls == 1, "The player's range filter no longer runs before native delivery");
         // The bytecode has already matched its actual field. Make optional
         // reflection fail independently, proving the real operand is retained.
         if (args[0].equals("reflection-miss")) property("chunkViewDistanceFields", "missingNativeField");
@@ -61,36 +67,25 @@ public final class ChunkPacingDistanceProbe {
         check(distance(type, map, player) == 64, "Native bias overflow fabricated a smaller radius");
         check(type.getField("viewDistance").getInt(map) == 64, "Observation rewrote native server field");
         type.getMethod("handChunk", Player.class, Scratch.class, Chunk.class).invoke(map, player, new Scratch(), new Chunk(64, 0));
-        type.getMethod("tick").invoke(map);
         check(player.received.contains(key(64, 0)), "Modded native edge64 was filtered by an adapter32 range");
         type.getMethod("setViewDistance", int.class).invoke(map, Integer.MAX_VALUE);
         check(PortablePerPlayerChunksHooks.shouldSend(map, new Player(map), new Chunk(64, 0)),
             "Native positive radius overflow created an adapter delivery cutoff");
 
-        // A complete ordinary native radius32 square exceeds the finite hold.
-        // Overflow must execute native delivery immediately, never discard it.
+        // Every offered chunk in a complete radius32 square reaches the native
+        // handler on the original call, before any tick can drain a queue.
         type.getMethod("setViewDistance", int.class).invoke(map, 32);
         Player stress = new Player(map); Set<Long> expected = new HashSet<>();
         for (int x = -32; x <= 32; x++) for (int z = -32; z <= 32; z++) {
             expected.add(key(x, z));
             type.getMethod("handChunk", Player.class, Scratch.class, Chunk.class).invoke(map, stress, new Scratch(), new Chunk(x, z));
         }
-        int limit = constant("HOLD_LIMIT"), rate = constant("CHUNKS_PER_TICK");
-        check(expected.size() == 4225 && limit < expected.size(), "Stress no longer exercises overflow");
-        check(held() == limit, "Finite hold was enlarged or did not fill");
-        check(stress.received.size() == expected.size() - limit, "Queue-full path discarded native overflow chunks");
-        int ticks = 0, previous = stress.received.size();
-        while (held() > 0 && ticks <= expected.size()) {
-            type.getMethod("tick").invoke(map); ticks++;
-            int sent = stress.received.size() - previous;
-            check(sent > 0 && sent <= rate, "Pacing rate changed, stalled or exceeded its native send budget");
-            previous = stress.received.size();
-            check(held() <= limit, "Finite queue bound escaped while pumping");
-        }
-        check(stress.received.equals(expected), "Full native view contains missing or duplicate range chunks");
-        check(ticks == (limit + rate - 1) / rate, "Held work was not drained at the existing budget");
-        check(type.getField("viewDistance").getInt(map) == 32, "Pacing mutated native range");
-        System.out.println("NATIVE_DISTANCE_AND_PACING_PASSED mode=" + args[0] + " checks=" + checks + " nativeView=32 offered=4225 hold=" + limit + " immediate=" + (4225 - limit) + " ticks=" + ticks + " delivered=" + stress.received.size());
+        check(expected.size() == 4225 && stress.received.equals(expected),
+            "Native delivery held, lost or duplicated chunks in the full chosen view");
+        check(held() == 0, "Adapter still queued delivery");
+        check(type.getField("viewDistance").getInt(map) == 32, "Native range changed");
+        System.out.println("NATIVE_CHUNK_DISTANCE_PASSED mode=" + args[0] + " nativeView=32 offered="
+            + expected.size() + " handed=" + stress.received.size());
     }
 
     private static void verifyDeferredSend() throws Exception {
@@ -124,23 +119,21 @@ public final class ChunkPacingDistanceProbe {
         System.out.println("DEFERRED_SEND_PASSED");
     }
     static int distance(Class<?> type, Object map, Player player) throws Exception { return (Integer) type.getMethod("distanceFor", Player.class).invoke(map, player); }
-    static int constant(String name) throws Exception { Field field = PortablePerPlayerChunksHooks.class.getDeclaredField(name); field.setAccessible(true); return field.getInt(null); }
     static int held() throws Exception {
         Field field = PortablePerPlayerChunksHooks.class.getDeclaredField("HELD"); field.setAccessible(true);
         int count = 0; for (Object pending : ((Map<?, ?>) field.get(null)).values()) { Field queue = pending.getClass().getDeclaredField("queue"); queue.setAccessible(true); count += ((Collection<?>) queue.get(pending)).size(); } return count;
     }
     public static long key(int x, int z) { return ((long) z << 32) | (x & 0xffffffffL); }
     static void configure() {
-        property("perPlayerChunksEnabled", "true"); property("chunkPacingEnabled", "true");
+        property("perPlayerChunksEnabled", "true");
         property("chunkMapClasses", TARGET); property("serverPlayerClasses", Player.class.getName()); property("trackedEntityClasses", "none");
         property("chunkViewDistanceFields", "viewDistance"); property("movePlayerMethods", "distanceFor");
         property("movePlayerDescriptors", "(LChunkPacingDistanceProbe$Player;)I");
         property("chunkSetViewDistanceMethods", "setViewDistance,setBiasedDistance"); property("chunkSetViewDistanceDescriptors", "(I)V");
         property("playerLoadedChunkMethods", "handChunk"); property("levelChunkClasses", Chunk.class.getName());
-        property("chunkMapTickMethods", "tick"); property("chunkMapTickDescriptors", "()V");
         property("playerUuidMethods", "getUUID"); property("chunkGetPosMethods", "getPos"); property("chunkPositionMethods", "chunkPosition");
         property("chunkPosXFields", "x"); property("chunkPosZFields", "z"); property("clientViewDistanceMethods", "viewDistance");
-        property("serverLevelMethods", "serverLevel"); property("getChunkSourceMethods", "getChunkSource"); property("chunkMapFields", "map"); property("playerLatencyFields", "latency");
+        property("serverLevelMethods", "serverLevel"); property("getChunkSourceMethods", "getChunkSource"); property("chunkMapFields", "map");
     }
     public static final class Loader extends ClassLoader {
         public Class<?> define(byte[] bytes) { return define(TARGET, bytes); }

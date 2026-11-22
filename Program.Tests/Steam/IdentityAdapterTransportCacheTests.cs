@@ -131,6 +131,18 @@ public sealed class IdentityAdapterTransportCacheTests : IDisposable
     }
 
     [Fact]
+    public void PreviousConfigurationWithChunkQueue_IsRejected()
+    {
+        using var fixture = CreateFixture();
+        Assert.True(IsReusable(fixture));
+        Set(fixture.State, "SchemaVersion", 15);
+        fixture.Properties["chunkPacingEnabled"] = "true";
+        fixture.Properties["chunkBackpressureEnabled"] = "true";
+        RehashState(fixture.State);
+        Assert.False(IsReusable(fixture));
+    }
+
+    [Fact]
     public void CatalogGuardDisableAndEnableTransitions_InvalidateCachedProof()
     {
         using var fixture = CreateFixture();

@@ -13,7 +13,7 @@ public sealed class PortableIdentityAdapterService : IDisposable
     // work away and redo it, so it is deliberately independent of
     // PortableFormat's version - a release must not cost every player a
     // re-download for an unrelated change.
-    private const int AdapterCacheGeneration = 15;
+    private const int AdapterCacheGeneration = 16;
     internal const string ManagedTransportFingerprintProperty = "managedTransportFingerprint";
     internal const string SteamNativePublicationMetadataFeature = "steam-native-publication-metadata-v1";
     private readonly AppPaths _paths;
@@ -428,7 +428,6 @@ public sealed class PortableIdentityAdapterService : IDisposable
                 ? "Steam host world publication (local browser unavailable)" : "Steam worlds in Multiplayer");
         if (properties.ContainsKey("setChunkViewDistanceMethods")) present.Add("serve distance");
         if (Says(properties, "perPlayerChunksEnabled")) present.Add("per-player render distance");
-        if (Says(properties, "chunkPacingEnabled")) present.Add("paced chunk sending");
         if (Says(properties, "guestMovementEnabled")) present.Add("guests trusted with their own movement");
         return present.Count == 0 ? "nothing beyond skins and the UUID" : string.Join(", ", present);
     }
