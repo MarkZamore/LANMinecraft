@@ -955,20 +955,42 @@ internal sealed class FabricLoaderProvider : IPackLoaderProvider
 {
     public PackLoaderKind Kind => PackLoaderKind.Fabric;
     public bool RequiresInstallerJava => false;
-    public async Task<string> InstallAsync(PackLoaderInstallationContext context, CancellationToken token)
+    public Task<string> InstallAsync(PackLoaderInstallationContext context, CancellationToken token) =>
+        InstallProfileAsync(context.HttpClient, context.Launcher.MinecraftPath, context.Descriptor.MinecraftVersion,
+            context.Descriptor.Loader.Version!, context.Logger, token);
+
+    internal static async Task<string> InstallProfileAsync(HttpClient http, MinecraftPath path, string minecraftVersion,
+        string loaderVersion, Logger logger, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var installer = new FabricInstaller(context.HttpClient);
+        var installer = new FabricInstaller(http);
+        using var mirror = typeof(FabricLoaderProvider).Assembly.GetManifestResourceStream(
+            $"Minecraft.Fabric.{minecraftVersion}-{loaderVersion}.json");
         var profileId = await RuntimeRetry.RunAsync(
-            retryToken => installer.Install(
-                context.Descriptor.MinecraftVersion,
-                context.Descriptor.Loader.Version!,
-                context.Launcher.MinecraftPath).WaitAsync(retryToken),
-            token);
+            async retryToken =>
+            {
+                try
+                {
+                    return await installer.Install(minecraftVersion, loaderVersion, path).WaitAsync(retryToken);
+                }
+                catch (Exception error) when (mirror is not null && !retryToken.IsCancellationRequested &&
+                    (error is OperationCanceledException || error is HttpRequestException request &&
+                        (request.StatusCode is null or System.Net.HttpStatusCode.RequestTimeout or System.Net.HttpStatusCode.TooManyRequests ||
+                            (int?)request.StatusCode >= 500)))
+                {
+                    retryToken.ThrowIfCancellationRequested();
+                    using var reader = new StreamReader(mirror, leaveOpen: true);
+                    var json = await reader.ReadToEndAsync(retryToken);
+                    var id = $"fabric-loader-{loaderVersion}-{minecraftVersion}";
+                    var directory = Path.Combine(path.Versions, id);
+                    Directory.CreateDirectory(directory);
+                    AtomicFile.WriteAllText(Path.Combine(directory, id + ".json"), json);
+                    logger.Warn($"Fabric Meta request failed. Used the bundled official profile {id}.");
+                    return id;
+                }
+            }, token);
         InheritedGameJar.NameKnotJar(
-            Path.Combine(context.Launcher.MinecraftPath.Versions, profileId, profileId + ".json"),
-            context.Descriptor.MinecraftVersion,
-            context.Logger);
+            Path.Combine(path.Versions, profileId, profileId + ".json"), minecraftVersion, logger);
         return profileId;
     }
 }
