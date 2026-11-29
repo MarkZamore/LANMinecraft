@@ -438,6 +438,7 @@
       FullyQualifiedName=Minecraft.Tests.InheritedGameArgumentsTests.ARequiredAssetIndexMustExistBeforeLaunchingWithInheritedLegacyArguments|
       FullyQualifiedName=Minecraft.Tests.LegacyFabricRuntimeTests.UnpinnedJavaIsRejectedBeforeRuntimePreparation|
       FullyQualifiedName=Minecraft.Tests.LegacyFabricRuntimeTests.OfficialProfileUsesItsOwnNamespaceAndRetainsLegacyMappingsAndLwjgl|
+      FullyQualifiedName=Minecraft.Tests.LegacyFabricRuntimeTests.UnavailableMetadataUsesTheExactVerifiedLegacyFabricProfile|
       FullyQualifiedName=Minecraft.Tests.LegacyFabricRuntimeTests.AProfileForAnotherMinecraftIsRejectedBeforeWritingAProfile|
       FullyQualifiedName=Minecraft.Tests.LegacyFabricRuntimeTests.ColdPreparationUsesPinnedGameJavaWithoutRequestingMojangJava|
       FullyQualifiedName=Minecraft.Tests.LegacyFabricRuntimeTests.LoggingAndCompatibilityOptionsFollowTheSelectedJava|

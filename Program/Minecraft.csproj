@@ -99,6 +99,7 @@
     <!-- Offline fallback copied from the published GitHub pack-catalog index. -->
     <EmbeddedResource Include="LibrarySeed\catalog.json" LogicalName="Minecraft.Library.catalog.json" />
     <EmbeddedResource Include="Resources\pack-display-names.json" LogicalName="Minecraft.PackDisplayNames.json" />
+    <EmbeddedResource Include="Resources\legacyfabric-1.6.4-0.18.2.json" LogicalName="Minecraft.LegacyFabric.1.6.4-0.18.2.json" />
     <!-- Ignore generated outputs from nested tools, including removed projects. -->
     <Compile Remove="**\bin\**;**\obj\**" />
     <EmbeddedResource Remove="**\bin\**;**\obj\**" />

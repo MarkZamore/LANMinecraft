@@ -84,6 +84,28 @@ public sealed class LegacyFabricRuntimeTests : IDisposable
     }
 
     [Fact]
+    public async Task UnavailableMetadataUsesTheExactVerifiedLegacyFabricProfile()
+    {
+        using var handler = new ProfileHandler(status: HttpStatusCode.BadGateway);
+        using var http = new HttpClient(handler);
+        var path = new MinecraftPath(Path.Combine(_root, "runtime"));
+        path.CreateDirs();
+
+        var profile = await LegacyFabricLoaderProvider.InstallProfileAsync(http, path, "1.6.4", "0.18.2",
+            new Logger(Path.Combine(_root, "runtime.log")), default);
+
+        Assert.Equal("legacyfabric-loader-0.18.2-1.6.4", profile);
+        Assert.Equal(3, handler.Requests.Count);
+        using var snapshot = typeof(LegacyFabricLoaderProvider).Assembly
+            .GetManifestResourceStream("Minecraft.LegacyFabric.1.6.4-0.18.2.json")!;
+        Assert.Equal("b6851eedc89b2c9f8b303d6c61230958a61e849b5568a62a3766414bcc7f25cf",
+            Convert.ToHexStringLower(SHA256.HashData(snapshot)));
+        snapshot.Position = 0;
+        var saved = File.ReadAllText(Path.Combine(path.Versions, profile, profile + ".json"));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(snapshot), JsonNode.Parse(saved)));
+    }
+
+    [Fact]
     public async Task AProfileForAnotherMinecraftIsRejectedBeforeWritingAProfile()
     {
         using var handler = new ProfileHandler("1.6.5");
@@ -312,13 +334,13 @@ public sealed class LegacyFabricRuntimeTests : IDisposable
             """;
     }
 
-    private sealed class ProfileHandler(string inheritsFrom = "1.6.4") : HttpMessageHandler
+    private sealed class ProfileHandler(string inheritsFrom = "1.6.4", HttpStatusCode status = HttpStatusCode.OK) : HttpMessageHandler
     {
         internal List<Uri> Requests { get; } = [];
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             Requests.Add(request.RequestUri!);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            return Task.FromResult(new HttpResponseMessage(status)
             {
                 Content = new StringContent("""
                     {"id":"fabric-loader-0.18.2-1.6.4","inheritsFrom":"1.6.4","mainClass":"net.fabricmc.loader.impl.launch.knot.KnotClient","libraries":[

@@ -11,16 +11,16 @@ namespace Minecraft.Tests;
 public sealed class InheritedGameArgumentsTests : IDisposable
 {
     private readonly string root = Path.Combine(AppContext.BaseDirectory, "legacy arguments с пробелами " + Guid.NewGuid().ToString("N"));
-    private static string Fixture(string name)
+    private static string Fixture(params string[] path)
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "AGENTS.md"))) directory = directory.Parent;
-        return File.ReadAllText(Path.Combine(directory!.FullName, "Program.Tests", "Fixtures", "LegacyLaunch", name));
+        return File.ReadAllText(Path.Combine(directory!.FullName, Path.Combine(path)));
     }
-    private JsonVersion Parent() => new(JsonDocument.Parse(Fixture("1.6.4.json")), new());
+    private JsonVersion Parent() => new(JsonDocument.Parse(Fixture("Program.Tests", "Fixtures", "LegacyLaunch", "1.6.4.json")), new());
     private JsonVersion Child(JsonVersion parent, string? arguments = null)
     {
-        var node = JsonNode.Parse(Fixture("legacyfabric.json"))!;
+        var node = JsonNode.Parse(Fixture("Program", "Resources", "legacyfabric-1.6.4-0.18.2.json"))!;
         if (arguments == "modern") node["arguments"] = new JsonObject { ["game"] = new JsonArray("--username", "${auth_player_name}", "--loader-option", "kept") };
         if (arguments == "old") node["minecraftArguments"] = "--username ${auth_player_name} --loader-option kept";
         return new(JsonDocument.Parse(node.ToJsonString()), new()) { ParentVersion = parent };

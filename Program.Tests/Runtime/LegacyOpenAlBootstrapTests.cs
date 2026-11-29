@@ -18,8 +18,8 @@ public sealed class LegacyOpenAlBootstrapTests : IDisposable
     [Fact]
     public void InheritedLegacyProfileUsesItsExactNativeBytesInsideThePortableRoot()
     {
-        using var parent = JsonVersion("1.6.4.json");
-        using var child = JsonVersion("legacyfabric.json");
+        using var parent = JsonVersion("Program.Tests", "Fixtures", "LegacyLaunch", "1.6.4.json");
+        using var child = JsonVersion("Program", "Resources", "legacyfabric-1.6.4-0.18.2.json");
         child.ParentVersion = parent;
         var paths = new AppPaths(root);
         var launcher = Launcher(paths);
@@ -174,8 +174,8 @@ public sealed class LegacyOpenAlBootstrapTests : IDisposable
         Assert.DoesNotContain("OpenAL preload succeeded", outputText, StringComparison.Ordinal);
     }
 
-    private static JsonVersion JsonVersion(string fixture) => new(JsonDocument.Parse(File.ReadAllText(
-        Path.Combine(RepositoryRoot(), "Program.Tests", "Fixtures", "LegacyLaunch", fixture))), new());
+    private static JsonVersion JsonVersion(params string[] path) => new(JsonDocument.Parse(File.ReadAllText(
+        Path.Combine(RepositoryRoot(), Path.Combine(path)))), new());
 
     private static JsonVersion Profile(string lwjgl = "2.9.4+legacyfabric.17", bool extraNatives = false)
     {
