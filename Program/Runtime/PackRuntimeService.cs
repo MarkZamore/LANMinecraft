@@ -973,25 +973,35 @@ internal sealed class FabricLoaderProvider : IPackLoaderProvider
                 {
                     return await installer.Install(minecraftVersion, loaderVersion, path).WaitAsync(retryToken);
                 }
-                catch (Exception error) when (mirror is not null && !retryToken.IsCancellationRequested &&
+                catch (Exception error) when (!retryToken.IsCancellationRequested &&
                     (error is OperationCanceledException || error is HttpRequestException request &&
                         (request.StatusCode is null or System.Net.HttpStatusCode.RequestTimeout or System.Net.HttpStatusCode.TooManyRequests ||
                             (int?)request.StatusCode >= 500)))
                 {
                     retryToken.ThrowIfCancellationRequested();
-                    using var reader = new StreamReader(mirror, leaveOpen: true);
-                    var json = await reader.ReadToEndAsync(retryToken);
+                    var json = mirror is null
+                        ? await FabricMavenProfile.BuildAsync(http, path, minecraftVersion, loaderVersion, retryToken)
+                        : await ReadBundledProfileAsync(mirror, retryToken);
                     var id = $"fabric-loader-{loaderVersion}-{minecraftVersion}";
                     var directory = Path.Combine(path.Versions, id);
                     Directory.CreateDirectory(directory);
                     AtomicFile.WriteAllText(Path.Combine(directory, id + ".json"), json);
-                    logger.Warn($"Fabric Meta request failed. Used the bundled official profile {id}.");
+                    logger.Warn(mirror is null
+                        ? $"Fabric Meta request failed. Prepared {id} using official Fabric Maven metadata."
+                        : $"Fabric Meta request failed. Used the bundled official profile {id}.");
                     return id;
                 }
             }, token);
         InheritedGameJar.NameKnotJar(
             Path.Combine(path.Versions, profileId, profileId + ".json"), minecraftVersion, logger);
         return profileId;
+    }
+
+    private static async Task<string> ReadBundledProfileAsync(Stream profile, CancellationToken token)
+    {
+        profile.Position = 0;
+        using var reader = new StreamReader(profile, leaveOpen: true);
+        return await reader.ReadToEndAsync(token);
     }
 }
 
