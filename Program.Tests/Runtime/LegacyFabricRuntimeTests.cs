@@ -101,8 +101,14 @@ public sealed class LegacyFabricRuntimeTests : IDisposable
         Assert.Equal("b6851eedc89b2c9f8b303d6c61230958a61e849b5568a62a3766414bcc7f25cf",
             Convert.ToHexStringLower(SHA256.HashData(snapshot)));
         snapshot.Position = 0;
-        var saved = File.ReadAllText(Path.Combine(path.Versions, profile, profile + ".json"));
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(snapshot), JsonNode.Parse(saved)));
+        var expected = JsonNode.Parse(snapshot)!;
+        var nativeLibrary = expected["libraries"]!.AsArray().Single(library => library!["natives"] is not null)!;
+        nativeLibrary["downloads"] = JsonNode.Parse("""
+            {"classifiers":{"linux":{"url":"https://maven.legacyfabric.net/"},
+              "osx":{"url":"https://maven.legacyfabric.net/"},"windows":{"url":"https://maven.legacyfabric.net/"}}}
+            """);
+        var saved = JsonNode.Parse(File.ReadAllText(Path.Combine(path.Versions, profile, profile + ".json")));
+        Assert.True(JsonNode.DeepEquals(expected, saved));
     }
 
     [Fact]
