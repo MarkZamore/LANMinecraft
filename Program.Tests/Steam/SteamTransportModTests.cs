@@ -45,8 +45,6 @@ public sealed class SteamTransportModTests
         [
             ("e4steam-forge-mc1.17.1-1.18.1-v0.3.4-lanmc-native-ui.2.jar", 3805024,
                 "1344aa71d9fe824dd9b01210f58f28569631f4c5747d6f040d82f65c7010a8d7", [1, 17, 1], [1, 18, 2]),
-            ("e4steam-forge-mc1.18.2-1.20.2-v0.3.4-lanmc-native-ui.2.jar", 3801632,
-                "3f397fc193f14d3c543b5ef9b4613bc149a21ca8e14bd93c39de3d1bc6f9553c", [1, 18, 2], [1, 20, 3]),
             ("e4steam-neoforge-mc1.20.2-26.3-v0.3.4-lanmc-native-ui.2.jar", 3800314,
                 "2cfedc07ee3c84b9b980351ea094d5f898c858f37ff46dada24c621061761d2e", [1, 20, 2], [26, 4]),
             ("e4steam-fabric-quilt-mc1.17-1.18.2-v0.3.4-lanmc-native-ui.2.jar", 3800700,
@@ -68,7 +66,20 @@ public sealed class SteamTransportModTests
 
         Assert.All(SteamTransportCatalog.Builds.Where(build => build.Version == SteamTransportCatalog.Version && build.UpstreamSourceCommit is null), build =>
         {
-            Assert.Equal("native-lan-ui-v2", build.DeliveryTag);
+            if (build.FileName == "e4steam-forge-mc1.18.2-1.20.2-v0.3.4-lanmc-native-ui.2.jar")
+            {
+                Assert.Equal(new[] { 1, 18, 2 }, build.MinimumMinecraftVersion);
+                Assert.Equal(new[] { 1, 20, 3 }, build.ExclusiveMaximumMinecraftVersion);
+                Assert.Contains((build.DeliveryTag, build.SizeBytes, build.Sha256), new[]
+                {
+                    ("native-lan-ui-v2", 3801632L, "3f397fc193f14d3c543b5ef9b4613bc149a21ca8e14bd93c39de3d1bc6f9553c"),
+                    ("forge-modern-guest-v2", 3801830L, "6739b9feec81bc49e77bcb3e7e5ed58edec37ef50c64c5a3d88d432ee29bf179")
+                });
+            }
+            else
+            {
+                Assert.Equal("native-lan-ui-v2", build.DeliveryTag);
+            }
             Assert.NotNull(build.AuthorFileName);
             Assert.True(build.NativeLanUiSuppressed);
             Assert.Contains("-lanmc-native-ui.2.jar", build.FileName, StringComparison.Ordinal);
