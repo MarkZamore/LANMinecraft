@@ -161,18 +161,6 @@
       "requirementsLevel": "medium"
     },
     {
-      "id": "terrafirma-rebirth",
-      "numberedId": "minecraft-2",
-      "relativePath": "TerraFirma Rebirth 2",
-      "libraryGroup": "Хардкор и технологии",
-      "source": {
-        "owner": "MarkZamore",
-        "repo": "TerraFirma-Rebirth-2",
-        "tag": "pack-latest"
-      },
-      "requirementsLevel": "high"
-    },
-    {
       "id": "better-than-wolves",
       "numberedId": "minecraft-8",
       "relativePath": "Better Than Wolves",
@@ -194,6 +182,18 @@
         "tag": "pack-latest"
       },
       "requirementsLevel": "low"
+    },
+    {
+      "id": "terrafirma-rebirth",
+      "numberedId": "minecraft-2",
+      "relativePath": "TerraFirma Rebirth 2",
+      "libraryGroup": "Хардкор и технологии",
+      "source": {
+        "owner": "MarkZamore",
+        "repo": "TerraFirma-Rebirth-2",
+        "tag": "pack-latest"
+      },
+      "requirementsLevel": "high"
     },
     {
       "id": "minecraft-25",
