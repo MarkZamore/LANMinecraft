@@ -128,11 +128,32 @@ public final class QaLifecycleAgent {
             Class<?> modList = Class.forName("net.minecraftforge.fml.ModList", false, mc.getClassLoader());
             Object list = modList.getMethod("get").invoke(null);
             var ids = new TreeMap<String, String>();
+            var origins = new TreeMap<String, String>();
             for (Object info : (Iterable<?>) modList.getMethod("getMods").invoke(list)) {
                 String id = String.valueOf(info.getClass().getMethod("getModId").invoke(info));
                 String version = String.valueOf(info.getClass().getMethod("getVersion").invoke(info));
                 if (ids.putIfAbsent(id, version) != null) throw new IllegalStateException("Duplicate loaded mod ID: " + id);
+                Object owner = method(info.getClass(), "getOwningFile").invoke(info);
+                Object file = method(owner.getClass(), "getFile").invoke(owner);
+                Path path = (Path) method(file.getClass(), "getFilePath").invoke(file);
+                String uri = path.toUri().toString();
+                int start = uri.toLowerCase(Locale.ROOT).lastIndexOf("/mods/");
+                String name = String.valueOf(method(info.getClass(), "getDisplayName").invoke(info));
+                origins.put(id, List.of(id, name, version, Objects.toString(path.getFileName(), ""),
+                        start < 0 ? "" : uri.substring(start + 1)).stream()
+                        .map(v -> HexFormat.of().formatHex(v.getBytes(StandardCharsets.UTF_8)))
+                        .collect(java.util.stream.Collectors.joining("\t")));
             }
+            Files.write(evidence.resolve("native-mods.tsv"), origins.values(), StandardCharsets.US_ASCII);
+            Object options = field(mc, "f_91066_").get(client);
+            var bindings = new ArrayList<String>();
+            for (Object mapping : (Object[]) field(options.getClass(), "f_92059_").get(options)) {
+                String modifier = String.valueOf(method(mapping.getClass(), "getKeyModifier").invoke(mapping));
+                bindings.add("key_" + method(mapping.getClass(), "m_90860_").invoke(mapping)
+                        + ":" + method(mapping.getClass(), "m_90865_").invoke(mapping)
+                        + ("NONE".equals(modifier) ? "" : ":" + modifier));
+            }
+            Files.write(evidence.resolve("bindings.txt"), bindings, StandardCharsets.UTF_8);
             event("loaded_mod_ids", Map.of("count", ids.size(), "ids", ids)); modsRecorded = true;
         }
         if (freshWorld == null || created) return false;

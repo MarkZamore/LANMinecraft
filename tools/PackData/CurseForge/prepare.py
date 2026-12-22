@@ -312,7 +312,7 @@ def archive_members(archive):
     return result
 
 
-def describe(manifest):
+def describe(manifest, file_id=None):
     require(isinstance(manifest, dict) and manifest.get("manifestType") == "minecraftModpack" and
             type(manifest.get("manifestVersion")) is int and manifest["manifestVersion"] == 1,
             "Expected a CurseForge Minecraft client export")
@@ -331,6 +331,8 @@ def describe(manifest):
             "Invalid primary loader")
     pack = {"name": manifest.get("name"), "version": manifest.get("version"),
             "minecraftVersion": version, "loader": {"type": kind, "version": loader_version}}
+    if pack["version"] == "" and positive(file_id):
+        pack["version"] = f"cf-{file_id}"
     require(all(isinstance(pack[key], str) and pack[key].strip() for key in ("name", "version")),
             "Missing client export name or version")
     declared = manifest.get("files")
@@ -690,7 +692,8 @@ def support_files(recipe, pack_source, author):
     for row in rows:
         require(isinstance(row, dict) and set(row) == {"path", "sizeBytes", "sha256"}, "Invalid support file pin")
         name = safe_path(row["path"]).as_posix()
-        require(name.startswith("config/") and name.casefold() not in authored | seen,
+        require((name.startswith("config/") or name in ("launcher/options-default.txt", "launcher/controls-preset.txt"))
+                and name.casefold() not in authored | seen,
                 f"Review required for a duplicate or conflicting support file: {name}")
         data = overlay_bytes(pack_source / name)
         require(data and type(row["sizeBytes"]) is int and fingerprint(data) ==
@@ -1097,7 +1100,7 @@ def apply_overlay(game, pack_source, receipt, paths):
         result["excludedDependencies"] = recipe["excludedDependencies"]
     owned_names = set(edits)
     if support:
-        owned_names.update(support)
+        owned_names.update(name for name in support if name.startswith("config/"))
         result["supportFiles"] = recipe["supportFiles"]
     if jar_patches:
         result["jarMetadataPatches"] = jar_patches
@@ -1177,7 +1180,7 @@ def prepare(args):
             members = archive_members(archive)
             entry = members.get(PurePosixPath("manifest.json"))
             require(entry is not None and entry.file_size <= MAX_JSON, "Missing or oversized CurseForge manifest.json")
-            pack, deps, prefix = describe(decode_json(archive.read(entry)))
+            pack, deps, prefix = describe(decode_json(archive.read(entry)), args.file_id)
             overrides = take_overrides(archive, members, prefix, game, paths)
         receipt = {"schemaVersion": 1, "status": "client-only", "client": client, "pack": pack,
                    "declaredDependencies": [{"projectId": project, "fileId": file, "required": required}

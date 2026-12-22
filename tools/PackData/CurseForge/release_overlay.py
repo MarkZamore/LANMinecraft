@@ -165,7 +165,7 @@ def verify_stage(stage, pack_source, author):
         expected["supportFiles"] = recipe["supportFiles"]
         policy_files.update({row["path"]: {key: row[key] for key in ("sizeBytes", "sha256")}
                              for row in recipe["supportFiles"]})
-        owned_names.update(row["path"] for row in recipe["supportFiles"])
+        owned_names.update(row["path"] for row in recipe["supportFiles"] if row["path"].startswith("config/"))
     jar_patches = prepare.jar_metadata_patches(recipe, receipt, pack_source)
     book_jars = prepare.book_jar_localizations(recipe, receipt, pack_source, jar_patches)
     if jar_patches:
@@ -334,7 +334,8 @@ def main():
             recipe, _, _, _ = source_policy(args.pack_source, author)
             jar_patches = prepare.jar_metadata_patches(recipe, author, args.pack_source)
             book_jars = prepare.book_jar_localizations(recipe, author, args.pack_source, jar_patches)
-            verify_manifest(prepare.read_local_json(args.manifest), policy_files, author, excluded, [*jar_patches, *book_jars])
+            verify_manifest(prepare.read_local_json(args.manifest), policy_files, author, excluded, [*jar_patches, *book_jars],
+                            [row["path"] for row in recipe.get("supportFiles", [])])
             print(f"Verified release payload, policy and required launcher feature: {args.manifest}")
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")

@@ -74,6 +74,9 @@ class ReleaseOverlayTests(unittest.TestCase):
         target.parent.mkdir(parents=True)
         target.write_bytes(raw)
         self.recipe["supportFiles"] = [{"path": name, **prepare.fingerprint(raw)}]
+        for filename in ("launcher/options-default.txt", "launcher/controls-preset.txt"):
+            (self.source / filename).write_bytes(raw)
+            self.recipe["supportFiles"].append({"path": filename, **prepare.fingerprint(raw)})
         self.write_json(self.recipe_path, self.recipe)
         (self.source / release.OWNERSHIP).write_bytes(("\n".join(sorted([self.config_path, name])) + "\n").encode())
         candidate = {**self.author, "client": {**self.author["client"], "fileId": 21, "sha256": "b" * 64}}
@@ -90,6 +93,8 @@ class ReleaseOverlayTests(unittest.TestCase):
         self.write_json(stage / "intake.json", receipt)
         files, _ = release.verify_stage(stage, self.source, receipt)
         self.assertEqual(files[name], prepare.fingerprint(raw))
+        self.assertEqual(files["launcher/options-default.txt"], prepare.fingerprint(raw))
+        self.assertEqual(files["launcher/controls-preset.txt"], prepare.fingerprint(raw))
         target.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "Support file differs"):
             release.review_update(self.source, self.author, candidate)

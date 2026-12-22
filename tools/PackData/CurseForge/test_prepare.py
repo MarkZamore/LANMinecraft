@@ -12,6 +12,16 @@ import prepare
 
 
 class SourceTests(unittest.TestCase):
+    def test_empty_version_uses_only_verified_file_number(self):
+        manifest = dict(manifestType="minecraftModpack", manifestVersion=1, name="Pack",
+                        minecraft=dict(version="1.20.1", modLoaders=[dict(id="forge-47.4.10", primary=True)]),
+                        version="", files=[], overrides="overrides")
+        self.assertEqual(prepare.describe(manifest, 123)[0]["version"], "cf-123")
+        with self.assertRaises(ValueError):
+            prepare.describe(manifest)
+        manifest["version"] = "v1"
+        self.assertEqual(prepare.describe(manifest, 123)[0]["version"], "v1")
+
     def test_rejects_nonportable_paths_and_case_collisions(self):
         for name in ("../mods/test.jar", "/mods/test.jar", "mods\\test.jar",
                      "mods/COM¹.txt", "mods/a:stream", "mods/sub /test.jar", "mods/x."):
