@@ -207,6 +207,17 @@
       "requirementsLevel": "medium"
     },
     {
+      "id": "minecraft-11",
+      "relativePath": "Hide and Hunt",
+      "libraryGroup": "Классика и альтернативные режимы",
+      "source": {
+        "owner": "MarkZamore",
+        "repo": "Hide-and-Hunt",
+        "tag": "pack-latest"
+      },
+      "requirementsLevel": "medium"
+    },
+    {
       "id": "minecraft-26-2",
       "numberedId": "minecraft-3",
       "relativePath": "Minecraft Java Edition",
@@ -253,12 +264,12 @@
       "requirementsLevel": "medium"
     },
     {
-      "id": "minecraft-11",
-      "relativePath": "Hide and Hunt",
+      "id": "minecraft-26",
+      "relativePath": "Sweetie Pack",
       "libraryGroup": "Классика и альтернативные режимы",
       "source": {
         "owner": "MarkZamore",
-        "repo": "Hide-and-Hunt",
+        "repo": "Sweetie-Pack",
         "tag": "pack-latest"
       },
       "requirementsLevel": "medium"
