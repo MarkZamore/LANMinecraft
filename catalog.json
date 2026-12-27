@@ -38,6 +38,17 @@
       "requirementsLevel": "high"
     },
     {
+      "id": "minecraft-27",
+      "relativePath": "Adventure in Orbit",
+      "libraryGroup": "Приключения и кампании",
+      "source": {
+        "owner": "MarkZamore",
+        "repo": "Adventure-in-Orbit",
+        "tag": "pack-latest"
+      },
+      "requirementsLevel": "medium"
+    },
+    {
       "id": "attack-on-titan",
       "numberedId": "minecraft-7",
       "relativePath": "Awakening Of The Titans",
