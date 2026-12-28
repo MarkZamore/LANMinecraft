@@ -2426,8 +2426,6 @@ public partial class MainWindow : Window
 
     private static string FormatBytes(long bytes) => TransferProgressLine.FormatBytes(bytes);
 
-    // The number is the commit count, so it names the commit by itself - the
-    // short hash it used to carry said the same thing twice.
     private static string BuildVersionText() => $"Версия {UpdateService.CurrentReleaseNumber}";
 
     /// <summary>Shows cached history immediately, then refreshes it without blocking startup.</summary>

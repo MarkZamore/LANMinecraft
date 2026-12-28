@@ -33,100 +33,26 @@ public sealed class ChangelogTests
         Assert.Equal(entries[0].Version, entries.Count);
     }
 
-    /// <summary>
-    /// The newest version is the commit about to be made, or the one just made.
-    /// </summary>
-    /// <remarks>
-    /// The release number is the commit count, and the build refuses to publish
-    /// a commit the changelog does not name. Every other test here reads the
-    /// file alone, so all of them passed while a commit went out with no entry
-    /// of its own - a tidy-up commit nobody thought of as a release - and the
-    /// build died on it with "Program/Changelog.md has no entry for release
-    /// 225". Twice. Two numbers are allowed because this runs on both sides of
-    /// a commit: before it the file is one ahead of the count, after it they
-    /// are equal.
-    /// </remarks>
     [Fact]
-    public void TheNewestVersion_IsTheCommitItIsWrittenFor()
+    public void PublisherUsesNewestLauncherEntry()
     {
-        if (!TryCountCommits(out var commits)) return;
-
-        var newest = ReadSourceHistory()[0].Version;
-        // Two numbers reach a player - the one in the window, which is the
-        // commit count the build was made from, and the one at the top of "Что
-        // нового" - and they have to be the same number. They stopped being it
-        // when two sections went out in one commit: after that the newest
-        // section was one ahead of every release for good, and the old rule
-        // here, which allowed count + 1 unconditionally, could not see it.
-        //
-        // count + 1 is right only while the commit carrying that section has
-        // not been made. On a clean tree - which is every build - the newest
-        // section IS the release.
-        var pending = HasUncommittedChanges();
-        Assert.True(
-            newest == commits || (pending && newest == commits + 1),
-            $"the changelog's newest version is {newest} and main has {commits} commits" +
-            (pending
-                ? $"; a commit needs its own '## {commits + 1}' section before it is made"
-                : "; a clean checkout must have one section per commit, and the newest is the release") +
-            ", or the window and the version list will show different numbers");
-    }
-
-    /// <summary>Whether anything is edited but not yet committed.</summary>
-    private static bool HasUncommittedChanges()
-    {
-        try
+        var start = new System.Diagnostics.ProcessStartInfo
         {
-            using var git = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            FileName = "pwsh",
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            ArgumentList =
             {
-                FileName = "git",
-                Arguments = "status --porcelain",
-                WorkingDirectory = AppContext.BaseDirectory,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
-            if (git is null) return true;
-            var output = git.StandardOutput.ReadToEnd();
-            if (!git.WaitForExit(15_000)) return true;
-            return git.ExitCode != 0 || output.Trim().Length > 0;
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
-        {
-            // No git here: treat it as pending rather than failing a build that
-            // has no way to answer.
-            return true;
-        }
-    }
-
-    /// <summary>How many commits lead here, when this is a git checkout at all.</summary>
-    private static bool TryCountCommits(out int commits)
-    {
-        commits = 0;
-        try
-        {
-            using var git = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "git",
-                Arguments = "rev-list --count HEAD",
-                WorkingDirectory = AppContext.BaseDirectory,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
-            if (git is null) return false;
-            var output = git.StandardOutput.ReadToEnd();
-            if (!git.WaitForExit(15_000)) return false;
-            return git.ExitCode == 0 && int.TryParse(output.Trim(), out commits);
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
-        {
-            // No git here - a source drop rather than a checkout. The build
-            // that publishes is a checkout and does the same sum.
-            return false;
-        }
+                "-NoProfile", "-File", Path.Combine(AppContext.BaseDirectory, "Get-ReleaseNumber.ps1"),
+                "-ChangelogPath", Path.Combine(AppContext.BaseDirectory, "SourceChangelog.md")
+            }
+        };
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEnd();
+        Assert.True(process.WaitForExit(15_000));
+        Assert.Equal(0, process.ExitCode);
+        Assert.Equal(ReadSourceHistory()[0].Version.ToString(), output.Trim());
     }
 
     /// <summary>

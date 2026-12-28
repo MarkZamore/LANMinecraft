@@ -69,6 +69,9 @@ function Read-Latest {
     $pointers = @($release.assets | Where-Object name -eq 'update.json')
     if ($pointers.Count -ne 1) { throw 'The existing latest release has no unambiguous update pointer.' }
     $pointer = Invoke-CheckedGh api "repos/$Repository/releases/assets/$($pointers[0].id)" -H 'Accept: application/octet-stream' | ConvertFrom-Json
+    if ($ReleaseNumber -gt ([int]$pointer.releaseNumber + 1)) {
+        throw "The next launcher release must be $([int]$pointer.releaseNumber + 1)."
+    }
     if (($pointer.releaseNumber -gt $ReleaseNumber -and !(Test-CompressedHistoryRelease $ReleaseNumber $pointer)) -or
         ($pointer.releaseNumber -eq $ReleaseNumber -and $pointer.commitSha -ne $commit)) {
         throw 'A newer or conflicting latest release already exists; refusing to replace it.'

@@ -46,7 +46,7 @@ The result applies to the recorded EXE hash and current engine/signatures. If CI
 
 ## Exact CI candidate fallback
 
-A regular push to `main` builds, tests and publishes the release on GitHub. If the GitHub-hosted runner reports unavailable Defender protection at preflight, before any scan is attempted, the workflow can publish after the same version, hash and asset checks. The evidence remains **Unknown**, and the release notes explicitly say that Defender did not scan the executable. No local Defender or manual step is needed for that case. This exception applies only to the hosted main-push workflow and fresh evidence for the exact unchanged executable.
+A push to `main` that changes `Program/Changelog.md` builds, tests and publishes the release on GitHub. If the GitHub-hosted runner reports unavailable Defender protection at preflight, before any scan is attempted, the workflow can publish after the same version, hash and asset checks. The evidence remains **Unknown**, and the release notes explicitly say that Defender did not scan the executable. No local Defender or manual step is needed for that case. This exception applies only to the hosted main-push workflow and fresh evidence for the exact unchanged executable.
 
 A detection, failed scan or ambiguous scan result still blocks automated publication. When antivirus evidence blocks publication, the workflow retains `portable-host-candidate-<run ID>-<attempt>` for diagnosis if the release assets and original scan record are available. This artifact contains only the release assets, original scan JSON and repository/commit/version/run metadata. The optional manual verifier below can handle eligible failures. Detections and nonzero native scan results cannot be promoted.
 

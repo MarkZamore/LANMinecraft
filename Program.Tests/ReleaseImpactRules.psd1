@@ -3,7 +3,7 @@
 @{
     Always = @(
         'ChangelogTests.SourceChangelog_IsCompleteAndNewestFirst'
-        'ChangelogTests.TheNewestVersion_IsTheCommitItIsWrittenFor'
+        'ChangelogTests.PublisherUsesNewestLauncherEntry'
         'ChangelogTests.EveryVersion_IsTwoShortSentences'
         'ReleaseWorkflowTests.BuildAndVerificationRunIndependently_AndBothGatePublication'
         'ReleaseWorkflowTests.BuildCreatesFullUpdateBeforeStaging_AndPublishUsesThatArtifact'

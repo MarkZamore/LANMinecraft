@@ -137,7 +137,7 @@
       FullyQualifiedName=Minecraft.Tests.ChangelogTests.SourceChangelog_IsCompleteAndNewestFirst|
       FullyQualifiedName=Minecraft.Tests.ChangelogTests.HistoryIsNotEmbedded_AndMissingCacheReturnsNothing|
       FullyQualifiedName=Minecraft.Tests.ChangelogRemoteTests.RefreshCachesValidatedHistoryAndPreservesItAcrossFailuresAndOfflineStarts|
-      FullyQualifiedName=Minecraft.Tests.ChangelogTests.TheNewestVersion_IsTheCommitItIsWrittenFor|
+      FullyQualifiedName=Minecraft.Tests.ChangelogTests.PublisherUsesNewestLauncherEntry|
       FullyQualifiedName=Minecraft.Tests.ChangelogTests.EveryVersion_IsTwoShortSentences|
       FullyQualifiedName=Minecraft.Tests.ReleaseWorkflowTests.TheDependencyAudit_IsPartOfEveryRestore|
       FullyQualifiedName=Minecraft.Tests.PortabilityTests.EveryPathTheLauncherKnows_IsUnderTheRoot|

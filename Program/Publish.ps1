@@ -49,89 +49,6 @@ function Remove-BuildRoot([string]$buildRoot, [bool]$throwOnFailure) {
     }
 }
 
-function Get-PositiveInteger([object]$value) {
-    $number = 0
-    if ($null -ne $value -and [int]::TryParse([string]$value, [ref]$number) -and $number -gt 0) {
-        return $number
-    }
-    return 0
-}
-
-function Test-WorktreeIsDirty {
-    $status = & git -C $projectRoot status --porcelain --untracked-files=normal 2>$null
-    return $LASTEXITCODE -ne 0 -or -not [string]::IsNullOrWhiteSpace(($status -join "`n"))
-}
-
-function Get-ExistingExecutableReleaseNumber {
-    $existingExecutable = Join-Path $projectRoot "LANMinecraft.exe"
-    if (-not (Test-Path -LiteralPath $existingExecutable -PathType Leaf)) {
-        return 0
-    }
-
-    try {
-        $version = (Get-Item -LiteralPath $existingExecutable).VersionInfo.FileVersionRaw
-        if ($null -ne $version -and $version.Minor -eq 0 -and $version.Revision -eq 0) {
-            if ($version.Build -eq 0 -and $version.Major -gt 0) { return $version.Major }
-            # Releases through 546 stored their number in the build part.
-            if ($version.Major -eq 1 -and $version.Build -gt 0) { return $version.Build }
-        }
-    } catch {
-        Write-Verbose "The existing executable version could not be read: $($_.Exception.Message)"
-    }
-    return 0
-}
-
-function Test-ChangelogHasEntry([int]$number) {
-    # The launcher shows a hand-written history; a build whose number that
-    # history does not know is not ready to ship. Same rule as the workflow.
-    $changelogPath = Join-Path $programDir "Changelog.md"
-    if (-not (Test-Path -LiteralPath $changelogPath -PathType Leaf)) {
-        throw "Changelog was not found: $changelogPath"
-    }
-    $pattern = '(?m)^## {0}\s*$' -f $number
-    if ((Get-Content -LiteralPath $changelogPath -Raw) -notmatch $pattern) {
-        throw ("Program/Changelog.md has no entry for release $number. " +
-               "Add a '## $number' section with a line or two in Russian describing this commit and publish again.")
-    }
-}
-
-function Resolve-ReleaseNumber([string]$revision) {
-    $environmentNumber = Get-PositiveInteger $env:RELEASE_NUMBER
-    if ($environmentNumber -gt 0) {
-        return $environmentNumber
-    }
-
-    # Same rule as the workflow: the release is named after the commit it is
-    # built from, so a version answers "which commit is this?" by itself.
-    $commitNumber = Get-PositiveInteger (& git -C $projectRoot rev-list --count HEAD)
-    if ($commitNumber -gt 0) {
-        return $commitNumber
-    }
-
-    $isDirty = Test-WorktreeIsDirty
-    try {
-        $manifest = Invoke-RestMethod `
-            -Uri "https://github.com/MarkZamore/LANMinecraft/releases/latest/download/update.json" `
-            -TimeoutSec 10
-        $latestNumber = Get-PositiveInteger $manifest.releaseNumber
-        $latestCommit = ([string]$manifest.commitSha).Trim()
-        if ($latestNumber -gt 0) {
-            if (-not $isDirty -and $latestCommit.Equals($revision, [StringComparison]::OrdinalIgnoreCase)) {
-                return $latestNumber
-            }
-            return $latestNumber + 1
-        }
-    } catch {
-        Write-Warning "The latest release number is unavailable; using the local executable as fallback. $($_.Exception.Message)"
-    }
-
-    $existingNumber = Get-ExistingExecutableReleaseNumber
-    if ($existingNumber -gt 0) {
-        return $(if ($isDirty) { $existingNumber + 1 } else { $existingNumber })
-    }
-    return 1
-}
-
 if ([string]::IsNullOrWhiteSpace($PublishDir)) {
     $PublishDir = $projectRoot
 } elseif (-not [System.IO.Path]::IsPathRooted($PublishDir)) {
@@ -145,14 +62,11 @@ if ([string]::IsNullOrWhiteSpace($SourceRevisionId)) {
 if ([string]::IsNullOrWhiteSpace($SourceRevisionId)) {
     throw "Source revision could not be determined."
 }
-if ($ReleaseNumber -lt 0) {
-    throw "ReleaseNumber cannot be negative."
+if ($ReleaseNumber -eq 0 -and $env:RELEASE_NUMBER) {
+    $ReleaseNumber = [int]$env:RELEASE_NUMBER
 }
-if ($ReleaseNumber -eq 0) {
-    $ReleaseNumber = Resolve-ReleaseNumber $SourceRevisionId
-}
+$ReleaseNumber = & (Join-Path $programDir 'Get-ReleaseNumber.ps1') -ExpectedNumber $ReleaseNumber
 Write-Host "Release number: $ReleaseNumber"
-Test-ChangelogHasEntry $ReleaseNumber
 $portableStage = if ($StagingDirectory) { [IO.Path]::GetFullPath($StagingDirectory, $projectRoot) } else {
     Join-Path $projectRoot ('artifacts\agent-runs\portable-publish-' + $ReleaseNumber + '-' + [Guid]::NewGuid().ToString('N'))
 }
