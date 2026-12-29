@@ -83,7 +83,6 @@ public partial class MainWindow : Window
     private DispatcherTimer? _memoryEstimateWait;
     private int _memoryEstimateWaitStep;
     private int _packMemoryGeneration;
-    private bool _selectedNativeRuntime;
     private bool _bugReportSending;
     private long _transferBytesCurrent;
     private long _transferBytesTotal;
@@ -107,7 +106,6 @@ public partial class MainWindow : Window
     private bool _minecraftRunning;
     private bool _minecraftPreparing;
     private bool _playRequested;
-    private CancellationTokenSource? _nativePlayCancellation;
     private string? _playProgressText;
     private bool _shutdownStarted;
     private bool _shutdownComplete;
@@ -943,9 +941,9 @@ public partial class MainWindow : Window
             // Keep the published path on the wire across local folder renames.
             PackName = _catalog?.CompatibilityPathFor(settings.ClientRelativePath) ?? settings.ClientRelativePath,
             Release = UpdateService.CurrentReleaseNumber,
-            State = _minecraftRunning && !NativeLaunchPending
+            State = _minecraftRunning
                 ? SteamPresenceCodec.StateInGame
-                : _minecraftPreparing || NativeLaunchPending
+                : _minecraftPreparing
                     ? SteamPresenceCodec.StatePreparing
                     : SteamPresenceCodec.StateIdle,
             IsSkinAvailable = skin.IsAvailable,
@@ -1312,12 +1310,6 @@ public partial class MainWindow : Window
 
     private async void PlayButton_Click(object sender, RoutedEventArgs e)
     {
-        if (CanCancelNativeLaunch && _nativePlayCancellation is { } cancellation)
-        {
-            cancellation.Cancel();
-            RefreshUi();
-            return;
-        }
         var steamStatus = _steamClient?.Status;
         if (_shutdownStarted || GameNeedsLauncher || !SelectedBuildIsReady ||
             !SteamRecoveryPolicy.HasMatchingIdentity(steamStatus, _identityService?.Binding) ||
@@ -1330,9 +1322,6 @@ public partial class MainWindow : Window
     private async Task PlaySelectedBuildAsync(PlayLaunchCoordinator launch, ClientBuildViewModel build,
         SteamClientStatus? steamStatus, CancellationToken token)
     {
-        using var cancellation = _selectedNativeRuntime ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
-        _nativePlayCancellation = cancellation;
-        if (cancellation is not null) token = cancellation.Token;
         using var packUse = _maintenance?.ProtectPack(build.RelativePath);
         _playRequested = true;
         _minecraftPreparing = true;
@@ -1348,7 +1337,7 @@ public partial class MainWindow : Window
             CommitPlayerName(launchNickname);
             if (launchNickname.Length == 0)
                 throw new InvalidOperationException("Не удалось взять никнейм из Steam. Придумайте и сохраните никнейм.");
-            if (!_selectedNativeRuntime) ApplyMemoryText();
+            ApplyMemoryText();
 
             var launcherDataRefresh = _launcherDataByPack.GetValueOrDefault(build.RelativePath, Task.CompletedTask);
             var runtimeProgress = new Progress<RuntimePreparationProgress>(progress =>
@@ -1371,7 +1360,6 @@ public partial class MainWindow : Window
         }
         finally
         {
-            _nativePlayCancellation = null;
             _playRequested = false;
             _minecraftPreparing = _minecraft?.IsClientPreparing == true;
             if (!_shutdownStarted)
@@ -1381,11 +1369,6 @@ public partial class MainWindow : Window
             }
         }
     }
-
-    private bool NativeLaunchPending => _nativePlayCancellation is not null;
-
-    private bool CanCancelNativeLaunch => !_shutdownStarted &&
-        _nativePlayCancellation is { IsCancellationRequested: false };
 
     private async Task ShowPreparedPackAsync(string relativePath, string packHash)
     {
@@ -2563,7 +2546,6 @@ public partial class MainWindow : Window
             RuntimePreparationStage.Downloading or
             RuntimePreparationStage.InstallingJava or
             RuntimePreparationStage.InstallingLoader or
-            RuntimePreparationStage.PreparingNativeGame or
             RuntimePreparationStage.Verifying;
         PlayProgressBar.Visibility = busy || progress.Stage == RuntimePreparationStage.Ready
             ? Visibility.Visible
@@ -2808,7 +2790,7 @@ public partial class MainWindow : Window
 
     private void ApplyMemoryText()
     {
-        if (!_selectedNativeRuntime && _settings is not null)
+        if (_settings is not null)
             SetMemoryGb(int.TryParse(MemoryTextBox.Text.Trim(), out var memoryGb) && memoryGb >= MinHeapGb
                 ? memoryGb
                 : _settings.MaxHeapGb);
@@ -2843,8 +2825,7 @@ public partial class MainWindow : Window
         var wanted = _settings.ClientRelativePath;
         var generation = ++_packMemoryGeneration;
         var hasBuilds = _builds.Count != 0;
-        _selectedNativeRuntime = hasBuilds && SelectedPackUsesNativeRuntime(wanted);
-        if (!hasBuilds || _selectedNativeRuntime)
+        if (!hasBuilds)
         {
             StopMemoryEstimateWait();
             if (!hasBuilds) MemoryTextBox.ToolTip = null;
@@ -2882,20 +2863,6 @@ public partial class MainWindow : Window
             CancellationToken.None,
             TaskContinuationOptions.None,
             TaskScheduler.FromCurrentSynchronizationContext());
-    }
-
-    private bool SelectedPackUsesNativeRuntime(string relativePath)
-    {
-        if (_paths is not null && !string.IsNullOrWhiteSpace(relativePath))
-        {
-            var pack = _paths.CombineUnderPacks(relativePath);
-            if (PackManifestService.HasManifest(pack))
-            {
-                try { return PackManifestService.Load(pack).NativeRuntime is not null; }
-                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException) { }
-            }
-        }
-        return _catalog?.Find(relativePath)?.Content.NativeProject is not null;
     }
 
     /// <summary>
@@ -2988,15 +2955,6 @@ public partial class MainWindow : Window
     private void RefreshMemoryEstimate()
     {
         var hasBuilds = _builds.Count != 0;
-        if (hasBuilds && _selectedNativeRuntime)
-        {
-            _recommendedMemoryGb = null;
-            MemoryTextBox.ToolTip = "Памятью управляет сама игра.";
-            MemoryEstimateButton.IsEnabled = false;
-            MemoryEstimateText.Text = "Управляет игра";
-            MemoryEstimateText.ToolTip = MemoryTextBox.ToolTip;
-            return;
-        }
         var estimateGb = hasBuilds
             ? MemorySizingService.GetRecommendedMemoryGb(PackForMemory(), VideoMemoryProfile.Measure(), MeasuredForMemory())
             : MemorySizingService.GetDefaultHeapGb();
@@ -3106,20 +3064,17 @@ public partial class MainWindow : Window
         RefreshPlayerNameEditor(settingsEnabled);
         BuildComboBox.IsEnabled = configurationEnabled && _builds.Count > 1;
         BuildPlaceholderText.Visibility = _builds.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        // During native preparation the same button can cancel the pending launch.
-        if (_minecraftRunning && !NativeLaunchPending)
+        if (_minecraftRunning)
         {
             PlayButtonText.Text = "Игра запущена";
             PlayProgressBar.Visibility = Visibility.Collapsed;
             PlayButton.IsHitTestVisible = true;
             PlayButton.IsEnabled = false;
         }
-        else if (_minecraftPreparing || NativeLaunchPending)
+        else if (_minecraftPreparing)
         {
-            PlayButtonText.Text = _nativePlayCancellation is { IsCancellationRequested: true }
-                ? "Отмена запуска"
-                : _playProgressText ?? "Проверка сборки";
-            PlayButton.IsHitTestVisible = CanCancelNativeLaunch;
+            PlayButtonText.Text = _playProgressText ?? "Проверка сборки";
+            PlayButton.IsHitTestVisible = false;
             PlayButton.IsEnabled = true;
         }
         else
@@ -3134,7 +3089,7 @@ public partial class MainWindow : Window
             else if (hasBuild && !SelectedBuildIsReady)
                 PlayButtonText.Text = _selectedLaunchError is null ? "Проверка сборки" : "Сборка недоступна";
         }
-        PlayButton.ToolTip = CanCancelNativeLaunch ? "Нажмите, чтобы отменить запуск" :
+        PlayButton.ToolTip =
             HasUnsavedPlayerName ? "Сначала сохраните никнейм" : hasBuild ? _selectedLaunchError : null;
         // Preparing a pack is a long wait and the skin is only read when the
         // client itself starts, so there is room to change it right up to then.
@@ -3204,7 +3159,7 @@ public partial class MainWindow : Window
         // quiet with the button and speaks only when a transfer is possible or
         // already running.
         TransferProgressArea.IsEnabled = _transferActive || canTransfer;
-        MemoryTextBox.IsEnabled = settingsEnabled && !_selectedNativeRuntime;
+        MemoryTextBox.IsEnabled = settingsEnabled;
         MemoryEstimateButton.IsEnabled = settingsEnabled && _recommendedMemoryGb.HasValue && _memoryEstimateWait?.IsEnabled != true;
         // A ready update can be requested without Steam. While a game is
         // active the request stays queued until the local services can stop.

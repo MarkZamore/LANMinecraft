@@ -15,7 +15,7 @@ internal static class WorldPlayerStorage
     public static string ForMinecraft(string? minecraftVersion)
     {
         if (minecraftVersion == "1.6.4") return Legacy;
-        // Java Edition 26.1 introduced this layout, which Horizon 26.3 also writes.
+        // Java Edition 26.1 introduced this layout.
         return Version.TryParse(minecraftVersion, out var version) && version.Major == 26 && version.Minor is >= 1 and <= 3
             ? NestedUuid : Uuid;
     }

@@ -1,5 +1,3 @@
-using System.ComponentModel;
-using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -14,7 +12,6 @@ public sealed class MinecraftWindowPlacementService
     // re-download for an unrelated change.
     private const int CacheGeneration = 1;
     private const int WindowStyleIndex = -16;
-    private const int ExtendedWindowStyleIndex = -20;
     private const uint GetOwner = 4;
     private const uint ShowNormal = 1;
     private const uint ShowMaximized = 3;
@@ -35,7 +32,6 @@ public sealed class MinecraftWindowPlacementService
     private const long WindowStyleCaption = 0x00C00000L;
     private const long WindowStyleThickFrame = 0x00040000L;
     private const long WindowStylePopup = 0x80000000L;
-    private const long ToolWindowExtendedStyle = 0x00000080L;
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan SaveDelay = TimeSpan.FromSeconds(1);
 
@@ -321,41 +317,7 @@ public sealed class MinecraftWindowPlacementService
         return found;
     }
 
-    internal static int NativeGameWindowProcessId(Process root)
-    {
-        try
-        {
-            if (root.HasExited) return 0;
-            var processId = root.Id;
-            var startedAt = root.StartTime.ToUniversalTime();
-            var tree = GameProcessTree.Expand([processId]);
-            var window = FindMinecraftWindow(processId, IsChild);
-            return window != nint.Zero && !root.HasExited && GetWindowThreadProcessId(window, out var owner) != 0
-                ? owner : 0;
-
-            bool IsChild(int candidate)
-            {
-                if (!tree.Contains(candidate)) return false;
-                try
-                {
-                    // An orphan from an earlier process using the same PID
-                    // cannot have started after this exact bootstrap.
-                    using var child = Process.GetProcessById(candidate);
-                    return child.StartTime.ToUniversalTime() >= startedAt;
-                }
-                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception)
-                {
-                    return false;
-                }
-            }
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
-        {
-            return 0;
-        }
-    }
-
-    private static nint FindMinecraftWindow(int processId, Func<int, bool>? nativeChild = null)
+    private static nint FindMinecraftWindow(int processId)
     {
         nint bestWindow = nint.Zero;
         long bestScore = long.MinValue;
@@ -368,7 +330,7 @@ public sealed class MinecraftWindowPlacementService
 
             var ownerThreadId = GetWindowThreadProcessId(window, out var ownerProcessId);
             if (ownerThreadId == 0 ||
-                (ownerProcessId != processId && nativeChild?.Invoke(ownerProcessId) != true) ||
+                ownerProcessId != processId ||
                 !GetWindowRect(window, out var bounds) || !IsValid(bounds))
             {
                 return true;
@@ -385,9 +347,7 @@ public sealed class MinecraftWindowPlacementService
             var className = GetWindowClass(window);
             var isGlfw = string.Equals(className, "GLFW30", StringComparison.OrdinalIgnoreCase);
             var hasMinecraftTitle = title.Contains("Minecraft", StringComparison.OrdinalIgnoreCase);
-            var auxiliaryWindow = className is "#32770" or "ConsoleWindowClass" ||
-                (GetWindowLongPtr(window, ExtendedWindowStyleIndex).ToInt64() & ToolWindowExtendedStyle) != 0;
-            if (nativeChild is null ? !isGlfw && !hasMinecraftTitle : auxiliaryWindow)
+            if (!isGlfw && !hasMinecraftTitle)
             {
                 return true;
             }

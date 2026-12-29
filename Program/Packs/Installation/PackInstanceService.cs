@@ -247,8 +247,7 @@ public sealed partial class PackInstanceService : IDisposable
         string? conflictRoot = null;
         string GetConflictRoot() => conflictRoot ??= CreateConflictRoot(packRelativePath);
         RemoveVerifiedRetiredFiles(packDir, gameDir, token);
-        if (descriptor.NativeRuntime is null)
-            EnsureMods(packDir, gameDir, state, managedPaths, _steamTransportForPack(descriptor), GetConflictRoot, token);
+        EnsureMods(packDir, gameDir, state, managedPaths, _steamTransportForPack(descriptor), GetConflictRoot, token);
         if (managedFiles is not null)
         {
             EnsureArchiveFolders(packDir);
@@ -611,7 +610,6 @@ public sealed partial class PackInstanceService : IDisposable
             var name = Path.GetFileName(entry);
             if (string.Equals(name, "mods", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(name, descriptor.ClientJar, StringComparison.OrdinalIgnoreCase) ||
-                (descriptor.NativeRuntime is not null && name.Equals(PackManifestService.NativePayloadRoot, StringComparison.OrdinalIgnoreCase)) ||
                 string.Equals(name, PackManifestService.ManifestFileName, StringComparison.OrdinalIgnoreCase) ||
                 PortablePackSyncService.IsServiceRelativePath(name) ||
                 InstanceOwnedDirectories.Contains(name) ||

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Корень и UI | App и MainWindow показывают интерфейс, передают команды и отображают состояние. UI декодирует фон и значки из файлов, проверенных нативным загрузчиком. | WindowCanvasTests, DesignTokensTests |
 | Session | LauncherSession собирает сервисы и завершает операции перед их освобождением. | StartupPreparationPriorityTests, LauncherSessionTests |
-| Launch | PlayLaunchCoordinator готовит выбранную ревизию и передаёт её хеш и подготовленные данные игровому процессу. PackPreparationDownloadService объединяет загрузки сборки и её внешних файлов. MinecraftProcessService владеет запуском и наблюдением за процессом. | PackPlayFreshManifestTests, PackPreparationDownloadTests, NativeClientLaunchTests |
+| Launch | PlayLaunchCoordinator готовит выбранную ревизию и передаёт её хеш и подготовленные данные игровому процессу. PackPreparationDownloadService объединяет загрузки сборки и её внешних файлов. MinecraftProcessService владеет запуском и наблюдением за процессом. | PackPlayFreshManifestTests, PackPreparationDownloadTests, MinecraftLaunchFailureTests |
 | Packs/Catalog | PackCatalogService определяет карточки и готовность к запуску. OfflineCatalogSeed открывает локальные архивы карточек. | PackCatalogStagedStartupTests, CatalogSourceMarkerTests |
 | Packs/Sources | PackSourceResolver выбирает источник установки по состоянию каталога, локальной записи и прежним идентификаторам сборки. PackCatalogIndex читает опубликованный индекс и встроенный снимок. | CatalogSourceMarkerTests, PackCatalogAuthorityTests, PortablePackSyncServiceTests |
 | Packs/Installation | PortablePackSyncService подготавливает и применяет проверенный снимок. Доступ к установленной папке согласуют синхронизация, подготовка запуска, импорт, удаление, миграция и обслуживание. | PortablePackSyncServiceTests, BuildRemovalServiceTests, PackRenameMigrationTests |
@@ -14,8 +14,6 @@
 | Worlds/Storage и Worlds/Transfer | Хранилище владеет сохранениями и профилями. WorldTransferService согласует передачу, WorldTransferStorage устанавливает принятый мир, TransferPacing оценивает ход передачи. Журнал помогает восстановиться после сбоя. | WorldTransferHandshakeTests, WorldTransferLifecycleTests, WorldTransferArchiveTests, TransferPacingTests |
 | Steam | Загрузка проверенной DLL Steam, сессия, идентичность, транспорт и маршрутизация. Потребители передают данные через IPeerTransport и зарегистрированные обработчики протоколов. | SteamBootstrapTests, PeerConnectionRouterTests, SteamIdentityServiceTests |
 | Infrastructure, Settings, Maintenance, Updates, Diagnostics | Пути, атомарная запись, настройки, уборка, обновление EXE и поддержка. GuardedFileSystem выполняет общие операции с файлами через проверенные дескрипторы Windows. Нативный Bootstrap работает перед WPF. | PortabilityTests, LauncherStorageCleanupTests, FunctionalAuditTests, NativePortableHostTests |
-
-Для нативной сборки подготовка остаётся активной до появления видимого игрового окна в дереве её процессов. Повторное нажатие кнопки во время подготовки отменяет этот запуск. Проверка и загрузка игровых ресурсов выполняются подготовщиком, входящим в поставку сборки.
 
 Время игры хранится в `Minecraft/Personal/time.json`. В объекте JSON каждому имени репозитория сборки из библиотеки соответствует целое число миллисекунд, например `{"Better-Vanilla": 13440000}`. После подтверждения запуска отдельный нативный наблюдатель сохраняет время до завершения игры, включая работу с закрытым лаунчером. Время личных сборок не записывается. Уборщик удаляет прежний файл `time` из корня `Personal`. Файл `time.json` можно редактировать и переносить при закрытой игре и лаунчере.
 
@@ -59,8 +57,6 @@ LANMinecraft.exe ищет установку рядом с собой. След�
 | Minecraft/Worlds | Сохранения. Ссылка saves игрового экземпляра указывает только на папку миров соответствующей сборки. |
 
 В Launcher папка Bootstrap содержит приложение и зависимости нативного старта, а Temp и DotNetBundles обслуживает загрузчик. PackRuntimes хранит состояние игровых рантаймов по сборкам. LauncherRuntime — совместимый кеш старого извлечения лаунчера. JavaRuntimes и Shared переиспользуются разными сборками. В Personal папка Temp содержит временные данные игры и загрузок. PackRenames, ProfileTransactions, Transfers и Backups нужны для восстановления после прерывания и хранятся отдельно от Temp.
-
-`Shared/NativeRuntimes/<SHA-256 архива>` содержит общие проверенные игровые файлы, а `Shared/NativePrepared` хранит подготовленные ресурсы по хешам входов. Дескриптор сборки закрепляет архив и инвентарь рантайма. Моды и оформление остаются в `Packs`, состояние запуска остаётся в `PackRuntimes` конкретной сборки. [Подготовка общей поставки](../../tools/NATIVE-RUNTIME-RELEASE.md).
 
 Версия структуры записывается в файле `Minecraft/Launcher/.storage-layout.json`. Значение `schemaVersion` 1 означает, что прежние `Runtimes` и `Runtime` перенесены безопасно или отсутствовали. Пока перенос отложен, сохраняются старые данные и доступ к проверенным локальным копиям. Новая установка и установка с завершённым переносом используют `PackRuntimes` и `LauncherRuntime`. Подробнее см. [версия структуры Minecraft](../../tools/PORTABILITY.md#версия-структуры-minecraft).
 

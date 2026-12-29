@@ -21,8 +21,7 @@ public sealed class PackHashService : IDisposable
         "defaultconfigs",
         "resourcepacks",
         "data",
-        "patchouli_books",
-        PackManifestService.NativePayloadRoot
+        "patchouli_books"
     };
 
     private static readonly string[] IncludedFiles = { PackManifestService.ManifestFileName, "options.txt" };
@@ -128,8 +127,7 @@ public sealed class PackHashService : IDisposable
                 var slash = relative.IndexOf('/');
                 var included = slash < 0
                     ? IncludedFiles.Contains(relative, StringComparer.OrdinalIgnoreCase)
-                    : IncludedRoots.Contains(relative[..slash], StringComparer.OrdinalIgnoreCase) ||
-                      relative.StartsWith(PackManifestService.NativePayloadRoot + "/", StringComparison.OrdinalIgnoreCase);
+                    : IncludedRoots.Contains(relative[..slash], StringComparer.OrdinalIgnoreCase);
                 if (!included || ShouldSkip(relative)) continue;
                 var file = Path.Combine(clientDir, relative.Replace('/', Path.DirectorySeparatorChar));
                 EnsureOrdinaryManagedPath(clientDir, relative);

@@ -212,8 +212,7 @@ public sealed class RuntimeComponentService
                 handles.Add(prepared.Handle);
             }
             using var scope = RuntimeComponentContext.Use(snapshot);
-            var javaId = descriptor.NativeRuntime is null && descriptor.Loader.Type != PackLoaderKind.Native
-                ? JavaRuntimeCatalog.RequiredFor(descriptor).RuntimeId : null;
+            var javaId = JavaRuntimeCatalog.RequiredFor(descriptor).RuntimeId;
             var selection = new Selection(1, pack, descriptor.DescriptorHash, snapshot.CatalogJson,
                 snapshot.Sha256, snapshot.Artifacts.Where(artifact => paths.ContainsKey(artifact.Id)).Select(artifact => artifact.Sha256).Distinct().ToArray(), javaId);
             var selectionPath = SelectionPath(_paths, pack);

@@ -219,7 +219,7 @@ public sealed class ControlsPresetService(Logger? logger = null)
         {
             var descriptor = PackManifestService.HasManifest(packDirectory) ? PackManifestService.Load(packDirectory) : null;
             existing = OptionsDefaultsService.PrepareInitialPresetOptions(
-                packDirectory, descriptor?.MinecraftVersion ?? "", descriptor?.NativeRuntime is not null);
+                packDirectory, descriptor?.MinecraftVersion ?? "");
         }
 
         var (merged, changed) = Merge(existing, preset.Entries);

@@ -147,7 +147,7 @@ internal static partial class JavaRuntimeStorage
                     RequireOrdinaryPath(paths, descriptorPath);
                     if (!MinecraftProcessService.HasPackData(pack)) continue;
                     var descriptor = PackManifestService.Load(pack);
-                    if (descriptor.NativeRuntime is null) needed.Add(JavaRuntimeCatalog.RequiredFor(descriptor).RuntimeId);
+                    needed.Add(JavaRuntimeCatalog.RequiredFor(descriptor).RuntimeId);
                 }
             }
 

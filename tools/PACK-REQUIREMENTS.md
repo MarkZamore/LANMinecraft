@@ -25,8 +25,6 @@
 | | Nuclear Tech Reborn | 1.12.2 | 139 | Низкие |
 | Классика и альтернативные режимы | Better Vanilla | 26.3 | 212 | Средние |
 | | Minecraft Java Edition | 26.3 | 3 | Средние |
-| | Minecraft Rust Edition | 26.3 | 0 | Средние |
-| | Minecraft Rust Mods | 26.3 | 37 | Средние |
 | | Hide and Hunt | 26.3 | 47 | Средние |
 | Скайблоки | All in One | 1.16.5 | 113 | Низкие |
 | | All the Mods 10 To the Sky | 1.21.1 | 355 | Высокие |
@@ -34,4 +32,4 @@
 
 - Команда All The Mods рекомендует 16 ГБ системной памяти для комфортной игры. Автор ATM10 To the Sky рекомендует выделять 6–8 ГБ игре. В Modified дополнительно предусмотрена память для локальной модели. [Документация ATM](https://allthemods.github.io/alltheguides/) · [Страница ATM10 To the Sky](https://www.curseforge.com/minecraft/modpacks/all-the-mods-10-sky)
 - Автор Desolate Planet советует выделять 6–8 ГБ и рекомендует 8 ГБ при наличии свободной памяти. Feed The Beast указывает для Inferno 4 ГБ как минимум и 6 ГБ как рекомендацию. [FAQ Desolate Planet](https://www.curseforge.com/minecraft/modpacks/desolate-planet) · [Страница FTB Inferno](https://www.feed-the-beast.com/modpacks/99-ftb-inferno)
-- Для текущей Java Edition Mojang указывает 8 ГБ системной памяти с дискретной видеокартой либо 12 ГБ со встроенной как минимум, 16 ГБ как рекомендацию и отдельные условия для GPU. Применённый в Rust сборках Horizon не использует Java. На Windows его движку нужна видеокарта с Vulkan или DirectX 12. [Требования Mojang](https://www.minecraft.net/en-us/article/minecraft-java-edition-system-requirements) · [Закреплённая ревизия Horizon](https://github.com/tr4m0ryp/Minecraft-rust/blob/2ebf00a0281c592f79191e76fce0e7d522c6f425/README.md#download)
+- Для текущей Java Edition Mojang указывает 8 ГБ системной памяти с дискретной видеокартой либо 12 ГБ со встроенной как минимум, 16 ГБ как рекомендацию и отдельные условия для GPU. [Требования Mojang](https://www.minecraft.net/en-us/article/minecraft-java-edition-system-requirements)

@@ -9,8 +9,7 @@ public enum PackLoaderKind
     NeoForge,
     Fabric,
     Quilt,
-    LegacyFabric,
-    Native
+    LegacyFabric
 }
 
 internal static class PackLoaderNames
@@ -28,18 +27,6 @@ internal static class PackLoaderNames
 
 public sealed record PackLoaderDescriptor(PackLoaderKind Type, string? Version);
 
-public sealed record NativePackRuntimeDescriptor(string Executable, string Platform, string Adapter, string Version)
-{
-    public NativeSharedRuntimeDescriptor? SharedRuntime { get; init; }
-}
-
-public sealed record NativeSharedRuntimeDescriptor(int SchemaVersion, string Id, string Version, string Platform,
-    PackSyncSource Source, NativeSharedRuntimeArchive Archive, IReadOnlyList<NativeSharedRuntimeFile> Files);
-
-public sealed record NativeSharedRuntimeArchive(string Name, string Sha256, long SizeBytes);
-
-public sealed record NativeSharedRuntimeFile(string Path, long SizeBytes, string Sha256);
-
 public sealed record PackRuntimeDescriptor(
     int SchemaVersion,
     string MinecraftVersion,
@@ -50,7 +37,6 @@ public sealed record PackRuntimeDescriptor(
     /// <summary>An explicit Java feature release requested by the pack.</summary>
     public int? JavaMajorVersion { get; init; }
     public bool PreserveWorldSettingsOnShare { get; init; }
-    public NativePackRuntimeDescriptor? NativeRuntime { get; init; }
 }
 
 public enum RuntimePreparationStage
@@ -64,8 +50,7 @@ public enum RuntimePreparationStage
     Verifying,
     Ready,
     Failed,
-    RepairingPackStructure,
-    PreparingNativeGame
+    RepairingPackStructure
 }
 
 /// <summary>

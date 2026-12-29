@@ -102,8 +102,6 @@ public sealed partial class PackRuntimeService : IDisposable
     {
         var packDirectory = _paths.CombineUnderPacks(packRelativePath);
         var descriptor = PackManifestService.Load(packDirectory);
-        if (descriptor.NativeRuntime is not null)
-            throw new InvalidOperationException("Native clients do not use the Java pack runtime.");
         if (!_providers.TryGetValue(descriptor.Loader.Type, out var provider))
             throw new NotSupportedException($"Unsupported loader: {descriptor.Loader.Type}");
         // A pack may bring the client jar or leave it to be fetched. One that

@@ -59,13 +59,11 @@ internal sealed class PlayLaunchCoordinator(
         if (packHash == "missing")
             throw new InvalidOperationException($"Pack validation failed: ./Minecraft/Packs/{relativePath} is missing.");
 
-        if (PackManifestService.Load(packDirectory).NativeRuntime is null)
-        {
-            var instance = paths.CombineUnderInstances(relativePath);
-            var removed = controlsPreset.RemoveDuplicateMappings(instance);
-            if (removed > 0) reportState($"Repaired the controls file: {removed} repeated line(s)");
-            _minimapReset.Apply(packDirectory, instance);
-        }
+        _ = PackManifestService.Load(packDirectory);
+        var instance = paths.CombineUnderInstances(relativePath);
+        var removed = controlsPreset.RemoveDuplicateMappings(instance);
+        if (removed > 0) reportState($"Repaired the controls file: {removed} repeated line(s)");
+        _minimapReset.Apply(packDirectory, instance);
 
         token.ThrowIfCancellationRequested();
         await showPreparedPack(packHash).WaitAsync(token);

@@ -50,8 +50,6 @@ public sealed class CatalogPresentationTests
             pack.Content.MinecraftVersion = "26.3";
             Assert.Equal(PackRequirementTag.Medium, pack.Requirements);
             pack.Content.MinecraftVersion = "1.20.1";
-            pack.Content.NativeProject = new CatalogNativeProject("Native", "Release", new string('a', 40));
-            Assert.Equal(PackRequirementTag.Medium, pack.Requirements);
             pack = pack.WithLibraryPresentation(pack.Entry with
                 { LibraryGroup = "Test group", RequirementsLevel = "high" });
             var window = WindowCanvasTests.LoadWindow();
@@ -183,51 +181,6 @@ public sealed class CatalogPresentationTests
             WindowCanvasTests.LayoutWindow(window, new Size(1000, 800));
             Assert.Equal("Дополнительные моды", ((TextBlock)library.FindName("ModsHeading")).Text);
             Assert.Equal(Visibility.Collapsed, ((Expander)library.FindName("LibrariesSection")).Visibility);
-            return true;
-        });
-    }
-
-    [Fact]
-    public void EmptyNativeDetailHidesTheModSectionAndRoutesOnlyTheProjectLink()
-    {
-        WindowCanvasTests.OnAStaThread(() =>
-        {
-            var pack = ModifiedPack();
-            pack.Content.NativeProject = new CatalogNativeProject("Example Engine", "Nightly 2026-11-05",
-                new string('a', 40), "https://example.org/engine");
-            pack.Content.Mods = [];
-            pack.Content.VisibleModIds = null;
-            pack.BuildTree();
-            var window = WindowCanvasTests.LoadWindow();
-            var library = (PackLibraryView)window.FindName("LibraryView");
-            foreach (UIElement child in ((Grid)window.FindName("RootGrid")).Children)
-                if (child != library) child.Visibility = Visibility.Hidden;
-            library.Visibility = Visibility.Visible;
-            library.SetCatalog([pack]);
-            library.ShowDetails(pack);
-            WindowCanvasTests.LayoutWindow(window, new Size(1000, 800));
-            Assert.Equal(Visibility.Collapsed, ((FrameworkElement)library.FindName("ModsSection")).Visibility);
-            var link = (Hyperlink)library.FindName("PackProjectLink");
-            Assert.Equal(pack.WebsiteUri, link.NavigateUri);
-            var opened = new List<Uri>();
-            library.ModPageRequested += opened.Add;
-            library.MembershipRequested += _ => throw new InvalidOperationException("Link changed pack membership.");
-            link.RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
-            Assert.Equal(pack.WebsiteUri, Assert.Single(opened));
-            Assert.Contains("Example Engine", pack.VersionLabel);
-
-            pack.Content.ShowNativeProject = false;
-            Assert.Equal("Minecraft 1.20.1 (0 модов)", pack.VersionLabel);
-            Assert.Null(pack.WebsiteUri);
-            Assert.NotNull(pack.Content.NativeProject);
-            Assert.False(pack.ShowModSection);
-            pack.Content.NativeProject = pack.Content.NativeProject with { WebsiteUrl = null };
-            using var hiddenPage = new PackDetailPage(pack);
-            hiddenPage.Measure(new Size(1000, 800));
-            hiddenPage.Arrange(new Rect(0, 0, 1000, 800));
-            var hiddenLink = (Hyperlink)hiddenPage.FindName("PackProjectLink");
-            Assert.Null(hiddenLink.NavigateUri);
-            Assert.Equal(Visibility.Collapsed, ((TextBlock)hiddenLink.Parent).Visibility);
             return true;
         });
     }

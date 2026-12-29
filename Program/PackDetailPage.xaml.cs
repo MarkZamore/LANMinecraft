@@ -139,11 +139,6 @@ public partial class PackDetailPage : UserControl, IDisposable
             ProjectPageRequested?.Invoke(uri);
         e.Handled = true;
     }
-    private void PackProjectLink_Click(object sender, RoutedEventArgs e)
-    {
-        if (pack.WebsiteUri is { } uri) ProjectPageRequested?.Invoke(uri);
-        e.Handled = true;
-    }
     public void Dispose()
     {
         DetailScroll.LayoutUpdated -= RestoreOffset;

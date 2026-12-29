@@ -435,12 +435,6 @@ public sealed class MinecraftProcessService
 
         var descriptor = PackManifestService.Load(packDir);
         var identityContext = _identityService.ResolveContext(settings);
-        if (descriptor.NativeRuntime is not null)
-        {
-            await StartNativeClientAsync(settings, identityContext, packDir, packRelativePath, descriptor,
-                packHash, runtimeProgress, token).ConfigureAwait(false);
-            return;
-        }
         using var components = await new RuntimeComponentService(_paths, _logger)
             .PrepareAsync(packRelativePath, descriptor, runtimeProgress, token).ConfigureAwait(false);
         using var componentScope = RuntimeComponentContext.Use(components);
@@ -712,76 +706,21 @@ public sealed class MinecraftProcessService
         _logger.Info($"Minecraft client started with profile {runtime.ProfileId}.");
     }
 
-    private async Task StartNativeClientAsync(AppSettings settings, LocalIdentityContext identityContext,
-        string packDir, string packRelativePath, PackRuntimeDescriptor descriptor, string packHash,
-        IProgress<RuntimePreparationProgress>? progress, CancellationToken token)
-    {
-        var runtime = descriptor.NativeRuntime!;
-        progress?.Report(new(RuntimePreparationStage.Verifying, "Проверка файлов игры"));
-        NativeRuntimeFiles? files = await Task.Run(() => NativeRuntimeFiles.Open(packDir, descriptor, token, _paths, _packSync, progress), token)
-            .ConfigureAwait(false);
-        try
-        {
-            var instance = await _packInstances.PrepareAsync(packRelativePath, token).ConfigureAwait(false);
-            var gameDir = instance.GameDirectory;
-            new OptionsDefaultsService(_logger).Apply(packDir, gameDir, descriptor.MinecraftVersion, native: true);
-            var executable = files.ExecutablePath;
-            var skinRegistryPath = _skinService.PrepareRegistry(settings, identityContext);
-            var identityRegistryPath = _identityRegistry.Prepare(identityContext);
-
-            var buildWorlds = WorldLocations.ForBuild(_paths.Worlds, packRelativePath);
-            if (Directory.Exists(buildWorlds) && (File.GetAttributes(buildWorlds) & FileAttributes.ReparsePoint) != 0)
-                throw new InvalidDataException("The worlds directory cannot be a filesystem link.");
-            new SavesFolderService(_logger).Prepare(_paths.Worlds, gameDir, packRelativePath);
-            if (!SavesFolderService.PointsAt(Path.Combine(gameDir, SavesFolderService.SavesFolderName), buildWorlds))
-                throw new InvalidDataException("Не удалось подключить папку миров к нативной сборке.");
-            _playerProfiles.PrepareWorldsForLaunch(_paths.Worlds, identityContext, packRelativePath, descriptor);
-
-            Volatile.Write(ref _lastJavaPath, "");
-            Volatile.Write(ref _lastGameVersion, descriptor.MinecraftVersion);
-            Volatile.Write(ref _lastProfileId, $"{runtime.Adapter}/{runtime.Version}");
-            var worldSession = WorldLaunchSession.Capture(packDir, packRelativePath, gameDir, packHash,
-                descriptor, identityContext, DateTimeOffset.UtcNow);
-            var process = new Process
-            {
-                StartInfo = NativeClientLaunch.CreateStartInfo(_paths, identityContext, packRelativePath,
-                    gameDir, executable, runtime.Version, skinRegistryPath, identityRegistryPath,
-                    runtime.SharedRuntime is null ? null : packDir)
-            };
-            using var noticeOverlay = NoticeOverlay.PrepareSession(native: true);
-            process.StartInfo.Environment["LANMINECRAFT_NOTICE_DIRECTORY"] = noticeOverlay.Directory;
-            progress?.Report(new(RuntimePreparationStage.PreparingNativeGame, NativeStartupProgress.PreparationMessage));
-            var lifetime = files;
-            files = null;
-            await RunClientAsync(process, packRelativePath, gameDir, worldSession, token,
-                nativeExecutable: executable, nativeFiles: lifetime, afterStart: noticeOverlay.BindProcess,
-                nativeStartup: new NativeStartupProgress(progress)).ConfigureAwait(false);
-            progress?.Report(new(RuntimePreparationStage.Ready, "Игра запущена", 1));
-            _logger.Info($"Native client started with profile {runtime.Adapter}/{runtime.Version}.");
-        }
-        finally
-        {
-            files?.Dispose();
-        }
-    }
-
     private async Task RunClientAsync(Process process, string packRelativePath, string gameDir,
         WorldLaunchSession worldSession, CancellationToken token, Action? beforeStart = null,
         Action<Process>? afterStart = null, int heapGb = 0, VideoMemoryProfile video = default,
-        int installedGb = 0, string? nativeExecutable = null, NativeRuntimeFiles? nativeFiles = null,
-        Func<JavaLaunchArgumentFile?>? prepareArguments = null, NativeStartupProgress? nativeStartup = null)
+        int installedGb = 0, Func<JavaLaunchArgumentFile?>? prepareArguments = null)
     {
         var startupOutput = new StartupOutputBuffer();
+        Task? monitor = null;
         var started = false;
         var processId = 0;
         ulong? javaPlaytimeStart = null;
-        Task? monitor = null;
         JavaLaunchArgumentFile? argumentFile = null;
         var exitCode = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
-            if (nativeExecutable is null) process.StartInfo.WorkingDirectory = gameDir;
-            else process.StartInfo.Environment.Remove(SteamworksApiFacade.NoOverlayVariable);
+            process.StartInfo.WorkingDirectory = gameDir;
             process.StartInfo.UseShellExecute = false;
             process.StartInfo.RedirectStandardOutput = true;
             process.StartInfo.RedirectStandardError = true;
@@ -805,17 +744,17 @@ public sealed class MinecraftProcessService
             afterStart?.Invoke(process);
 
             processId = process.Id;
-            var components = nativeExecutable is null ? RuntimeComponentContext.CurrentSet : null;
-            _presence.Remember(process, packRelativePath, nativeExecutable,
+            var components = RuntimeComponentContext.CurrentSet;
+            _presence.Remember(process, packRelativePath,
                 componentHashes: components?.ComponentHashes, componentRevision: components?.Snapshot.Revision);
             components?.Commit();
-            if (nativeExecutable is null) javaPlaytimeStart = Playtime.Timestamp();
+            javaPlaytimeStart = Playtime.Timestamp();
             if (_activeClientProcesses.TryAdd(processId, packRelativePath) && _activeClientProcesses.Count == 1)
                 NotifyClientRunningChanged(true);
 
             // The monitor owns the Process object from here on.
             monitor = MonitorClientExitAsync(process, packRelativePath, exitCode, startupOutput, gameDir,
-                heapGb, video, installedGb, worldSession, nativeExecutable is not null, nativeFiles, argumentFile);
+                heapGb, video, installedGb, worldSession, argumentFile);
         }
         catch (Win32Exception ex) when (MinecraftLaunchFailure.IsNativeMemoryError(ex.NativeErrorCode))
         {
@@ -831,45 +770,9 @@ public sealed class MinecraftProcessService
                     catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { }
                 }
                 startupOutput.Close();
-                nativeStartup?.Complete();
                 process.Dispose();
-                nativeFiles?.Dispose();
                 argumentFile?.Dispose();
             }
-        }
-
-        if (nativeExecutable is not null)
-        {
-            var gameProcessId = 0;
-            try
-            {
-                if (await NativeClientLaunch.WaitForGameWindowAsync(exitCode.Task,
-                        () => (gameProcessId = MinecraftWindowPlacementService.NativeGameWindowProcessId(process)) != 0,
-                        token, nativeStartup).ConfigureAwait(false))
-                {
-                    StartPlaytime(processId, gameProcessId, packRelativePath, Playtime.Timestamp());
-                    return;
-                }
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                await StopNativeStartupAsync(process, monitor).ConfigureAwait(false);
-                throw;
-            }
-            catch (TimeoutException ex)
-            {
-                await StopNativeStartupAsync(process, monitor).ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-                throw MinecraftLaunchFailure.FromNativeStartupTimeout(ex, startupOutput.Describe(), ReadLatestLogTail(gameDir));
-            }
-            finally
-            {
-                nativeStartup?.Complete();
-            }
-
-            var code = await exitCode.Task.ConfigureAwait(false);
-            await monitor.ConfigureAwait(false);
-            throw MinecraftLaunchFailure.FromProcessExit(code, startupOutput.Describe(), ReadLatestLogTail(gameDir));
         }
 
         await Task.WhenAny(exitCode.Task, Task.Delay(TimeSpan.FromSeconds(2), token));
@@ -879,38 +782,22 @@ public sealed class MinecraftProcessService
             throw MinecraftLaunchFailure.FromProcessExit(
                 exitCode.Task.Result, startupOutput.Describe(), ReadLatestLogTail(gameDir));
         }
-        if (!exitCode.Task.IsCompleted) StartPlaytime(processId, processId, packRelativePath, javaPlaytimeStart);
+        if (!exitCode.Task.IsCompleted) StartPlaytime(processId, packRelativePath, javaPlaytimeStart);
 
         void ObserveClientOutput(object sender, DataReceivedEventArgs output)
         {
             startupOutput.Append(output.Data);
-            nativeStartup?.Observe(output.Data);
         }
     }
 
-    private void StartPlaytime(int recordedPid, int gamePid, string path, ulong? start)
+    private void StartPlaytime(int gamePid, string path, ulong? start)
     {
         if (ResolvePlaytimeKey?.Invoke(path) is not { } key) return;
         Playtime.Observe(gamePid, key, start, _logger, NotifyPlaytimeChanged);
-        _presence.MarkPlaytimeReady(recordedPid, key);
+        _presence.MarkPlaytimeReady(gamePid, key);
     }
 
     private void NotifyPlaytimeChanged() => PlaytimeChanged?.Invoke();
-
-    private async Task StopNativeStartupAsync(Process process, Task monitor)
-    {
-        if (!monitor.IsCompleted)
-        {
-            try { process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-            catch (Exception ex) when (ex is Win32Exception or AggregateException)
-            {
-                _logger.Warn($"Could not stop native game preparation: {ex.Message}");
-                return;
-            }
-        }
-        await monitor.ConfigureAwait(false);
-    }
 
     private async Task MonitorClientExitAsync(
         Process process,
@@ -922,8 +809,6 @@ public sealed class MinecraftProcessService
         VideoMemoryProfile video = default,
         int installedGb = 0,
         WorldLaunchSession? worldSession = null,
-        bool native = false,
-        NativeRuntimeFiles? nativeFiles = null,
         JavaLaunchArgumentFile? argumentFile = null)
     {
         var processId = process.Id;
@@ -939,14 +824,12 @@ public sealed class MinecraftProcessService
             using var placementCancellation = new CancellationTokenSource();
             var placementTask = _gameWindowPlacement.TrackAsync(processId, placementCancellation.Token);
             using var watchingMemory = new CancellationTokenSource();
-            var heldMemory = native ? Task.FromResult((Resident: 0L, Committed: 0L))
-                : WatchMemoryAsync(process, watchingMemory.Token);
+            var heldMemory = WatchMemoryAsync(process, watchingMemory.Token);
             using var adoptingWorlds = new CancellationTokenSource();
             var adopted = AdoptClosedWorldsAsync(gameDir, adoptingWorlds.Token);
             var endedByLauncher = false;
             using var watchingShutdown = new CancellationTokenSource();
-            var hungShutdown = native ? Task.FromResult(false)
-                : EndHungShutdownAsync(process, gameDir, watchingShutdown.Token);
+            var hungShutdown = EndHungShutdownAsync(process, gameDir, watchingShutdown.Token);
             try
             {
                 await process.WaitForExitAsync().ConfigureAwait(false);
@@ -960,12 +843,9 @@ public sealed class MinecraftProcessService
                 await adopted.ConfigureAwait(false);
                 watchingMemory.Cancel();
                 var held = await heldMemory.ConfigureAwait(false);
-                if (!native)
-                {
-                    ReportMemoryHeld(held.Resident, held.Committed, heapGb);
-                    RememberMemoryHeld(packRelativePath, video, installedGb, heapGb, played.Elapsed,
-                        held.Resident, held.Committed);
-                }
+                ReportMemoryHeld(held.Resident, held.Committed, heapGb);
+                RememberMemoryHeld(packRelativePath, video, installedGb, heapGb, played.Elapsed,
+                    held.Resident, held.Committed);
                 // A game that dies after the two second startup window used to
                 // leave no trace at all: the window had closed, so nobody
                 // reported the exit code and nobody kept what the process said
@@ -973,7 +853,7 @@ public sealed class MinecraftProcessService
                 // moment it happens.
                 // A process the launcher ended after the game had finished is not
                 // a crash, and what it said on its way out is not a crash report.
-                if (!endedByLauncher) ReportUnexpectedExit(process, startupOutput, gameDir, heapGb, native);
+                if (!endedByLauncher) ReportUnexpectedExit(process, startupOutput, gameDir, heapGb);
                 // The pipes are done; what they carried is on disk for a report.
                 startupOutput.Close();
                 // Published before any cleanup so the launch method never has
@@ -983,17 +863,11 @@ public sealed class MinecraftProcessService
                 placementCancellation.Cancel();
                 await placementTask.ConfigureAwait(false);
             }
-            if (!native)
-            {
-                await _waypointSync.FlushAsync().ConfigureAwait(false);
-            }
+            await _waypointSync.FlushAsync().ConfigureAwait(false);
         }
         catch (ArgumentException)
         {
-            if (!native)
-            {
-                await _waypointSync.FlushAsync().ConfigureAwait(false);
-            }
+            await _waypointSync.FlushAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1015,10 +889,9 @@ public sealed class MinecraftProcessService
             // an exit code for a process whose state is unknown.
             exitCode.TrySetResult(0);
             _presence.Forget(processId);
-            nativeFiles?.Dispose();
             argumentFile?.Dispose();
-            if (!native || confirmedExited) NoticeOverlay.ProcessExited(processId);
-            if (!native) CleanupJavaTemporaryDirectory(packRelativePath);
+            NoticeOverlay.ProcessExited(processId);
+            CleanupJavaTemporaryDirectory(packRelativePath);
             var clientRemoved = _activeClientProcesses.TryRemove(processId, out _);
             if (confirmedExited)
             {
@@ -1096,7 +969,7 @@ public sealed class MinecraftProcessService
     }
 
     private void ReportUnexpectedExit(
-        Process process, StartupOutputBuffer startupOutput, string gameDir, int heapGb, bool native)
+        Process process, StartupOutputBuffer startupOutput, string gameDir, int heapGb)
     {
         try
         {
@@ -1110,7 +983,7 @@ public sealed class MinecraftProcessService
             // Out of memory is the one ending a player can act on, and the one
             // the game itself would have answered with a dangerous offer, so it
             // is said in the window rather than left in the log.
-            if (!native && NamesOutOfMemory(console, tail))
+            if (NamesOutOfMemory(console, tail))
             {
                 _logger.Warn($"The game ran out of the {heapGb} GB heap it was given.");
                 ClientRanOutOfMemory?.Invoke(heapGb);
@@ -1532,9 +1405,7 @@ public sealed class MinecraftProcessService
             adopted++;
             if (session.PlaytimeRepository is { } key)
             {
-                var gamePid = session.ExecutablePath is null ? session.ProcessId :
-                    MinecraftWindowPlacementService.NativeGameWindowProcessId(process);
-                if (gamePid != 0) Playtime.Observe(gamePid, key, Playtime.Timestamp(), _logger, NotifyPlaytimeChanged, resume: true);
+                Playtime.Observe(session.ProcessId, key, Playtime.Timestamp(), _logger, NotifyPlaytimeChanged, resume: true);
             }
             _logger.Info($"A game started by an earlier launcher is still running (process {session.ProcessId}, {session.PackRelativePath}).");
             var exitCode = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1542,7 +1413,7 @@ public sealed class MinecraftProcessService
             // launcher's setting, so 0 stands for "not known" and the ending is
             // still named, without a number that might be someone else's.
             _ = MonitorClientExitAsync(process, session.PackRelativePath, exitCode, new StartupOutputBuffer(),
-                _paths.CombineUnderInstances(session.PackRelativePath), native: session.ExecutablePath is not null);
+                _paths.CombineUnderInstances(session.PackRelativePath));
         }
         if (adopted > 0) NotifyClientRunningChanged(true);
         return adopted;

@@ -12,7 +12,6 @@ namespace Minecraft;
 /// <summary>Delivers notices to the launcher-owned renderer inside the game's swap chain.</summary>
 public sealed class GameNoticeOverlayService
 {
-    internal const string NativeFeature = "native-launcher-notices-v1";
     internal const string BundledFontMode = "roboto-v1";
     private static readonly (string Name, int Length, string Sha256)[] NoticeFonts =
     [
@@ -31,7 +30,6 @@ public sealed class GameNoticeOverlayService
     private readonly Func<int, long?> _processStartTicks;
     private readonly Func<Stream>? _agentResource;
     private readonly Func<int, double> _displayScale;
-    private readonly Func<int, int, bool> _isDescendant;
     private readonly Func<int, bool> _fullscreenPresentation;
     private IReadOnlyDictionary<string, string> _style = WithBundledFonts(new Dictionary<string, string>());
 
@@ -40,7 +38,7 @@ public sealed class GameNoticeOverlayService
 
     internal GameNoticeOverlayService(AppPaths paths, Logger logger, Func<DateTimeOffset> now,
         Func<int> foregroundProcess, Func<int, long?> processStartTicks, Func<Stream>? agentResource = null,
-        Func<int, double>? displayScale = null, Func<int, int, bool>? isDescendant = null,
+        Func<int, double>? displayScale = null,
         Func<int, bool>? fullscreenPresentation = null)
     {
         _paths = paths;
@@ -50,7 +48,6 @@ public sealed class GameNoticeOverlayService
         _processStartTicks = processStartTicks;
         _agentResource = agentResource;
         _displayScale = displayScale ?? ForegroundDisplayScale;
-        _isDescendant = isDescendant ?? GameProcessTree.Contains;
         _fullscreenPresentation = fullscreenPresentation ?? PeerNoticeNative.IsForegroundFullscreenGame;
         _paths.EnsureUnderRoot(Root);
         AdoptSessions();
@@ -136,13 +133,13 @@ public sealed class GameNoticeOverlayService
         }
     }
 
-    internal PreparedOverlay PrepareSession(bool native = false)
+    internal PreparedOverlay PrepareSession()
     {
-        var agent = native ? null : ExtractAgent();
+        var agent = ExtractAgent();
         var directory = Path.Combine(SessionsRoot, Guid.NewGuid().ToString("N"));
         EnsureOrdinaryDirectory(directory);
         PublishSessionFonts(directory);
-        var session = new OverlaySession(directory, 0, 0, native);
+        var session = new OverlaySession(directory, 0, 0);
         lock (_gate)
         {
             WriteProperties(Path.Combine(directory, "style.properties"), _style);
@@ -150,7 +147,7 @@ public sealed class GameNoticeOverlayService
             _sessions.Add(directory, session);
         }
         return new PreparedOverlay(this, session,
-            native ? [] : [$"-javaagent:{agent}", $"-Dlanminecraft.notice.directory={directory}"]);
+            [$"-javaagent:{agent}", $"-Dlanminecraft.notice.directory={directory}"]);
     }
 
     /// <summary>False leaves presentation to the desktop toast. No window or input is activated here.</summary>
@@ -186,9 +183,8 @@ public sealed class GameNoticeOverlayService
         }
     }
 
-    private bool MatchesProcess(OverlaySession session, int candidate) => candidate > 0 && session.ProcessId > 0 &&
-        _processStartTicks(session.ProcessId) == session.StartedUtcTicks &&
-        (candidate == session.ProcessId || (session.NativeProcessTree && _isDescendant(session.ProcessId, candidate)));
+    private bool MatchesProcess(OverlaySession session, int candidate) => candidate > 0 &&
+        candidate == session.ProcessId && _processStartTicks(candidate) == session.StartedUtcTicks;
 
     internal IntPtr GetGameWindow()
     {
@@ -197,7 +193,6 @@ public sealed class GameNoticeOverlayService
             var live = _sessions.Values.Where(session => session.ProcessId > 0 &&
                 _processStartTicks(session.ProcessId) == session.StartedUtcTicks).ToArray();
             var ids = live.Select(session => session.ProcessId).ToHashSet();
-            ids.UnionWith(GameProcessTree.Expand(live.Where(session => session.NativeProcessTree).Select(session => session.ProcessId)));
             return PeerNoticeNative.FindGameWindow(ids);
         }
     }
@@ -211,8 +206,7 @@ public sealed class GameNoticeOverlayService
                pid == processId &&
                long.TryParse(heartbeat.GetValueOrDefault("timestampUnixMs"), NumberStyles.None, CultureInfo.InvariantCulture, out var stamp) &&
                stamp <= now.ToUnixTimeMilliseconds() && now.ToUnixTimeMilliseconds() - stamp <= HeartbeatLifetime.TotalMilliseconds &&
-               (session.NativeProcessTree ? heartbeat.GetValueOrDefault("backend") == "native-ui-v1" :
-                   heartbeat.GetValueOrDefault("backend") is "lwjgl2" or "lwjgl3" or "sdl3");
+               heartbeat.GetValueOrDefault("backend") is "lwjgl2" or "lwjgl3" or "sdl3";
     }
 
     private void WriteSnapshot(OverlaySession session)
@@ -233,7 +227,7 @@ public sealed class GameNoticeOverlayService
         WriteProperties(Path.Combine(session.Directory, "notices.properties"), values);
     }
 
-    // Java and native readers share UTF-16 length limits. Never send half of
+    // Java readers use UTF-16 length limits. Never send half of
     // a supplementary character at the boundary and invalidate the snapshot.
     private static string LimitText(string text, int limit)
     {
@@ -321,7 +315,7 @@ public sealed class GameNoticeOverlayService
         {
             session.ProcessId = processId;
             session.StartedUtcTicks = startedUtcTicks;
-            var metadata = JsonSerializer.SerializeToUtf8Bytes(new SessionMetadata(processId, startedUtcTicks, session.NativeProcessTree));
+            var metadata = JsonSerializer.SerializeToUtf8Bytes(new SessionMetadata(processId, startedUtcTicks));
             try { AtomicWrite(Path.Combine(session.Directory, "session.json"), metadata); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -383,7 +377,7 @@ public sealed class GameNoticeOverlayService
                     if (Guid.TryParseExact(Path.GetFileName(directory), "N", out _)) DeleteSessionFonts(directory);
                     continue;
                 }
-                var session = new OverlaySession(directory, metadata.ProcessId, metadata.StartedUtcTicks, metadata.NativeProcessTree);
+                var session = new OverlaySession(directory, metadata.ProcessId, metadata.StartedUtcTicks);
                 // The previous launcher's messages must not reappear after a restart.
                 WriteSnapshot(session);
                 _sessions.Add(directory, session);
@@ -479,14 +473,13 @@ public sealed class GameNoticeOverlayService
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
     internal sealed record QueuedNotice(PeerNotice Notice, DateTimeOffset Created);
-    private sealed record SessionMetadata(int ProcessId, long StartedUtcTicks, bool NativeProcessTree = false);
+    private sealed record SessionMetadata(int ProcessId, long StartedUtcTicks);
 
-    internal sealed class OverlaySession(string directory, int processId, long startedUtcTicks, bool nativeProcessTree = false)
+    internal sealed class OverlaySession(string directory, int processId, long startedUtcTicks)
     {
         internal string Directory { get; } = directory;
         internal int ProcessId { get; set; } = processId;
         internal long StartedUtcTicks { get; set; } = startedUtcTicks;
-        internal bool NativeProcessTree { get; } = nativeProcessTree;
         internal double DisplayScale { get; set; } = 1;
         internal System.Threading.Timer? ScaleTimer { get; set; }
         internal List<QueuedNotice> Notices { get; } = [];

@@ -7,13 +7,13 @@ namespace Minecraft.Tests;
 public sealed class GameNoticeOverlayServiceTests
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void WindowedNoticesUseDesktopWhileFullscreenUsesTheSameVerifiedChannel(bool native)
+    [InlineData("lwjgl2")]
+    [InlineData("lwjgl3")]
+    public void WindowedNoticesUseDesktopWhileFullscreenUsesTheSameVerifiedChannel(string backend)
     {
         using var fixture = new Fixture();
         var service = fixture.CreateService();
-        using var session = service.PrepareSession(native);
+        using var session = service.PrepareSession();
         Assert.Contains("fontMode=roboto-v1", File.ReadAllText(Path.Combine(session.Directory, "style.properties")));
         Assert.Contains("fontFamily=Roboto", File.ReadAllText(Path.Combine(session.Directory, "style.properties")));
         foreach (var (name, expected) in new[]
@@ -26,7 +26,6 @@ public sealed class GameNoticeOverlayServiceTests
             Assert.Equal(expected, Convert.ToHexStringLower(SHA256.HashData(font)));
         }
         session.BindProcess(Fixture.ProcessId, Fixture.StartedTicks);
-        var backend = native ? "native-ui-v1" : "lwjgl3";
         fixture.Heartbeat(session.Directory, backend: backend, fontMode: "");
         Assert.False(service.TryShow(new PeerNotice("Старый рендерер", "На дисплее")));
         fixture.Heartbeat(session.Directory, backend: backend);
@@ -105,9 +104,9 @@ public sealed class GameNoticeOverlayServiceTests
     {
         using var fixture = new Fixture();
         var service = fixture.CreateService();
-        using var session = service.PrepareSession(native: true);
+        using var session = service.PrepareSession();
         session.BindProcess(Fixture.ProcessId, Fixture.StartedTicks);
-        fixture.Heartbeat(session.Directory, backend: "native-ui-v1");
+        fixture.Heartbeat(session.Directory);
         Assert.True(service.TryShow(new PeerNotice(new string('Я', 159) + "😀tail", new string('Б', 319) + "😀tail")));
         Assert.True(service.TryShow(new PeerNotice(new string('A', 160) + "tail", new string('B', 320) + "tail")));
         var values = File.ReadAllLines(Path.Combine(session.Directory, "notices.properties"), Encoding.UTF8)
@@ -121,41 +120,6 @@ public sealed class GameNoticeOverlayServiceTests
     }
 
     [Fact]
-    public void NativeSession_RequiresOwnedForegroundChildAndFreshRendererAcrossRestart()
-    {
-        using var fixture = new Fixture();
-        var service = fixture.CreateService();
-        using var session = service.PrepareSession(native: true);
-        Assert.Empty(session.JvmArguments);
-        session.BindProcess(Fixture.ProcessId, Fixture.StartedTicks);
-        fixture.ForegroundId = Fixture.ProcessId + 10;
-        fixture.Heartbeat(session.Directory, processId: fixture.ForegroundId, backend: "native-ui-v1");
-        Assert.True(service.TryShow(new PeerNotice("Друг", "В игре")));
-        fixture.DisplayScale = 2;
-        service.RefreshDisplayScale(session.Directory);
-        Assert.Contains("dpiScale=2\n", File.ReadAllText(Path.Combine(session.Directory, "notices.properties")), StringComparison.Ordinal);
-        // An unrelated foreground window may not claim the launcher's native session.
-        fixture.ForegroundId++;
-        fixture.Heartbeat(session.Directory, processId: fixture.ForegroundId, backend: "native-ui-v1");
-        Assert.False(service.TryShow(new PeerNotice("Чужой", "В игре")));
-        fixture.ForegroundId--;
-        foreach (var backend in new[] { "waiting", "unknown", "lwjgl3" })
-        {
-            fixture.Heartbeat(session.Directory, processId: fixture.ForegroundId, backend: backend);
-            Assert.False(service.TryShow(new PeerNotice("Друг", "В игре")));
-        }
-        fixture.Heartbeat(session.Directory, processId: fixture.ForegroundId, backend: "native-ui-v1", stamp: fixture.Now.AddSeconds(-3));
-        Assert.False(service.TryShow(new PeerNotice("Друг", "В игре")));
-        var restarted = fixture.CreateService();
-        fixture.Heartbeat(session.Directory, processId: fixture.ForegroundId, backend: "native-ui-v1");
-        Assert.True(restarted.TryShow(new PeerNotice("После перезапуска", "В игре")));
-        fixture.ActualStartTicks++;
-        Assert.False(restarted.TryShow(new PeerNotice("PID повторно использован", "В игре")));
-        service.ProcessExited(Fixture.ProcessId);
-        restarted.ProcessExited(Fixture.ProcessId);
-    }
-
-    [Fact]
     public void SdlRendererUsesTheSameDeliveryContractAndRejectsUnknownBackend()
     {
         using var fixture = new Fixture();
@@ -164,7 +128,7 @@ public sealed class GameNoticeOverlayServiceTests
         session.BindProcess(Fixture.ProcessId, Fixture.StartedTicks);
         fixture.Heartbeat(session.Directory, backend: "sdl3");
         Assert.True(service.TryShow(new PeerNotice("Друг", "Полный экран")));
-        fixture.Heartbeat(session.Directory, backend: "native-ui-v1");
+        fixture.Heartbeat(session.Directory, backend: "unknown");
         Assert.False(service.TryShow(new PeerNotice("Друг", "Полный экран")));
         service.ProcessExited(Fixture.ProcessId);
     }
@@ -276,7 +240,7 @@ public sealed class GameNoticeOverlayServiceTests
             new Logger(Path.Combine(Paths.Personal, "notices.log")), () => Now, () => ForegroundId,
             processId => processId == ProcessId ? ActualStartTicks : null,
             () => new MemoryStream(Encoding.UTF8.GetBytes("launcher-owned fixture agent bytes"), writable: false),
-            _ => DisplayScale, (root, candidate) => root == ProcessId && candidate == ProcessId + 10,
+            _ => DisplayScale,
             _ => Fullscreen);
         internal void Heartbeat(string directory, int processId = ProcessId, DateTimeOffset? stamp = null, string error = "", string backend = "lwjgl3",
             string fontMode = GameNoticeOverlayService.BundledFontMode) =>

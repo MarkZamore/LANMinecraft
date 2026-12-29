@@ -111,13 +111,13 @@ public sealed class OptionsDefaultsTests : IDisposable
     }
 
     [Theory]
-    [InlineData("config/defaultoptions", "1.12.2", "1343", false)]
-    [InlineData("config/defaultoptions", "1.21.1", "3955", false)]
-    [InlineData("config/yosbr", "1.21.1", "3955", false)]
-    [InlineData("configureddefaults", "1.20.1", "3465", false)]
-    [InlineData("configureddefaults", "26.3", "5023", true)]
+    [InlineData("config/defaultoptions", "1.12.2", "1343")]
+    [InlineData("config/defaultoptions", "1.21.1", "3955")]
+    [InlineData("config/yosbr", "1.21.1", "3955")]
+    [InlineData("configureddefaults", "1.20.1", "3465")]
+    [InlineData("configureddefaults", "26.3", "5023")]
     public void AnAuthoredSeedKeepsItsSettingsAndThePlayerKeepsTheirLaterLanguage(
-        string folder, string minecraftVersion, string optionsVersion, bool native)
+        string folder, string minecraftVersion, string optionsVersion)
     {
         var (pack, instance) = Make("!lang:en_us\n");
         var optionsFolder = Path.Combine(instance, folder);
@@ -129,7 +129,7 @@ public sealed class OptionsDefaultsTests : IDisposable
         File.WriteAllText(seedPath, seed);
 
         var service = new OptionsDefaultsService();
-        Assert.Equal(1, service.Apply(pack, instance, minecraftVersion, native));
+        Assert.Equal(1, service.Apply(pack, instance, minecraftVersion));
         Assert.Equal("ru_ru", ReadOptions(instance)["lang"]);
         Assert.Equal(optionsVersion, ReadOptions(instance)["version"]);
         Assert.Equal("19", ReadOptions(instance)["renderDistance"]);
@@ -138,7 +138,7 @@ public sealed class OptionsDefaultsTests : IDisposable
 
         var changed = File.ReadAllText(personal).Replace("lang:ru_ru", "lang:fr_fr", StringComparison.Ordinal);
         File.WriteAllText(personal, changed);
-        Assert.Equal(0, service.Apply(pack, instance, minecraftVersion, native));
+        Assert.Equal(0, service.Apply(pack, instance, minecraftVersion));
         Assert.Equal(changed, File.ReadAllText(personal));
     }
 

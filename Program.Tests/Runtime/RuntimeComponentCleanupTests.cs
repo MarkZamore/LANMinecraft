@@ -50,18 +50,17 @@ public sealed class RuntimeComponentCleanupTests : IDisposable
     }
 
     [Fact]
-    public void RememberPersistsComponentReferencesForTheNextLauncher()
+    public void RememberPersistsComponentReferencesForTheNextLauncher() => WithJavaProcess(process =>
     {
-        using var process = Process.GetCurrentProcess();
         var hash = new string('b', 64);
         var presence = new ClientPresenceService(_paths);
-        presence.Remember(process, "Pack", process.MainModule!.FileName, [hash], "components-2");
+        presence.Remember(process, "Pack", [hash], "components-2");
 
         var restored = Assert.Single(presence.ReadLiveSessions());
         Assert.Equal([hash], restored.ComponentHashes);
         Assert.Equal("components-2", restored.ComponentRevision);
         Assert.Contains(hash, presence.ReadComponentReferences()!);
-    }
+    });
 
     [Fact]
     public void UnreferencedOwnedObjectIsDeleted()
@@ -87,13 +86,12 @@ public sealed class RuntimeComponentCleanupTests : IDisposable
     }
 
     [Fact]
-    public void DurableGameReferenceProtectsTheObjectAfterPreparationEnds()
+    public void DurableGameReferenceProtectsTheObjectAfterPreparationEnds() => WithJavaProcess(process =>
     {
         var (payload, marker) = CreateObject();
         var hash = Path.GetFileName(Path.GetDirectoryName(payload)!);
-        using var process = Process.GetCurrentProcess();
         var presence = new ClientPresenceService(_paths);
-        presence.Remember(process, "Pack", process.MainModule!.FileName, [hash], "components-1");
+        presence.Remember(process, "Pack", [hash], "components-1");
 
         DeprecatedFileCleanupService.CleanupRuntimeComponents(_paths, static () => { });
         Assert.True(File.Exists(payload));
@@ -103,7 +101,7 @@ public sealed class RuntimeComponentCleanupTests : IDisposable
         DeprecatedFileCleanupService.CleanupRuntimeComponents(_paths, static () => { });
         Assert.False(File.Exists(payload));
         Assert.False(File.Exists(marker));
-    }
+    });
 
     [Fact]
     public void AbandonedPartIsRemovedWhileFreshPartAndUnknownFilesStay()
@@ -160,6 +158,25 @@ public sealed class RuntimeComponentCleanupTests : IDisposable
         Assert.False(candidate.IsInstall);
         JavaRuntimeStorage.SweepUnusedSuperseded(_paths, null, static () => { });
         Assert.False(Directory.Exists(directory));
+    }
+
+    private void WithJavaProcess(Action<Process> check)
+    {
+        var home = Environment.GetEnvironmentVariable("JAVA_HOME");
+        var java = string.IsNullOrEmpty(home) ? "java.exe" : Path.Combine(home, "bin", "java.exe");
+        var source = Path.Combine(_paths.Root, "Session.java");
+        File.WriteAllText(source, "class Session { public static void main(String[] args) throws Exception { System.in.read(); } }");
+        using var process = Process.Start(new ProcessStartInfo(java)
+        {
+            ArgumentList = { source }, RedirectStandardInput = true, UseShellExecute = false, CreateNoWindow = true
+        })!;
+        try { check(process); }
+        finally
+        {
+            process.StandardInput.Close();
+            if (!process.WaitForExit(15000)) process.Kill(entireProcessTree: true);
+        }
+        Assert.Equal(0, process.ExitCode);
     }
 
     private (string Payload, string Marker) CreateObject()

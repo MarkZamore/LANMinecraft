@@ -68,7 +68,6 @@
                 'CatalogModGroupTests.UnknownCountScopesAreRejectedAndAllContentRemainsIndependentOfGroups'
                 'CatalogModGroupTests.NormalModTreesKeepLinksSeparateAndSizeChevronsToTextInGroupedAndFlatCards'
                 'CatalogPresentationTests.LibraryProjectsGroupVisibleModulesWithoutAddingToTheInventory'
-                'CatalogPresentationTests.EmptyNativeDetailHidesTheModSectionAndRoutesOnlyTheProjectLink'
                 'PackCatalogTests.FilteredDisplayCountsNeverReplaceThePublishedNativeMemoryCount'
             )
         }
@@ -78,7 +77,6 @@
                 'PackCatalogTests.AllSeedModsHaveProjectPagesAndOldCachedMetadataUsesTheSameOfflineLinks'
                 'PackCatalogTests.ModAddonAndLibraryLinksOpenTheirOwnPagesWithoutChangingExpansion'
                 'PackCatalogTests.UnsafeProjectPageCannotReplaceTheVerifiedCatalogue'
-                'PackCatalogTests.NativeCardUsesTheVerifiedProjectVersionAndRejectsAnUnsafeUpdate'
             )
         }
         LibraryMotion = @{

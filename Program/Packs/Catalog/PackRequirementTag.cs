@@ -16,10 +16,9 @@ public sealed record PackRequirementTag(string Level, string Label)
         _ => null
     };
 
-    internal static PackRequirementTag Estimate(string minecraftVersion, int loadedMods, bool isNative)
+    internal static PackRequirementTag Estimate(string minecraftVersion, int loadedMods)
     {
         if (loadedMods >= 350) return High;
-        if (isNative) return Medium;
         var heap = MemorySizingService.GetRecommendedHeapGb(new PackMemoryProfile(loadedMods, 0, 0, minecraftVersion));
         if (heap >= 7) return High;
         // New calendar-version Java builds have a modern graphics baseline

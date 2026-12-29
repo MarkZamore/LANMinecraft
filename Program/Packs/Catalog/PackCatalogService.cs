@@ -31,23 +31,12 @@ public sealed class CatalogDescription
     public string Revision { get; set; } = "";
     public string Summary { get; set; } = "";
     public string Description { get; set; } = "";
-    public CatalogNativeProject? NativeProject { get; set; }
-    public bool ShowNativeProject { get; set; } = true;
     public string ModsTitle { get; set; } = "Моды";
     public List<string>? VisibleModIds { get; set; }
     public List<string>? BaseModIds { get; set; }
     public List<CatalogModGroup>? ModGroups { get; set; }
     public string ModCountScope { get; set; } = "visible";
     public List<CatalogMod> Mods { get; set; } = [];
-}
-public sealed record CatalogNativeProject(string Name, string Version, string Revision, string? WebsiteUrl = null)
-{
-    internal bool IsValid => ValidLabel(Name) && ValidLabel(Version) &&
-        Revision is { Length: 40 } && Revision.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f') &&
-        (WebsiteUrl is null || CatalogModPages.Parse(WebsiteUrl) is not null);
-
-    private static bool ValidLabel(string? value) =>
-        value is { Length: <= 80 } && !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl);
 }
 public sealed class CatalogModNode(CatalogMod mod, string? packId = null)
 {
@@ -73,7 +62,7 @@ public sealed class CatalogPack
     public int ModCount => Content.Mods.Where(mod => mod.IsLoadedMod)
         .Select(mod => mod.Id).Distinct(StringComparer.Ordinal).Count();
     public PackRequirementTag Requirements => PackRequirementTag.FromCatalogCode(Entry.RequirementsLevel) ??
-        PackRequirementTag.Estimate(Content.MinecraftVersion, PublishedModCount ?? ModCount, Content.NativeProject is not null);
+        PackRequirementTag.Estimate(Content.MinecraftVersion, PublishedModCount ?? ModCount);
     // Player-facing counts follow the actual main tree, including collapsed
     // addons. Native inventory and memory estimates retain their full counts.
     public int DisplayModCount
@@ -109,21 +98,17 @@ public sealed class CatalogPack
                 string.Equals(Content.Loader, loader.ToString(), StringComparison.OrdinalIgnoreCase) &&
                 PackLoaderNames.DisplayName(loader) is { } loaderName)
                 version += $" {loaderName}";
-            if (Content.ShowNativeProject && Content.NativeProject is { } project)
-                version += $" · {project.Name} {project.Version} · {project.Revision[..7]}";
             return $"{version} ({count} {word})";
         }
     }
     public string Summary => Content.Summary;
     public string Description => string.Join(" ", Content.Description.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(line => line.Trim()));
-    public Uri? WebsiteUri => Content.ShowNativeProject ? CatalogModPages.Parse(Content.NativeProject?.WebsiteUrl) : null;
     public string ModsTitle => Content.ModsTitle;
     public List<CatalogModNode> Mods { get; } = [];
     public List<CatalogModNode> Libraries { get; } = [];
     public List<CatalogModSection> ModGroups { get; } = [];
     public bool HasModGroups => ModGroups.Count != 0;
     public bool HasLibraries => Libraries.Count != 0;
-    public bool ShowModSection => Content.NativeProject is null || Mods.Count != 0 || HasLibraries;
     internal IReadOnlySet<string> AllContentModIds { get; private set; } = new HashSet<string>(StringComparer.Ordinal);
 
     internal CatalogPack WithLibraryPresentation(CatalogSource current)
@@ -640,8 +625,6 @@ public sealed partial class PackCatalogService : IPackSourceCatalog
             string.IsNullOrWhiteSpace(doc.MinecraftVersion) || string.IsNullOrWhiteSpace(doc.Description) ||
             doc.Description.Length > 32000 || doc.Summary is null || doc.Summary.Length > 1000 || doc.Mods is null || doc.Mods.Count > 10000)
             throw new InvalidDataException("Invalid library metadata or revision.");
-        if (doc.NativeProject is { IsValid: false })
-            throw new InvalidDataException("Invalid native library project metadata.");
         if (string.IsNullOrWhiteSpace(doc.ModsTitle) || doc.ModsTitle.Length > 120 ||
             doc.VisibleModIds is { Count: > 10000 } || doc.BaseModIds is { Count: > 10000 })
             throw new InvalidDataException("Invalid mod list presentation.");

@@ -30,9 +30,6 @@ public sealed class ClientPresenceService(AppPaths paths, Logger? logger = null)
     public sealed record ClientSession(int ProcessId, DateTime StartedUtc, string PackRelativePath)
     {
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        public string? ExecutablePath { get; init; }
-
-        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public string[]? ComponentHashes { get; init; }
 
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -45,7 +42,7 @@ public sealed class ClientPresenceService(AppPaths paths, Logger? logger = null)
     private string Root => Path.Combine(paths.Personal, DirectoryName);
 
     /// <summary>Writes the note that says this process is playing.</summary>
-    public void Remember(Process process, string packRelativePath, string? executablePath = null,
+    public void Remember(Process process, string packRelativePath,
         IReadOnlyCollection<string>? componentHashes = null, string? componentRevision = null)
     {
         ArgumentNullException.ThrowIfNull(process);
@@ -55,7 +52,6 @@ public sealed class ClientPresenceService(AppPaths paths, Logger? logger = null)
         {
             var session = new ClientSession(process.Id, process.StartTime.ToUniversalTime(), packRelativePath)
             {
-                ExecutablePath = executablePath,
                 ComponentHashes = componentHashes?.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
                 ComponentRevision = componentRevision
             };
@@ -123,7 +119,7 @@ public sealed class ClientPresenceService(AppPaths paths, Logger? logger = null)
             if (session is null || session.ProcessId <= 0 || !PackCatalogService.ValidFolder(session.PackRelativePath)) continue;
             (string Name, DateTime StartedUtc)? actual;
             if (probe is not null) actual = probe(session.ProcessId);
-            else if (!TryProbeProcess(session.ProcessId, session.ExecutablePath is not null, out actual)) continue;
+            else if (!TryProbeProcess(session.ProcessId, out actual)) continue;
             if (IsStillRunning(session, actual))
             {
                 live.Add(session);
@@ -150,13 +146,12 @@ public sealed class ClientPresenceService(AppPaths paths, Logger? logger = null)
                 if (session is null || session.ProcessId <= 0 || !PackCatalogService.ValidFolder(session.PackRelativePath)) return null;
                 (string Name, DateTime StartedUtc)? actual;
                 if (probe is not null) actual = probe(session.ProcessId);
-                else if (!TryProbeProcess(session.ProcessId, session.ExecutablePath is not null, out actual)) return null;
+                else if (!TryProbeProcess(session.ProcessId, out actual)) return null;
                 if (!IsStillRunning(session, actual)) continue;
                 if (session.ComponentHashes is null)
                 {
                     // An older Java process can hold extracted agents from before the shared cache.
-                    if (session.ExecutablePath is null) return null;
-                    continue;
+                    return null;
                 }
                 if (session.ComponentHashes.Any(hash => !IsComponentHash(hash))) return null;
                 hashes.UnionWith(session.ComponentHashes);
@@ -180,23 +175,19 @@ public sealed class ClientPresenceService(AppPaths paths, Logger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(session);
         if (actual is null) return false;
-        if (session.ExecutablePath is { } executable
-                ? !Path.IsPathFullyQualified(executable) || !executable.Equals(actual.Value.Name, StringComparison.OrdinalIgnoreCase)
-                : !actual.Value.Name.StartsWith("java", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!actual.Value.Name.StartsWith("java", StringComparison.OrdinalIgnoreCase)) return false;
         // Process start times come back with more precision than a round trip
         // through JSON keeps, so a second of slack is the honest comparison.
         return Math.Abs((actual.Value.StartedUtc - session.StartedUtc).TotalSeconds) < 1.5;
     }
 
-    private static bool TryProbeProcess(int processId, bool native, out (string Name, DateTime StartedUtc)? actual)
+    private static bool TryProbeProcess(int processId, out (string Name, DateTime StartedUtc)? actual)
     {
         actual = null;
         try
         {
             using var process = Process.GetProcessById(processId);
-            var name = native ? process.MainModule?.FileName : process.ProcessName;
-            if (name is null) return false;
-            actual = (name, process.StartTime.ToUniversalTime());
+            actual = (process.ProcessName, process.StartTime.ToUniversalTime());
             return true;
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)

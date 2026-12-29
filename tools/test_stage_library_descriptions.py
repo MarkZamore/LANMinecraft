@@ -45,18 +45,16 @@ class DescriptionStagingTests(unittest.TestCase):
         self.preview = b"unchanged published preview bytes"
         self.document = {"schemaVersion": 1, "id": "stable-id", "name": "Pack Name",
             "relativePath": "Published Folder", "summary": "Old summary", "description": "Old description",
-            "revision": OLD, "minecraftVersion": "26.3", "loader": "native", "showNativeProject": False,
-            "nativeProject": {"name": "Native Engine", "revision": "c" * 40, "version": "1.0"},
+            "revision": OLD, "minecraftVersion": "26.3", "loader": "fabric",
             "visibleModIds": ["project"], "modGroups": [{"title": "Развитие", "modIds": ["project"]}],
             "mods": [{"id": "project", "name": "English Mod Name", "version": "2.1",
                       "websiteUrl": "https://example.invalid/project", "isLibrary": False}],
             "futureExtension": {"nested": [1, False, None, "preserve"]}}
         self.bundle = payload([("library.json", json.dumps(self.document).encode()), ("preview.jpg", self.preview)])
         self.manifest = {"schemaVersion": 2, "revision": OLD, "packId": "stable-id", "name": "Pack Name",
-            "requiredLauncherFeatures": ["native-runtime-v1"], "modCount": 1,
-            "nativeRuntime": {"version": "unchanged", "executable": "native/client.exe"},
+            "requiredLauncherFeatures": ["curated-mod-list-v1"], "modCount": 1,
             "assets": [{"name": "existing-game.zip", "sha256": "d" * 64, "sizeBytes": 200}],
-            "files": [{"path": "native/client.exe", "sha256": "e" * 64, "sizeBytes": 100}],
+            "files": [{"path": "mods/project.jar", "sha256": "e" * 64, "sizeBytes": 100}],
             "legacyFiles": [{"path": "retired.jar", "sha256": "f" * 64, "sizeBytes": 3}],
             "futureExtension": {"nested": [True, "unchanged"]}, "library": descriptor(self.bundle)}
         self.authored = {"id": "stable-id", "name": "Pack Name", "relativePath": "Published Folder",

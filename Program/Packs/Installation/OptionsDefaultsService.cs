@@ -70,7 +70,7 @@ public sealed class OptionsDefaultsService(Logger? logger = null)
     /// <summary>
     /// Prepares game options and returns how many requested values changed.
     /// </summary>
-    public int Apply(string packDirectory, string instanceDirectory, string minecraftVersion, bool native = false,
+    public int Apply(string packDirectory, string instanceDirectory, string minecraftVersion,
         string? clientJar = null)
     {
         if (string.IsNullOrWhiteSpace(packDirectory) || string.IsNullOrWhiteSpace(instanceDirectory))
@@ -82,11 +82,11 @@ public sealed class OptionsDefaultsService(Logger? logger = null)
         {
             var optionsPath = Path.Combine(instanceDirectory, OptionsFileName);
             var options = File.Exists(optionsPath) ? File.ReadAllText(optionsPath) : null;
-            var source = options ?? ReadAuthoredOptions(instanceDirectory, native);
+            var source = options ?? ReadAuthoredOptions(instanceDirectory);
             var lines = ReadLines(source).ToList();
             if (options is null) lines.RemoveAll(IsLanguage);
             var wanted = new List<OptionDefault> { new(LanguageKey, RussianLanguage(minecraftVersion), Held: false) };
-            if (!native && TryLoad(packDirectory) is { } packOptions)
+            if (TryLoad(packDirectory) is { } packOptions)
             {
                 wanted.AddRange(packOptions.Where(option => option.Key != LanguageKey));
             }
@@ -137,18 +137,17 @@ public sealed class OptionsDefaultsService(Logger? logger = null)
         }
     }
 
-    internal static string PrepareInitialPresetOptions(string packDirectory, string minecraftVersion, bool native)
+    internal static string PrepareInitialPresetOptions(string packDirectory, string minecraftVersion)
     {
-        var source = ReadAuthoredOptions(packDirectory, native);
+        var source = ReadAuthoredOptions(packDirectory);
         var newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
         var lines = ReadLines(source).Where(line => !IsLanguage(line));
         return string.Join(newline, lines.Append(LanguageKey + ":" + RussianLanguage(minecraftVersion))) + newline;
     }
 
-    private static string ReadAuthoredOptions(string directory, bool native)
+    private static string ReadAuthoredOptions(string directory)
     {
         var configuredDefaults = ControlsPresetService.GetPackDefaultOptionsPath(directory);
-        if (native) return File.Exists(configuredDefaults) ? File.ReadAllText(configuredDefaults) : "";
 
         // YOSBR copies only absent files before the option loaders run.
         var yosbr = Path.Combine(directory, "config", "yosbr", OptionsFileName);

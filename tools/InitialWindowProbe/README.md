@@ -31,8 +31,7 @@ runtime's own icons. LWJGL 3.4.1's optional unsafe classifier is recognized.
 
 Windows maintains pinned shortcuts and taskbar grouping separately; these checks
 observe the game's own title and small/large HICONs. They are not a gameplay or
-GPU-driver acceptance test. Native Rust clients create their title/icon through
-their own winit attributes before creating a window; they do not load this Java agent.
+GPU-driver acceptance test.
 GLFW ignores the visibility hint for exclusive fullscreen windows: their title
 is supplied at creation and icons are installed immediately on return, before
 the first game frame. The launcher does not change their monitor, mode or refresh rate.

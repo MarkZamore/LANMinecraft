@@ -74,15 +74,13 @@ public sealed class RuntimeComponentSnapshot
 
     internal IReadOnlyList<RuntimeComponentArtifact> RequiredArtifacts(PackRuntimeDescriptor descriptor)
     {
-        var native = descriptor.NativeRuntime is not null || descriptor.Loader.Type == PackLoaderKind.Native;
-        if (native && !Rules.Any(rule => rule.RuntimeKind is "native" or "any")) return [];
         using var scope = RuntimeComponentContext.Use(this);
-        var java = native ? 0 : JavaRuntimeCatalog.RequiredFor(descriptor).MajorVersion;
+        var java = JavaRuntimeCatalog.RequiredFor(descriptor).MajorVersion;
         Require(SteamTransportCatalog.TryParseVersion(descriptor.MinecraftVersion, out var version), "Invalid Minecraft version for component selection.");
         var selected = new HashSet<string>(StringComparer.Ordinal);
         foreach (var rule in Rules)
         {
-            if (rule.RuntimeKind != "any" && rule.RuntimeKind != (native ? "native" : "java") ||
+            if (rule.RuntimeKind is not ("any" or "java") ||
                 rule.Loaders.Count != 0 && !rule.Loaders.Contains(descriptor.Loader.Type) ||
                 rule.MinimumMinecraftVersion is { } minimum && SteamTransportCatalog.Compare(version, minimum) < 0 ||
                 rule.ExclusiveMaximumMinecraftVersion is { } maximum && SteamTransportCatalog.Compare(version, maximum) >= 0 ||
@@ -121,7 +119,7 @@ public sealed class RuntimeComponentSnapshot
     private static RuntimeComponentRule ReadRule(JsonElement row, HashSet<string> knownIds)
     {
         var kind = Text(row, "runtimeKind");
-        Require(kind is "java" or "native" or "any", "Invalid component runtime kind.");
+        Require(kind is "java" or "any", "Invalid component runtime kind.");
         var loaders = row.TryGetProperty("loaders", out var values)
             ? values.EnumerateArray().Select(value => Enum.Parse<PackLoaderKind>(value.GetString()!, true)).ToArray() : [];
         Require(loaders.All(Enum.IsDefined) && loaders.Distinct().Count() == loaders.Length, "Invalid component loaders.");

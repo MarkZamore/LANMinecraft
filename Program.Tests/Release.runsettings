@@ -67,7 +67,6 @@
       FullyQualifiedName=Minecraft.Tests.ManagedPackCleanupTests.AChangedSyncStateInvalidatesQueuedRemoval|
       FullyQualifiedName=Minecraft.Tests.ManagedPackCleanupTests.AbandonedPlanCleanupSkipsActiveAndUnmarkedDirectories|
       FullyQualifiedName=Minecraft.Tests.ManagedPackCleanupTests.InterruptedSweepResumesAfterItsSavedBoundary|
-      FullyQualifiedName=Minecraft.Tests.NativeRuntimeFilesTests.RequiredNativeCleanupProtectsAssetsAndReportsProgressOnlyForUnlistedBlockers|
       FullyQualifiedName=Minecraft.Tests.PackRuntimeLoaderReuseTests.OnlyVerifiedLibraryJavaLaunchBlockersAreRepaired|
       FullyQualifiedName=Minecraft.Tests.PortablePackSyncServiceTests.InterruptedApply_StagingSwept_NextSyncConverges|
       FullyQualifiedName=Minecraft.Tests.LoaderInstallationFilesTests.ForgeCanonicalizesVersionAndPinsUnsignedProfileOutputsByRecipe|
@@ -189,10 +188,8 @@
       FullyQualifiedName=Minecraft.Tests.PeerNoticeOverlayTests.PresentationChoiceUsesTheWholeDisplayRatherThanGameVersionOrWorkArea|
       FullyQualifiedName=Minecraft.Tests.GameNoticeOverlayServiceTests.WindowedNoticesUseDesktopWhileFullscreenUsesTheSameVerifiedChannel|
       FullyQualifiedName=Minecraft.Tests.GameNoticeOverlayServiceTests.ReadyForegroundGame_ReceivesThreeNoticesWithoutDesktopPresentation|
-      FullyQualifiedName=Minecraft.Tests.GameNoticeOverlayServiceTests.NativeSession_RequiresOwnedForegroundChildAndFreshRendererAcrossRestart|
       FullyQualifiedName=Minecraft.Tests.GameNoticeOverlayServiceTests.LongTextCannotInvalidateTheSharedSnapshotOrSplitAnEmoji|
       FullyQualifiedName=Minecraft.Tests.GameNoticeOverlayServiceTests.SdlRendererUsesTheSameDeliveryContractAndRejectsUnknownBackend|
-      FullyQualifiedName=Minecraft.Tests.GameProcessTreeTests.OwnershipFollowsParentsAndRejectsUnrelatedMissingAndCyclicAncestry|
       FullyQualifiedName=Minecraft.Tests.NoticeOverlayAgentTests.SwapHook_WorksInAnIsolatedLoader_AndCannotBreakPresentationWhenGlIsUnavailable|
       FullyQualifiedName=Minecraft.Tests.GameNoticeOverlayServiceTests.ForegroundDpiIsPublishedAndRefreshesForTheNextNotice|
       FullyQualifiedName=Minecraft.Tests.GameNoticeOverlayServiceTests.UnavailableRenderer_DoesNotSuppressDesktopNotice|
@@ -213,6 +210,7 @@
       FullyQualifiedName=Minecraft.Tests.PackCatalogAuthorityTests.MissingOrMalformedIndexKeepsTheLastAuthoritativeMembership|
       FullyQualifiedName=Minecraft.Tests.PackCatalogAuthorityTests.ChangedRepositoryBecomesEffectiveOnlyAfterVerificationIncludingAcrossOfflineRestart|
       FullyQualifiedName=Minecraft.Tests.PackCatalogStagedStartupTests.WithdrawnCompletePackLaunchesLocallyAndRejectsDamagedFiles|
+      FullyQualifiedName=Minecraft.Tests.PackCatalogStagedStartupTests.UnsupportedPersonalDescriptorDoesNotBlockAnotherPackOrChangeLocalFiles|
       FullyQualifiedName=Minecraft.Tests.PackArchiveTests.PersonalArchiveKeepsNetworkHashButLeavesWorldsAndPlayerFilesOnSender|
       FullyQualifiedName=Minecraft.Tests.PackArchiveTests.ManagedArchiveReconstructsExactReceiptWithoutSourceAndIgnoresUnownedFiles|
       FullyQualifiedName=Minecraft.Tests.PackArchiveTests.RejectsTamperingCancelledImportsAndReservedNamesWithoutPublishingPartials|
@@ -295,17 +293,7 @@
       FullyQualifiedName=Minecraft.Tests.CatalogModGroupTests.NormalModTreesKeepLinksSeparateAndSizeChevronsToTextInGroupedAndFlatCards|
       FullyQualifiedName=Minecraft.Tests.LocalAiProvisioningTests.CompletePreparationIsPortableRepairsRuntimeAndReusesDownloads|
       FullyQualifiedName=Minecraft.Tests.PackLauncherFeaturesTests.KnownFeaturesAreAcceptedAndUnknownFeaturesRequireAnUpdateBeforeAnyDownload|
-      FullyQualifiedName=Minecraft.Tests.NativeRuntimeFilesTests.VerifiedPayloadRejectsUnmanagedAndModifiedFilesAndLocksTheActiveSnapshot|
-      FullyQualifiedName=Minecraft.Tests.NativeRuntimeFilesTests.InvalidExecutablesAreRejected|
-      FullyQualifiedName=Minecraft.Tests.NativeClientLaunchTests.NativeClientUsesThePortableInstanceAndOnlySteamIdentity|
-      FullyQualifiedName=Minecraft.Tests.NativeClientLaunchTests.NativeStartupWaitsForTheWindowAndCanEndBeforeItOpens|
-      FullyQualifiedName=Minecraft.Tests.NativeClientLaunchTests.NativeStartupReportsOnlyIncreasingPreparationFractions|
-      FullyQualifiedName=Minecraft.Tests.NativeClientLaunchTests.NativeStartupStopsReportingWhenTheWaitEnds|
-      FullyQualifiedName=Minecraft.Tests.NativeClientLaunchTests.NativeStartupTimesOutOnlyAfterResourcesAreReadyAndOpeningIsSilent|
-      FullyQualifiedName=Minecraft.Tests.ClientPresenceTests.NativeSessionsRequireTheOriginalExecutablePath|
       FullyQualifiedName=Minecraft.Tests.CatalogPresentationTests.LibraryProjectsGroupVisibleModulesWithoutAddingToTheInventory|
-      FullyQualifiedName=Minecraft.Tests.CatalogPresentationTests.EmptyNativeDetailHidesTheModSectionAndRoutesOnlyTheProjectLink|
-      FullyQualifiedName=Minecraft.Tests.PackCatalogTests.NativeCardUsesTheVerifiedProjectVersionAndRejectsAnUnsafeUpdate|
       FullyQualifiedName=Minecraft.Tests.DrawDistanceSettingsTests.PreparationPreservesPlayerGraphicsBytesAndTimestamps|
       FullyQualifiedName=Minecraft.Tests.DrawDistanceSettingsTests.FreshPreparationDoesNotSeedCustomGraphicsSettings|
       FullyQualifiedName=Minecraft.Tests.LocalAiProvisioningTests.FullPreparationNeverCreatesOrRewritesModConfiguration|

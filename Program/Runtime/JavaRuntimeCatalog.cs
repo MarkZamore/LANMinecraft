@@ -92,13 +92,13 @@ internal static class JavaRuntimeCatalog
                 throw new InvalidDataException("Invalid Java compatibility rule.");
         foreach (var rule in catalog.WorldSharingRules)
             if (rule is null || !Enum.TryParse<PackLoaderKind>(rule.Loader, false, out var loader) ||
-                loader is PackLoaderKind.Native or PackLoaderKind.Vanilla ||
+                !Enum.IsDefined(loader) || loader == PackLoaderKind.Vanilla ||
                 !SteamTransportCatalog.TryParseVersion(rule.MinecraftVersion, out _) ||
                 catalog.Releases.All(pin => pin.MajorVersion != rule.JavaMajorVersion))
                 throw new InvalidDataException("Invalid world-sharing compatibility rule.");
         foreach (var rule in catalog.InstallerJavaRules)
             if (rule is null || !Enum.TryParse<PackLoaderKind>(rule.Loader, false, out var loader) ||
-                loader is PackLoaderKind.Native or PackLoaderKind.Vanilla ||
+                !Enum.IsDefined(loader) || loader == PackLoaderKind.Vanilla ||
                 !SteamTransportCatalog.TryParseVersion(rule.MinecraftVersion, out _) ||
                 rule.LoaderVersions is not { Length: > 0 and <= 32 } ||
                 rule.LoaderVersions.Any(string.IsNullOrWhiteSpace) ||

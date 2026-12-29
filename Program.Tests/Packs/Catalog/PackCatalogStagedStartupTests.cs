@@ -215,6 +215,36 @@ public sealed class PackCatalogStagedStartupTests : IDisposable
     }
 
     [Fact]
+    public async Task UnsupportedPersonalDescriptorDoesNotBlockAnotherPackOrChangeLocalFiles()
+    {
+        using var host = new CatalogHost();
+        var removed = host.Add("removed", "Old pack", "Deleted-Pack");
+        var retained = host.Add("retained", "Other pack", "Other-Pack");
+        host.Index = [removed, retained];
+        await Staged(host).InitializeIndexAsync().WaitAsync(Deadline);
+        var directory = paths.CombineUnderPacks(removed.RelativePath);
+        PackCatalogPlayMembershipTests.WriteInstalledFixture(directory, "mods/game.jar", "content");
+        Marker(removed);
+        var file = Path.Combine(directory, PackManifestService.ManifestFileName);
+        const string unsupported = """{"schemaVersion":2,"minecraftVersion":"26.3","loader":{"type":"vanilla"}}""";
+        Write(file, unsupported);
+        var world = Path.Combine(paths.Worlds, removed.RelativePath, "World", "level.dat");
+        Write(world, "save");
+
+        host.Index = [retained];
+        var current = Staged(host);
+        await current.InitializeIndexAsync().WaitAsync(Deadline);
+        Assert.True(current.IsPersonalInstalled(removed.RelativePath));
+        Assert.Null(current.SourceFor(removed.RelativePath));
+        Assert.Throws<InvalidDataException>(() => PackManifestService.Load(directory));
+        await current.EnsureLaunchReadyAsync(retained.RelativePath).WaitAsync(Deadline);
+        Assert.True(current.IsLaunchReady(retained.RelativePath));
+        Assert.Equal(0, host.ManifestRequests(removed));
+        Assert.Equal(unsupported, File.ReadAllText(file));
+        Assert.Equal("save", File.ReadAllText(world));
+    }
+
+    [Fact]
     public async Task WithdrawnCompletePackLaunchesLocallyAndRejectsDamagedFiles()
     {
         using var host = new CatalogHost();

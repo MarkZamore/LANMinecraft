@@ -217,7 +217,6 @@ public static class SharedRuntimeStore
             if (!Exists(manifest)) return false;
             if (!IsOrdinaryUnder(pack, manifest, directory: false)) return false;
             var descriptor = PackManifestService.Load(pack);
-            if (descriptor.NativeRuntime is not null) continue;
             if (!prepared.TryGetValue(Path.GetFileName(pack), out var hash) ||
                 !descriptor.DescriptorHash.Equals(hash, StringComparison.OrdinalIgnoreCase)) return false;
         }
@@ -299,7 +298,6 @@ public static class SharedRuntimeStore
                 if (!Exists(manifest)) continue;
                 if (!IsOrdinaryUnder(directory, manifest, directory: false)) return 0;
                 var descriptor = PackManifestService.Load(directory);
-                if (descriptor.NativeRuntime is not null) continue;
 
                 live.Add(descriptor.MinecraftVersion);
                 var loaderVersion = PackRuntimeService.CanonicalLoaderVersion(descriptor);

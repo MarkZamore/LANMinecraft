@@ -199,7 +199,7 @@ internal static class SteamComponentCatalog
             {
                 var loaders = baseline.GetProperty("loaders").EnumerateArray().Select(value => value.GetString()).ToArray();
                 Require(loaders.Length is > 0 and <= 5 && loaders.All(value =>
-                    Enum.TryParse<PackLoaderKind>(value, false, out var declared) && declared is not PackLoaderKind.Native and not PackLoaderKind.Vanilla),
+                    Enum.TryParse<PackLoaderKind>(value, false, out var declared) && Enum.IsDefined(declared) && declared != PackLoaderKind.Vanilla),
                     "Invalid Steam coverage loader.");
                 if (!loaders.Contains(loader.ToString(), StringComparer.Ordinal)) continue;
                 var minimum = VersionParts(baseline.GetProperty("minimumMinecraftVersion"));

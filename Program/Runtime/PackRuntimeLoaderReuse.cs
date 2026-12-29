@@ -107,7 +107,7 @@ public sealed partial class PackRuntimeService
                 var donorPath = _paths.CombineUnderPacks(Path.GetFileName(directory));
                 if (!PackManifestService.HasManifest(donorPath)) continue;
                 var donor = PackManifestService.Load(donorPath);
-                if (donor.NativeRuntime is not null || LoaderKey(donor) != LoaderKey(descriptor) ||
+                if (LoaderKey(donor) != LoaderKey(descriptor) ||
                     RuntimeLibrarySource.Load(donorPath) is { Count: > 0 }) continue;
                 var statePath = Path.Combine(directory, PackRuntimeReceipt.FileName);
                 if (!File.Exists(statePath) || (File.GetAttributes(statePath) & FileAttributes.ReparsePoint) != 0) continue;
@@ -287,7 +287,6 @@ public sealed partial class PackRuntimeService
     {
         foreach (var session in new ClientPresenceService(_paths, _logger).ReadLiveSessions())
         {
-            if (session.ExecutablePath is not null) continue;
             try
             {
                 var pack = PackManifestService.Load(_paths.CombineUnderPacks(session.PackRelativePath));
