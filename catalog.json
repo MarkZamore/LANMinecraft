@@ -253,28 +253,6 @@
       "requirementsLevel": "medium"
     },
     {
-      "id": "minecraft-9",
-      "relativePath": "Minecraft Rust Edition",
-      "libraryGroup": "Классика и альтернативные режимы",
-      "source": {
-        "owner": "MarkZamore",
-        "repo": "Minecraft-Rust-Edition",
-        "tag": "pack-latest"
-      },
-      "requirementsLevel": "medium"
-    },
-    {
-      "id": "minecraft-10",
-      "relativePath": "Minecraft Rust Mods",
-      "libraryGroup": "Классика и альтернативные режимы",
-      "source": {
-        "owner": "MarkZamore",
-        "repo": "Minecraft-Rust-Mods",
-        "tag": "pack-latest"
-      },
-      "requirementsLevel": "medium"
-    },
-    {
       "id": "minecraft-26",
       "relativePath": "Sweetie Pack",
       "libraryGroup": "Классика и альтернативные режимы",
