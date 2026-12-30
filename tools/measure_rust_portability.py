@@ -272,7 +272,39 @@ def exercise_library(process, exe, hwnd, start, label):
     print(json.dumps(dict(label=label, after=inventory(exe.parent))), flush=True)
 
 
-def trial(exe, expected, label, library=False):
+def module_sample(process, exe):
+    """Check the child we created. Do not log unrelated module names or paths."""
+    import win32api
+    import win32con
+    import win32process
+
+    if Path(process.exe()).resolve() != exe or not process.is_running():
+        raise RuntimeError("Module sample lost its subject")
+    handle = win32api.OpenProcess(
+        win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ, False, process.pid
+    )
+    try:
+        loaded = {Path(win32process.GetModuleFileNameEx(handle, h)).name.lower()
+                  for h in win32process.EnumProcessModules(handle)}
+    finally:
+        handle.Close()
+    if exe.name.lower() not in loaded or not process.is_running():
+        raise RuntimeError("Unexpected module snapshot")
+    probes = {
+        "managed": ("hostfxr", "hostpolicy", "mscoree", "coreclr", "clr.", "wpfgfx",
+                    "presentationframework", "presentationcore", "system.private.corelib"),
+        "browser": ("webview2", "msedgewebview2", "embeddedbrowserwebview", "libcef", "chrome."),
+        "runtime": ("vcruntime", "msvcp14", "concrt14", "ucrtbase."),
+        "render": ("d2d1.", "dwrite.", "windowscodecs.", "dwmapi."),
+        "steam": ("steam_api64.",),
+    }
+    return dict(count=len(loaded), **{
+        group: sorted({prefix for prefix in prefixes if any(s.startswith(prefix) for s in loaded)})
+        for group, prefixes in probes.items()
+    })
+
+
+def trial(exe, expected, label, library=False, modules=False):
     check(exe)
     if digest(exe) != expected:
         raise RuntimeError("EXE changed")
@@ -347,6 +379,8 @@ def trial(exe, expected, label, library=False):
             gpu.sample(p.pid)
         if main_window(p.pid) != hwnd:
             raise RuntimeError("Lost main window")
+        if modules:
+            print(json.dumps(dict(label=label, modules=module_sample(process, exe))), flush=True)
         closing = clock()
         if not post(hwnd, 0x0010, 0, 0):
             raise RuntimeError("WM_CLOSE failed")
@@ -380,8 +414,11 @@ def main():
     parser.add_argument("--task", default="rust-migration")
     parser.add_argument("--sequence", choices=("AA", "ABBA", "A", "B", "CACHE"), required=True)
     parser.add_argument("--library", action="store_true")
+    parser.add_argument("--modules", action="store_true", help="Inspect loaded modules after 19 seconds")
     parser.add_argument("--rust-sha", help="Verified non-updating executable SHA in the Rust fixture")
     args = parser.parse_args()
+    if args.modules and (args.library or args.sequence == "CACHE"):
+        parser.error("--modules requires a timed launcher run without --library")
     if not args.task or not all(ch.isalnum() or ch in "_-" for ch in args.task):
         parser.error("Invalid task")
     base = BASE / args.task
@@ -405,11 +442,14 @@ def main():
         optimized = base / "target/x86_64-pc-windows-msvc/release/LANMinecraft.exe"
         check(optimized)
         bhash = digest(optimized)
+        check(b)
+        if digest(b) != bhash or (args.rust_sha and args.rust_sha.lower() != bhash):
+            parser.error("Stage the exact verified optimized binary in the Rust fixture first")
     for i, label in enumerate(args.sequence, 1):
         if i > 1:
             time.sleep(11)
         trial(a if label == "A" else b, SHA558 if label == "A" else bhash,
-              f"{args.sequence}-{i}", args.library)
+              f"{args.sequence}-{i}", args.library, args.modules)
 
 
 if __name__ == "__main__":
