@@ -110,7 +110,7 @@ pub struct Model {
     /// Still listed, but not eligible to receive worlds or packs.
     pub unavailable_peers: Vec<String>,
     pub diagnostic_peers: Vec<Choice>,
-    pub steam_name: String,
+    pub steam_name: Option<String>,
     pub steam_hint: String,
     pub changelog: Arc<[(String, String)]>,
     pub library: Arc<[Card]>,
@@ -118,6 +118,8 @@ pub struct Model {
     pub total_playtime: String,
     pub maintenance: String,
     pub play: Progress,
+    pub play_hint: String,
+    pub checking_pack: bool,
     pub update: Progress,
     pub world_transfer: Progress,
     pub pack_transfer: Progress,
@@ -177,4 +179,23 @@ pub enum Action {
         button: Option<usize>,
     },
     Close,
+}
+
+impl Model {
+    pub(crate) fn steam_status(&self) -> String {
+        self.steam_name.as_ref().map_or_else(
+            || "Нет подключения Steam".into(),
+            |name| format!("Steam: {name}"),
+        )
+    }
+}
+
+#[test]
+fn empty_persona_is_not_a_disconnect() {
+    let mut model = Model::default();
+    assert_eq!(model.steam_status(), "Нет подключения Steam");
+    model.steam_name = Some(String::new());
+    assert_eq!(model.steam_status(), "Steam: ");
+    model.steam_name = Some("Игрок".into());
+    assert_eq!(model.steam_status(), "Steam: Игрок");
 }

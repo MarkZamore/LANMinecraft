@@ -176,6 +176,8 @@ try {
     $report.moduleSamples = $reader.ModuleSamples
     $report.moduleSampleUnavailable = $reader.ModuleSampleUnavailable
     $report.stackFamilies = $reader.StackFamilies
+    $report.componentEvidence = $reader.Evidence
+    $report.pendingIntervals = $reader.PendingIntervals
     $report.initiallyUnresolvedObjects = $reader.UnknownObjects
     $report.initiallyUnresolvedKeys = $reader.UnknownKeys
     $report.resolvedByFileKey = $reader.ResolvedByFileKey
@@ -187,6 +189,7 @@ try {
     $report.pagingMatches = $reader.PagingMatches
     $report.pendingKcb = $reader.PendingKcb
     $report.contextCounts = $reader.ContextCounts
+    $report.registryStackMatches = $reader.ValueOwners
     $report.contextErrors = $reader.ContextErrors
     $report.contextProduct = $reader.ContextProduct
     $report.unknownPayloads = $reader.UnknownSchema

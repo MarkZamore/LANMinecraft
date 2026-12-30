@@ -52,6 +52,44 @@ struct Started {
     heap: u32,
     context: WorldContext,
 }
+
+// Both a normal wait and an out-of-memory report come after the child
+// signalled. A stale or temporarily unreadable session file cannot undo that.
+// On an actual wait error, keep the pack protected and retry the live check.
+async fn confirm_exit(
+    status: &Result<lm_runtime::GameExit>,
+    mut closed: impl FnMut() -> Result<bool>,
+) {
+    if status.is_ok()
+        || status
+            .as_ref()
+            .is_err_and(|e| e.is::<lm_runtime::MemoryIssue>())
+    {
+        return;
+    }
+    while !matches!(closed(), Ok(true)) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test]
+async fn play_priority_exit_trusts_child_and_retries_unreadable_sessions_on_wait_error() {
+    use std::os::windows::process::ExitStatusExt;
+    let exited = Ok(lm_runtime::GameExit {
+        status: std::process::ExitStatus::from_raw(1),
+        ended_after_shutdown: false,
+    });
+    confirm_exit(&exited, || panic!("confirmed exit consulted stale data")).await;
+    let oom = Err(anyhow::anyhow!("failed").context(lm_runtime::MemoryIssue::Heap(4)));
+    confirm_exit(&oom, || panic!("confirmed OOM consulted stale data")).await;
+    let mut checks = [Err(anyhow::anyhow!("session locked")), Ok(false), Ok(true)].into_iter();
+    confirm_exit(&Err(anyhow::anyhow!("wait failed")), || {
+        checks.next().unwrap()
+    })
+    .await;
+    assert!(checks.next().is_none());
+}
+
 struct Job {
     tx: Queue,
     mc: PathBuf,
@@ -133,6 +171,8 @@ impl Job {
             req.cancel = self.cancel.clone();
             req.environment = pack.prepare_ai(&self.mc.join("Personal/Home"))?;
             emit("Готовится к запуску", None);
+            let runtime = self.mc.join("Launcher/.shared-runtime.lock");
+            let priority = lm_packs::launch_priority(&runtime, &self.cancel).await?;
             let prepared = lm_runtime::prepare(req, |p| {
                 emit(
                     &p.label,
@@ -140,6 +180,7 @@ impl Job {
                 )
             })
             .await?;
+            drop(priority);
             let (ready, confirmed) = oneshot::channel();
             self.tx.post(move |app| {
                 if !app.closing && app.account.as_ref().is_some_and(|a| a.id == id) {
@@ -287,24 +328,21 @@ impl Controller {
                     _=interval.tick()=>session.sample(pid)
                 }
             };
-            let closed =
-                lm_runtime::live_sessions(&mc).is_ok_and(|s| s.iter().all(|g| g.process_id != pid));
-            if closed {
-                session.finish(
-                    &mc,
-                    &context.build_relative_path,
-                    heap,
-                    (start.elapsed().as_secs() / 60) as u32,
-                );
-                if let Err(e) = worlds.stamp_closed() {
-                    log(&mc, &format!("Профили мира: {e}"))
-                }
+            confirm_exit(&status, || {
+                lm_runtime::live_sessions(&mc).map(|s| s.iter().all(|g| g.process_id != pid))
+            }).await;
+            session.finish(
+                &mc,
+                &context.build_relative_path,
+                heap,
+                (start.elapsed().as_secs() / 60) as u32,
+            );
+            if let Err(e) = worlds.stamp_closed() {
+                log(&mc, &format!("Профили мира: {e}"))
             }
             drop(pack);
             tx.post(move |app| {
-                if closed {
-                    app.exited()?;
-                }
+                app.exited()?;
                 let exit = match status {
                     Ok(result)=>result,
                     Err(error)=>return app.game_failure(error),

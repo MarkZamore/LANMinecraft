@@ -520,6 +520,12 @@ impl Controller {
         self.hash = hash;
         self.publish();
     }
+    pub(super) fn launch_checked(&mut self, generation: u64, problem: Option<String>) {
+        if self.generation == generation && !self.closing {
+            self.model.checking_pack = false;
+            self.model.play_hint = problem.unwrap_or_default();
+        }
+    }
     pub(crate) fn select_current(&mut self) {
         self.generation += 1;
         self.selection_cancel.store(true, Ordering::Release);
@@ -534,6 +540,9 @@ impl Controller {
         self.game_version.clear();
         self.model.skin_hint = skin_hint("").into();
         let m = &mut self.model;
+        m.play_hint.clear();
+        m.checking_pack =
+            !self.installed && !m.running && self.catalog.find(&m.selected_pack).is_some();
         if m.selected_pack.is_empty() {
             m.recommended_gb = Some(memory::default_heap());
             self.publish();
@@ -564,13 +573,16 @@ impl Controller {
                 // with a descriptor. Selecting a starred card creates no pack.
                 if safe_join(&mc, Path::new(&format!("Packs/{pack}/portable-pack.json")))
                     .is_ok_and(|file| file.is_file())
-                    && runtime
-                        .block_on(preview.refresh_preset(&entries, &pack, &http, &cancel))
-                        .is_ok()
-                    && !cancel.load(Ordering::Acquire)
                 {
+                    let result =
+                        runtime.block_on(preview.refresh_preset(&entries, &pack, &http, &cancel));
+                    let problem = result
+                        .as_ref()
+                        .err()
+                        .and_then(|e| Library::launch_preview_error(e, true));
                     progress.post(move |app| {
-                        if app.generation == generation {
+                        app.launch_checked(generation, problem);
+                        if app.generation == generation && result.is_ok() {
                             app.preset_status()
                         }
                         Ok(())
@@ -590,8 +602,28 @@ impl Controller {
             }
             let mut profile = memory::Profile::for_selection(&mc, &name, installed);
             let game = if let Some((catalog, http)) = source {
-                runtime
-                    .block_on(library.preview_memory(&catalog, &name, &http, &stop))
+                let result = runtime.block_on(library.preview_memory_when_ready(
+                    &catalog,
+                    &name,
+                    &http,
+                    &stop,
+                    || {
+                        tx.post(move |app| {
+                            app.launch_checked(generation, None);
+                            Ok(())
+                        })
+                    },
+                ));
+                if let Err(error) = &result {
+                    let problem = Library::launch_preview_error(error, false);
+                    tx.post(move |app| {
+                        if app.model.checking_pack {
+                            app.launch_checked(generation, problem);
+                        }
+                        Ok(())
+                    });
+                }
+                result
                     .ok()
                     .flatten()
                     .map(|preview| profile.apply_preview(preview))

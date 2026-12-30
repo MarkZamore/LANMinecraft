@@ -1,6 +1,10 @@
 //! Local comparison with the published 558 DLL. This module and both
 //! transport hooks are absent from all launcher builds.
 use super::*;
+#[cfg(matrix_qa)]
+mod archives;
+#[cfg(matrix_qa)]
+mod matrix;
 mod parallel;
 use lm_io::Limits;
 use std::{
@@ -43,6 +47,10 @@ pub(super) async fn with_responses<T>(
 
 pub(super) async fn response(url: &str) -> Result<Option<Arc<Vec<u8>>>> {
     let key = url.split('?').next().unwrap_or(url);
+    #[cfg(matrix_qa)]
+    if let Some(result) = matrix::intercept(key) {
+        return result;
+    }
     let Ok((bytes, delay)) = FIXTURE.try_with(|r| (r.bytes.get(key).cloned(), r.delay)) else {
         return Ok(None);
     };
@@ -210,6 +218,15 @@ async fn only_complete_receipts_can_launch_offline() -> Result<()> {
 #[tokio::test]
 async fn compare() -> Result<()> {
     let (dir, catalog, rows, fixture) = fixture()?;
+    compare_in(dir, catalog, rows, fixture).await
+}
+
+async fn compare_in(
+    dir: PathBuf,
+    catalog: Catalog,
+    rows: Vec<Value>,
+    fixture: Replies,
+) -> Result<()> {
     let mode = std::env::var("LM_PACK_BENCH").unwrap_or_else(|_| "D".into());
     let limits = match mode.as_str() {
         "B" => Limits::fixed(1, 1, 1),

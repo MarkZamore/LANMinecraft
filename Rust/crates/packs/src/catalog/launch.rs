@@ -3,6 +3,28 @@
 use super::*;
 
 type Gate = Arc<tokio::sync::Mutex<Option<String>>>;
+#[derive(Debug)]
+struct InvalidManifest;
+impl std::fmt::Display for InvalidManifest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Некорректный манифест сборки")
+    }
+}
+
+#[test]
+fn play_priority_only_definitive_manifest_errors_block_launch() {
+    let offline = anyhow::anyhow!("timeout");
+    let bad = anyhow::anyhow!("повреждение").context(InvalidManifest);
+    for installed in [true, false] {
+        assert!(Library::launch_preview_error(&offline, installed).is_none());
+        assert!(Library::launch_preview_error(&Incompatible.into(), installed).is_some());
+    }
+    assert!(Library::launch_preview_error(&bad, true).is_none());
+    assert_eq!(
+        Library::launch_preview_error(&bad, false).unwrap(),
+        "Не удалось проверить сборку. Версию выбранной сборки не удалось проверить. Перезапустите лаунчер с доступом к интернету."
+    );
+}
 pub(crate) type Requests = Arc<Mutex<HashMap<String, Gate>>>;
 
 #[derive(Serialize, Deserialize)]
@@ -64,6 +86,13 @@ struct Legacy {
     manifest: String,
 }
 impl Library {
+    /// A failed download or optional preview must leave a fresh Play retry
+    /// available. Only definitive rejection of a published manifest blocks it.
+    pub fn launch_preview_error(error: &anyhow::Error, installed: bool) -> Option<String> {
+        (error.is::<Incompatible>() || (!installed && error.is::<InvalidManifest>()))
+            .then(|| "Не удалось проверить сборку. Версию выбранной сборки не удалось проверить. Перезапустите лаунчер с доступом к интернету.".into())
+    }
+
     fn launch_file(&self, source: &Source) -> Result<PathBuf> {
         source.validate()?;
         self.library(&format!("Launch/{}.json", sha(source.key().as_bytes())))
@@ -124,7 +153,7 @@ impl Library {
         )
         .await??;
         check(cancel)?;
-        let manifest = Manifest::decode(&bytes)?;
+        let manifest = Manifest::decode(&bytes).context(InvalidManifest)?;
         let raw = String::from_utf8(bytes)?;
         if self.remember_launch(source, &raw).is_ok() {
             *digest = Some(sha(raw.as_bytes()));

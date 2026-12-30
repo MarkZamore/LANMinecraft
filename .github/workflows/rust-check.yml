@@ -50,6 +50,9 @@ jobs:
       - name: Lint all targets
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
+      - name: Verify dependency notices from the locked registry packages
+        run: python -B ../tools/rust_notices.py
+
       - name: Test workspace with updater enabled
         run: cargo test --locked --workspace --all-features
 

@@ -192,9 +192,34 @@ pub(super) fn companions(shared: &Path, info: &Value, version: &str) -> Result<V
             continue;
         }
         let artifact = &line["downloads"]["artifact"];
-        let Some(address) = artifact["url"].as_str().filter(|s| !s.is_empty()) else {
+        let Some(address) = artifact["url"].as_str() else {
             continue;
         };
+        let rel = game::maven_path(name, None)?;
+        ensure!(
+            artifact["path"] == rel,
+            "Неверный путь библиотеки загрузчика"
+        );
+        let dest = safe_join(shared, &Path::new("libraries").join(&rel))?;
+        if address.is_empty() {
+            if fields.get(3) == Some(&"universal")
+                || (fields[0] == "net.minecraftforge" && fields[1] == "forge")
+            {
+                let hash = text(artifact, "sha1")?;
+                verify_hex(hash, 40)?;
+                let size = artifact["size"]
+                    .as_u64()
+                    .filter(|n| (1..=128 << 20).contains(n))
+                    .context("Нет размера встроенной библиотеки")?;
+                result.push(FileSpec {
+                    dest,
+                    source: String::new(),
+                    size: Some(size),
+                    digest: Some(hash.into()),
+                });
+            }
+            continue;
+        }
         ensure!(
             matches!(
                 url(address)?.host_str(),
@@ -202,15 +227,7 @@ pub(super) fn companions(shared: &Path, info: &Value, version: &str) -> Result<V
             ),
             "Неожиданный адрес библиотеки загрузчика"
         );
-        let rel = game::maven_path(name, None)?;
-        ensure!(
-            artifact["path"] == rel,
-            "Неверный путь библиотеки загрузчика"
-        );
-        result.push(game::artifact(
-            safe_join(shared, &Path::new("libraries").join(&rel))?,
-            artifact,
-        )?);
+        result.push(game::artifact(dest, artifact)?);
     }
     Ok(result)
 }
@@ -237,6 +254,13 @@ fn loader_recipe_includes_the_universal_module_but_not_server_or_other_versions(
             .ends_with("forge-1.20.1-47.4.29-universal.jar")
     );
     assert!(files[1].dest.ends_with("fmlcore-1.20.1-47.4.29.jar"));
+    libraries[0]["downloads"]["artifact"]["url"] = json!("");
+    let embedded = companions(&root.0, &json!({"libraries":libraries}), "1.20.1-47.4.29")?;
+    assert!(embedded[0].source.is_empty());
+    assert_eq!(embedded[0].digest, files[0].digest);
+    assert_eq!(embedded[0].size, Some(12));
+    libraries[0]["downloads"]["artifact"]["sha1"] = json!("");
+    assert!(companions(&root.0, &json!({"libraries":libraries}), "1.20.1-47.4.29").is_err());
     Ok(())
 }
 async fn verify_modules(ctx: &Preparation<'_>, paths: &mut BTreeSet<PathBuf>) -> Result<()> {
@@ -274,6 +298,35 @@ async fn verify_modules(ctx: &Preparation<'_>, paths: &mut BTreeSet<PathBuf>) ->
         return Ok(());
     }
     let modules = companions(&ctx.shared, &info, &version)?;
+    // Older Forge embeds the base JAR (1.12.2) or universal JAR (1.16.5)
+    // and leaves the URL empty. Take it only from this verified installer.
+    for module in modules.iter().filter(|m| m.source.is_empty() && !m.valid()) {
+        let path = module
+            .dest
+            .strip_prefix(ctx.shared.join("libraries"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut archive = zip::ZipArchive::new(File::open(&installer)?)?;
+        let entry = archive.by_name(&format!("maven/{path}"))?;
+        let size = module.size.context("Нет размера модуля")?;
+        ensure!(
+            !entry.is_symlink() && entry.size() == size,
+            "Недопустимый архив модуля"
+        );
+        let mut bytes = Vec::new();
+        entry.take(size + 1).read_to_end(&mut bytes)?;
+        use sha1::Digest;
+        ensure!(
+            bytes.len() as u64 == size
+                && module
+                    .digest
+                    .as_ref()
+                    .is_some_and(|hash| hash
+                        .eq_ignore_ascii_case(&format!("{:x}", sha1::Sha1::digest(&bytes)))),
+            "Повреждён модуль Forge"
+        );
+        write_atomic(&module.dest, &bytes)?;
+    }
     game::install(ctx, &modules, d.loader_name(), &Value::Null).await?;
     paths.extend(modules.into_iter().map(|m| m.dest));
     paths.extend(outputs(ctx, &info)?);
@@ -333,6 +386,64 @@ impl Drop for RestoreProfile {
         let _ = self.restore();
     }
 }
+
+/// Forge's Java installer can time out on Maven even when the shared HTTP
+/// client can fetch the same artifacts. Prime only existing pinned recipes,
+/// retaining the official installer as the fallback and final verifier.
+fn pinned_client_libraries(shared: &Path, profile: &Value) -> Result<Vec<FileSpec>> {
+    let mut result = Vec::new();
+    for line in profile["libraries"].as_array().into_iter().flatten() {
+        let spec = &line["downloads"]["artifact"];
+        let Some(address) = spec["url"].as_str() else {
+            continue;
+        };
+        if !game::allowed(line, false)
+            || line["clientreq"] == false
+            || spec["sha1"].as_str().is_none()
+            || !matches!(spec["size"].as_u64(), Some(1..=134_217_728))
+        {
+            continue;
+        }
+        let rel = game::maven_path(text(line, "name")?, None)?;
+        if spec["path"] != rel || address != format!("https://maven.minecraftforge.net/{rel}") {
+            continue;
+        }
+        let dest = safe_join(shared, &Path::new("libraries").join(rel))?;
+        result.push(game::artifact(dest, spec)?);
+    }
+    Ok(result)
+}
+
+fn client_profile(installer: &Path) -> Result<Value> {
+    let mut zip = zip::ZipArchive::new(File::open(installer)?)?;
+    let Ok(file) = zip.by_name("version.json") else {
+        return Ok(Value::Null);
+    };
+    ensure!(file.size() <= 8 << 20 && !file.is_symlink());
+    Ok(serde_json::from_reader(file.take(8 << 20))?)
+}
+
+#[test]
+fn forge_prefetch_accepts_only_pinned_client_maven_paths() -> Result<()> {
+    let root = OwnedPath::directory(std::env::current_exe()?.parent().unwrap(), "forge-pins")?;
+    let name = "org.jline:jline:3.5.1";
+    let path = game::maven_path(name, None)?;
+    let source = format!("https://maven.minecraftforge.net/{path}");
+    let row = json!({"name": name, "downloads":{"artifact":{"path":path,"size":12,
+        "sha1":"f647854d2c00bc55fe3e866f94c2d699a131bc33","url":source}}});
+    let mut profile = json!({"libraries":vec![row; 5]});
+    let libs = &mut profile["libraries"];
+    libs[1]["downloads"]["artifact"]["url"] = json!(format!("https://example.org/{path}"));
+    libs[2]["downloads"]["artifact"]["path"] = json!("../foreign.jar");
+    libs[3]["downloads"]["artifact"]["sha1"] = Value::Null;
+    libs[4]["clientreq"] = json!(false);
+    let selected = pinned_client_libraries(&root.0, &profile)?;
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].source, source);
+    assert_eq!(selected[0].dest, root.0.join("libraries").join(path));
+    Ok(())
+}
+
 async fn forge(
     ctx: &Preparation<'_>,
     components: &Components,
@@ -388,6 +499,17 @@ async fn forge(
         checksum.as_bytes(),
     )?;
     let (info, legacy) = installer_info(&installer)?;
+    let mut maven_error = None;
+    if !legacy && family == "forge" {
+        let profile = client_profile(&installer)?;
+        if profile["inheritsFrom"] == d.game {
+            let libs = pinned_client_libraries(&ctx.shared, &profile)?;
+            maven_error = game::install(ctx, &libs, d.loader_name(), &Value::Null)
+                .await
+                .err();
+            ctx.request.check()?;
+        }
+    }
     let mut args = Vec::new();
     let java = if legacy || components.installer_uses_game_java {
         java.join("bin/java.exe")
@@ -424,7 +546,12 @@ async fn forge(
         &restore.path,
         &json!({"profiles":{"portable":{"name":"Portable","type":"custom","lastVersionId":d.game}},"settings":{},"version":3}),
     )?;
-    java::run_tool(ctx, &java, &args, Duration::from_secs(900)).await?;
+    let installed = java::run_tool(ctx, &java, &args, Duration::from_secs(900)).await;
+    if let Some(error) = maven_error {
+        installed.with_context(|| format!("Не удалось загрузить библиотеки Forge. {error:#}"))?;
+    } else {
+        installed?;
+    }
     restore.restore()?;
     paths.extend(outputs(ctx, &info)?);
     let id = info["version"]

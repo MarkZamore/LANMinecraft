@@ -427,11 +427,12 @@ impl Ui {
         let mut status = self.model.play.clone();
         if running {
             status.caption = "Игра запущена".into();
-        } else if !preparing && !enabled && self.model.steam_name.is_empty() {
+        } else if !preparing && !enabled && self.model.steam_name.is_none() {
             status.caption = "Включите Steam".into();
         }
         self.surface(c, &Key::Play, play, enabled || preparing, true);
         self.progress(c, play, &status, "Играть", enabled || preparing, true);
+        let play_hint = self.model.play_hint.clone();
         self.hit(
             Key::Play,
             play,
@@ -439,7 +440,7 @@ impl Ui {
             if self.editing && !self.name.is_empty() {
                 "Сначала сохраните никнейм"
             } else {
-                ""
+                &play_hint
             },
         );
         self.button(
@@ -675,11 +676,7 @@ impl Ui {
                 Left,
             );
         }
-        let steam = if self.model.steam_name.is_empty() {
-            "Нет подключения Steam".into()
-        } else {
-            format!("Steam: {}", self.model.steam_name)
-        };
+        let steam = self.model.steam_status();
         let steam_rect = rect(side.x, h - 44., side.w, 20.);
         c.text(steam_rect, &steam, Body, TEXT, Left);
         self.hit(

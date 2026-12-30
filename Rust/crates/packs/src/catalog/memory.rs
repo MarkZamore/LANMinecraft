@@ -79,13 +79,27 @@ impl Library {
         http: &Http,
         cancel: &AtomicBool,
     ) -> Result<Option<MemoryPreview>> {
+        self.preview_memory_when_ready(catalog, name, http, cancel, || {})
+            .await
+    }
+    pub async fn preview_memory_when_ready(
+        &self,
+        catalog: &Catalog,
+        name: &str,
+        http: &Http,
+        cancel: &AtomicBool,
+        ready: impl FnOnce(),
+    ) -> Result<Option<MemoryPreview>> {
         check(cancel)?;
         let Some(source) = self.source(catalog, name)? else {
+            ready();
             return Ok(None);
         };
         let manifest = self
             .preview_manifest(&source, catalog.find(name), http, cancel)
             .await?;
+        // AI metadata may take longer. It is optional for enabling Play.
+        ready();
         let job = sync::Job {
             source: &source,
             http,

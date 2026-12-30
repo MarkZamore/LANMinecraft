@@ -1,5 +1,7 @@
 # Реестр проверок 558 и игровых сборок
 
+[Фактический реестр TRX](TEST-MAPPING.md) и [развёрнутые данные по каждому случаю](TEST-MAPPING.json) сопоставляют профили Full, Release и AdaptersFull с исходниками. Для проверок нового клиента использовать [карту реализации](IMPLEMENTATION.md) и адресные отчёты из [журнала](STATUS.md).
+
 Это статическая инвентаризация [Program.Tests на коммите 372cbd9](https://github.com/MarkZamore/LANMinecraft/tree/372cbd9d089d06115a3a694cadefa9b008fc080b/Program.Tests). Состояние прогонов фиксируется в [журнале](STATUS.md).
 
 ## Существующие автоматизированные проверки

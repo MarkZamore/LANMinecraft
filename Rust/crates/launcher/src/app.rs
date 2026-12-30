@@ -485,10 +485,11 @@ impl Controller {
         let m = &mut self.model;
         let available = !m.busy && !m.preparing && !m.running && !self.sending && !self.closing;
         let online = self.account.is_some() && self.network.is_some();
-        m.can_play = available && online && self.catalog_ready && !m.selected_pack.is_empty();
+        let ready = self.catalog_ready && !m.checking_pack && m.play_hint.is_empty();
+        m.can_play = available && online && ready && !m.selected_pack.is_empty();
         if !m.preparing && !m.running {
-            m.play.caption = if !self.catalog_ready && !m.selected_pack.is_empty() {
-                if self.startup {
+            m.play.caption = if !ready && !m.selected_pack.is_empty() {
+                if self.startup || m.checking_pack {
                     "Проверка сборки"
                 } else {
                     "Сборка недоступна"

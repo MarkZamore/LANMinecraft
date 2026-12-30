@@ -227,7 +227,7 @@ pub(super) fn unpack(
     for i in 0..zip.len() {
         check(cancel)?;
         let mut entry = zip.by_index(i)?;
-        let name = entry.name().trim_end_matches('/').to_owned();
+        let name = entry.name()?.trim_end_matches('/').to_owned();
         payload(&name)?;
         ensure!(!entry.is_symlink());
         if entry.is_dir() {
@@ -369,7 +369,7 @@ impl Job<'_> {
         }
         Ok(())
     }
-    async fn install(
+    pub(super) async fn install(
         &self,
         library: &Library,
         root: &Path,
@@ -536,7 +536,7 @@ impl Library {
         cancel: &AtomicBool,
     ) -> Result<PreparedPack> {
         check(cancel)?;
-        let lease = Arc::new(self.lease(path)?);
+        let lease = Arc::new(self.play_lease(path, cancel).await?);
         self.stopped(path)?;
         let root = self.pack(path)?;
         let source = self.source(catalog, path)?;

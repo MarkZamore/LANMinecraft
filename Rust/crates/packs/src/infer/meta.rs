@@ -234,7 +234,7 @@ pub(super) fn read_jar(path: &Path) -> Result<Vec<Choice>> {
     let mut old = None;
     for i in 0..zip.len() {
         let f = zip.by_index_raw(i)?;
-        let name = f.name().to_ascii_lowercase();
+        let name = f.name()?.to_ascii_lowercase();
         if name == "meta-inf/coremods.json" || name.starts_with("meta-inf/services/") {
             active = true;
         }

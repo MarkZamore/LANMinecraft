@@ -1,11 +1,11 @@
 //! Explicit local QA only. The source tree is never an execution or staging root.
 use super::*;
 use std::{
+    io::Seek,
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
-    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::FILETIME,
@@ -24,7 +24,7 @@ fn times(m: &fs::Metadata) -> (u64, u64, u64, u64) {
     )
 }
 
-fn copy_input(source: &Path, dest: &Path, expected: u64, hash: &str) -> Result<()> {
+pub(crate) fn verified_copy(source: &Path, dest: &Path, expected: u64, hash: &str) -> Result<bool> {
     let before = fs::symlink_metadata(source)?;
     ensure!(
         before.len() == expected
@@ -33,7 +33,7 @@ fn copy_input(source: &Path, dest: &Path, expected: u64, hash: &str) -> Result<(
     );
     // FILE_WRITE_ATTRIBUTES permits the documented per-handle no-atime
     // sentinel. No content-write permission, deletion or replacement is requested.
-    let file = File::options()
+    let mut file = File::options()
         .access_mode(FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .share_mode(FILE_SHARE_READ)
@@ -56,6 +56,18 @@ fn copy_input(source: &Path, dest: &Path, expected: u64, hash: &str) -> Result<(
         "Не удалось защитить время доступа"
     );
     ensure!(file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
+    // Verify before copying. User-modified bytes must not enter the test tree.
+    let digest = copy_checked(
+        &mut file,
+        std::io::sink(),
+        expected,
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(times(&before), times(&fs::symlink_metadata(source)?));
+    if !eq(&digest, hash) {
+        return Ok(false);
+    }
+    file.rewind()?;
     fs::create_dir_all(dest.parent().unwrap())?;
     let actual = copy_checked(
         file,
@@ -64,13 +76,30 @@ fn copy_input(source: &Path, dest: &Path, expected: u64, hash: &str) -> Result<(
         &AtomicBool::new(false),
     )?;
     assert_eq!(times(&before), times(&fs::symlink_metadata(source)?));
-    assert_eq!(actual, hash);
-    assert_eq!(hash_file(dest)?, hash);
-    Ok(())
+    ensure!(eq(&actual, hash) && eq(&hash_file(dest)?, hash));
+    Ok(true)
 }
 
+#[cfg(matrix_qa)]
+pub(crate) fn copy_models(plan: &Plan, source: &Path, mc: &Path) -> Result<u64> {
+    let sum: u64 = plan.files.iter().map(|item| item.size).sum();
+    ensure!(sum == 2_960_751_580);
+    for item in &plan.files {
+        let src = safe_join(source, item.path.strip_prefix(mc)?)?;
+        ensure!(verified_copy(&src, &item.path, item.size, &item.sha)?);
+    }
+    ensure!(plan.pending()? == 0);
+    Ok(sum)
+}
+
+#[cfg(ai_cache_qa)]
 #[tokio::test]
 async fn isolated_install_does_not_fetch_or_execute_models() -> Result<()> {
+    use std::time::Instant;
+    let copy_input = |source: &Path, dest: &Path, expected: u64, hash: &str| -> Result<()> {
+        ensure!(verified_copy(source, dest, expected, hash)?);
+        Ok(())
+    };
     ensure!(
         !cfg!(debug_assertions),
         "Use the release profile for this multi-GiB test."

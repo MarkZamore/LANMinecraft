@@ -32,8 +32,10 @@ fn main() {
     println!("cargo:rustc-env=LAUNCHER_COMMIT={commit}");
     let mut resource = winresource::WindowsResource::new();
     println!("cargo:rerun-if-changed=../../../Program/Assets/Fonts/OFL.txt");
+    println!("cargo:rerun-if-changed=../../build/third-party.zip");
     resource
         .append_rc_content(r#"301 RCDATA "../../../Program/Assets/Fonts/OFL.txt""#)
+        .append_rc_content(r#"302 RCDATA "../../build/third-party.zip""#)
         .set_icon(icon)
         .set_manifest_file(manifest)
         .set("CompanyName", "LANMinecraft")

@@ -12,7 +12,7 @@ serde_json = "1"
 sha2 = "0.10"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 uuid = { version = "1", features = ["v4"] }
-zip = { version = "4.6.1", default-features = false, features = ["deflate"] }
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 junction = "1"

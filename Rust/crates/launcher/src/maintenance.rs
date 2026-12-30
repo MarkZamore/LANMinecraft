@@ -94,6 +94,11 @@ fn named_lock(path: &Path) -> Result<File> {
     ensure!(regular(&f.metadata()?), "Перенаправленная блокировка");
     Ok(f)
 }
+fn cleanup_runtime(mc: &Path) -> Result<impl Send + Sync + use<>> {
+    let path = under(mc, "Launcher/.shared-runtime.lock")?;
+    let guard = lm_packs::try_maintenance(&path)?;
+    Ok((named_lock(&path)?, guard))
+}
 fn fresh() -> String {
     // The Windows wall clock may return the same tick to several workers.
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -763,7 +768,7 @@ impl Sweep<'_> {
             self.instance(&root)?;
         }
         self.check()?;
-        let _shared = named_lock(&under(self.mc, "Launcher/.shared-runtime.lock")?)?;
+        let _shared = cleanup_runtime(self.mc)?;
         idle(self.mc)?;
         self.private(pack)
     }
@@ -871,7 +876,7 @@ pub fn maintain_with_progress(
                 match key.as_str() {
                     "service:UpdateTransfers" => task.stale(),
                     "service:DeprecatedFiles" => {
-                        let _shared = named_lock(&under(mc, "Launcher/.shared-runtime.lock")?)?;
+                        let _shared = cleanup_runtime(mc)?;
                         idle(mc)?;
                         task.deprecated()
                     }
@@ -976,6 +981,25 @@ mod tests {
                 cleanup(root, root);
             }
         }
+    }
+    #[tokio::test]
+    async fn play_priority_protects_the_shared_runtime_during_handoff() -> Result<()> {
+        let s = Stand::new();
+        s.put("Launcher/.shared-runtime.lock", b"");
+        let path = s.mc.join("Launcher/.shared-runtime.lock");
+        let cleanup = cleanup_runtime(&s.mc)?;
+        let playing = lm_packs::launch_priority(&path, &s.stop);
+        tokio::pin!(playing);
+        assert!(futures_util::poll!(&mut playing).is_pending());
+        drop(cleanup);
+        let priority = tokio::time::timeout(Duration::from_secs(2), playing).await??;
+        assert!(cleanup_runtime(&s.mc).is_err());
+        let actual = named_lock(&path)?;
+        drop(priority);
+        assert!(cleanup_runtime(&s.mc).is_err());
+        drop(actual);
+        cleanup_runtime(&s.mc)?;
+        Ok(())
     }
     #[test]
     fn migration_preserves_old_receipt_and_retries_after_busy_runtime() {

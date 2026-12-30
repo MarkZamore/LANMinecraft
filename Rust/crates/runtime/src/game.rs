@@ -316,14 +316,15 @@ fn extract_natives(dest: &Path, libs: &Libraries) -> Result<Option<(PathBuf, Str
         let mut zip = zip::ZipArchive::new(File::open(path)?)?;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i)?;
-            if entry.is_dir() || exclude.iter().any(|p| entry.name().starts_with(p)) {
+            let name = entry.name()?.into_owned();
+            if entry.is_dir() || exclude.iter().any(|p| name.starts_with(p)) {
                 continue;
             }
             ensure!(
                 !entry.is_symlink() && entry.enclosed_name().is_some() && entry.size() <= 128 << 20,
                 "Некорректный нативный архив"
             );
-            let file = safe_join(dest, Path::new(entry.name()))?;
+            let file = safe_join(dest, Path::new(&name))?;
             let mut bytes = Vec::new();
             entry
                 .by_ref()
@@ -334,7 +335,7 @@ fn extract_natives(dest: &Path, libs: &Libraries) -> Result<Option<(PathBuf, Str
                 "Недопустимый размер DLL"
             );
             write_atomic(&file, &bytes)?;
-            if libs.lwjgl2 && entry.name().eq_ignore_ascii_case("OpenAL-amd64.dll") {
+            if libs.lwjgl2 && name.eq_ignore_ascii_case("OpenAL-amd64.dll") {
                 openal = Some((file, sha256(&bytes)));
             }
         }

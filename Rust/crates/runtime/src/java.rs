@@ -177,8 +177,8 @@ fn extract(
             "Установка Java отменена"
         );
         let mut entry = zip.by_index(i)?;
-        let relative = entry
-            .name()
+        let name = entry.name()?;
+        let relative = name
             .strip_prefix(prefix)
             .context("Неожиданный корень архива Java")?;
         ensure!(

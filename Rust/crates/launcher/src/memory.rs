@@ -138,6 +138,7 @@ fn nested(file: &Path) -> usize {
         return 0;
     };
     z.file_names()
+        .filter_map(Result::ok)
         .filter(|s| {
             let name = s.to_ascii_lowercase();
             name.ends_with(".jar")

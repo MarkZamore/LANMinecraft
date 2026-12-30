@@ -23,6 +23,31 @@ public sealed class KernelAuditReader {
     public Dictionary<string,int> OutsideScope {get;} = new();
     public Dictionary<string,int> Diagnostics {get;} = new();
     public Dictionary<string,int> StackFamilies {get;} = new();
+    public Dictionary<string,int> Evidence {get;} = new();
+    readonly Dictionary<(int,int),Stack<(long start,List<(string category,long time)> writes)>> intervals = new();
+    static string Activity(int id) => id switch { 10=>"chain",50=>"cache",52=>"wire",_=>"unknown" };
+    static (int,int) Slot(int thread,int id) => (thread,id);
+    void Capi(int thread,int id,long time) {
+        if (id is not (10 or 11 or 50 or 51 or 52 or 53)) return;
+        int start=id&~1;
+        string family=Activity(start);
+        var slot=Slot(thread,start);
+        if (!intervals.TryGetValue(slot,out var stack)) intervals[slot]=stack=new();
+        Add(Evidence,"capi/"+family+(id==start?"/start":"/stop"));
+        if (id==start) { stack.Push((time,new())); return; }
+        if (!stack.TryPop(out var interval)) { Add(Evidence,"capi/"+family+"/unmatched-end"); return; }
+        foreach (var write in interval.writes) {
+            if (interval.start<=write.time && write.time<=time)
+                Add(Evidence,"bracket/"+family+"/"+write.category);
+            else Add(Evidence,"capi/out-of-order");
+        }
+    }
+    void Bracket(int thread,long time,string category) {
+        foreach (int id in new[]{10,50,52})
+            if (intervals.TryGetValue(Slot(thread,id),out var stack) && stack.TryPeek(out var span))
+                span.writes.Add((category,time));
+    }
+    public int PendingIntervals => intervals.Values.Sum(s=>s.Count);
     readonly Dictionary<long,(int length,string family)> images = new();
     readonly HashSet<string> unknownObjects = new(), unknownKeys = new();
     readonly HashSet<(string,string)> controlPaging = new();
@@ -52,6 +77,35 @@ public sealed class KernelAuditReader {
     readonly Dictionary<long,string> kcb = new();
     readonly Dictionary<long,string> openedKeys = new();
     readonly Dictionary<long,int> pendingKcb = new();
+    // Separate lists for the two consumer threads. Read the joined evidence
+    // only after both ETW sessions have drained. Pointers never leave memory.
+    readonly List<(int thread,long time,string stack)> valueStacks = new();
+    readonly List<(int thread,long time,long kcb,string category)> valueContext = new();
+    public Dictionary<string,int> ValueOwners {
+        get {
+            // ProcessTrace converts both session clocks to 100 ns units.
+            // Accept a unique pair in BOTH directions, same PID and thread,
+            // within 10 ms. Ambiguity is explicit, never resolved by order.
+            var result=new Dictionary<string,int>();
+            foreach (var entry in valueContext) {
+                var matches=valueStacks.Where(s=>s.thread==entry.thread &&
+                    Math.Abs(s.time-entry.time)<=100000).ToArray();
+                string label="no-match";
+                if (matches.Length>0)
+                    label=matches.Length==1 && valueContext.Count(c=>c.thread==entry.thread &&
+                        Math.Abs(c.time-matches[0].time)<=100000)==1 ? matches[0].stack : "ambiguous";
+                Add(result,entry.category+"/"+label);
+            }
+            return result;
+        }
+    }
+    void FinishKcb(long id,string category) {
+        for(int i=0;i<valueContext.Count;i++) {
+            var item=valueContext[i];
+            if (item.kcb==id && id!=0)
+                valueContext[i]=(item.thread,item.time,0,category);
+        }
+    }
     readonly Dictionary<string,int> pendingKeyNames = new();
     readonly Dictionary<string,HashSet<string>> rundown = new();
     public Dictionary<string,int> PagingMatches {
@@ -137,8 +191,10 @@ public sealed class KernelAuditReader {
                     openedKeys.TryGetValue(id,out var b) ? "open/"+b : "unresolved";
                 if (mapped.EndsWith("/product")) ContextProduct++;
                 Add(ContextCounts,"registry/set-value/"+mapped);
+                bool pending=mapped=="unresolved" || mapped.StartsWith("open/relative/");
+                valueContext.Add((Marshal.ReadInt32(record,8),Marshal.ReadInt64(record,16),pending?id:0,mapped));
                 if (id==0) Add(ContextCounts,"registry/null-kcb");
-                else if (mapped=="unresolved" || mapped.StartsWith("open/relative/"))
+                else if (pending)
                     pendingKcb[id]=pendingKcb.GetValueOrDefault(id)+1;
                 return;
             }
@@ -153,10 +209,12 @@ public sealed class KernelAuditReader {
             if (pendingKcb.TryGetValue(id,out int waiting)) {
                 if (absolute && op is 22 or 23 or 24 or 25 or 27) {
                     Add(ContextCounts,"registry/late-kcb/"+op+"/"+category,waiting);
+                    FinishKcb(id,category);
                     if (category=="product") ContextProduct+=waiting;
                     pendingKcb.Remove(id);
                 } else if (op==23) {
                     Add(ContextCounts,"registry/deleted-unresolved",waiting);
+                    FinishKcb(id,"deleted-unresolved");
                     pendingKcb.Remove(id);
                 }
             }
@@ -195,6 +253,7 @@ public sealed class KernelAuditReader {
         } catch (Exception) { ModuleSampleUnavailable=true; }
     }
     void SummarizeStack(IntPtr record,string category) {
+        Bracket(Marshal.ReadInt32(record,8),Marshal.ReadInt64(record,16),category);
         int count=(ushort)Marshal.ReadInt16(record,84);
         var extra=Marshal.ReadIntPtr(record,88);
         var label="absent";
@@ -205,12 +264,13 @@ public sealed class KernelAuditReader {
                 int size=(ushort)Marshal.ReadInt16(item,6);
                 var addresses=Marshal.ReadIntPtr(item,8);
                 if (addresses==IntPtr.Zero || size<16) continue;
-                label="no-known-frame";
+                label="no-user-address";
                 var frames=new HashSet<string>();
                 lock (images) {
                     for(int j=8;j+8<=size;j+=8) {
                         long address=Marshal.ReadInt64(addresses,j);
                         if (address<=0) continue;
+                        label="no-known-frame";
                         foreach(var e in images)
                             if (address>=e.Key && address-e.Key<e.Value.length) frames.Add(e.Value.family);
                     }
@@ -220,6 +280,8 @@ public sealed class KernelAuditReader {
             }
         }
         Add(StackFamilies,category+"/"+label);
+        if (category.StartsWith("registry/"))
+            valueStacks.Add((Marshal.ReadInt32(record,8),Marshal.ReadInt64(record,16),label));
     }
     public KernelAuditReader(int subjectPid, int controlPid, string install, string probeToken) {
         subject=subjectPid; control=controlPid;
@@ -231,6 +293,7 @@ public sealed class KernelAuditReader {
         }
         Load("Microsoft-Windows-Kernel-File");
         Load("Microsoft-Windows-Kernel-Registry");
+        Load("Microsoft-Windows-Kernel-Process");
     }
     void Load(string name) {
         using var metadata = new ProviderMetadata(name);
@@ -265,7 +328,7 @@ public sealed class KernelAuditReader {
             byte[] data = new byte[size];
             code=TdhGetProperty(record,0,IntPtr.Zero,1,ref address,size,data);
             if (code!=0) throw new System.ComponentModel.Win32Exception((int)code);
-            if (name is "FileName" or "FilePath" or "KeyName" or "BaseName" or "RelativeName" or "ValueName")
+            if (name is "FileName" or "FilePath" or "KeyName" or "BaseName" or "RelativeName" or "ValueName" or "ImageName")
                 return System.Text.Encoding.Unicode.GetString(data).TrimEnd('\0').ToLowerInvariant();
             return data.Length switch {
                 4 => BitConverter.ToUInt32(data).ToString(),
@@ -281,13 +344,15 @@ public sealed class KernelAuditReader {
         try {
             Guid provider = Marshal.PtrToStructure<Guid>(record+24);
             bool file = provider == LauncherKernelAudit.FileProvider;
-            if (!file && provider != LauncherKernelAudit.RegistryProvider) return;
+            bool image = provider==LauncherKernelAudit.ImageProvider;
+            bool capi = provider==LauncherKernelAudit.CapiProvider;
+            if (!file && !image && !capi && provider != LauncherKernelAudit.RegistryProvider) return;
             int pid = Marshal.ReadInt32(record,12);
             int id = (ushort)Marshal.ReadInt16(record,40);
-            if (pid != subject && pid != control) {
+            if (pid != subject && (pid != control || image || capi)) {
                 DroppedHeaders++;
                 var scope = pid<=0 ? "no-pid" : pid==4 ? "system" : "other";
-                Add(OutsideScope,(file ? "file/" : "registry/")+id+"/"+scope);
+                Add(OutsideScope,(file ? "file/" : image ? "image/" : capi ? "capi/" : "registry/")+id+"/"+scope);
                 return;
             }
             if (++AcceptedHeaders>500000) { BadDecode++; return; }
@@ -303,6 +368,34 @@ public sealed class KernelAuditReader {
     void Decode(IntPtr record, Guid provider, bool file, int id) {
         int pid = Marshal.ReadInt32(record,12);
         if (pid!=subject && pid!=control) { OtherPid++; return; }
+        if (provider==LauncherKernelAudit.ImageProvider || provider==LauncherKernelAudit.CapiProvider) {
+            if (pid!=subject) { OtherPid++; return; }
+            if (provider==LauncherKernelAudit.CapiProvider) {
+                // Deliberately do not decode the XML, URLs, certificates
+                // or other data. Only PID, TID, type and timestamp matter.
+                Capi(Marshal.ReadInt32(record,8),id,Marshal.ReadInt64(record,16));
+            } else if (id is 5 or 6) {
+                if (!fields.TryGetValue((provider,id,Marshal.ReadByte(record,42)),out var schema) ||
+                    !schema.ContainsKey("ProcessID") || !schema.ContainsKey("ImageBase") ||
+                    !schema.ContainsKey("ImageName") || !schema.ContainsKey("ImageSize")) {
+                    UnknownSchema++; return;
+                }
+                if (Value(record,"ProcessID")!=subject.ToString()) { Add(Evidence,"image/foreign-body"); return; }
+                long addr=long.Parse(Value(record,"ImageBase"));
+                Add(Evidence,id==5?"image/load":"image/unload");
+                lock(images) {
+                    images.Remove(addr);
+                    if (id==5) {
+                        string name=Path.GetFileName(Value(record,"ImageName"));
+                        if (Array.IndexOf(modules,name)>=0) {
+                            images[addr]=(int.Parse(Value(record,"ImageSize")),name);
+                            Add(Evidence,"image/known");
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if (pid==subject) {
             SubjectEvents++;
             if (!file) SubjectRegistryEvents++;
@@ -371,6 +464,14 @@ public sealed class KernelAuditReader {
         @"microsoft\windows\currentversion\internet settings",
         @"microsoft\windows\currentversion\explorer", @"microsoft\windows\currentversion\themes",
         @"microsoft\windows\currentversion\notifications",
+        @"microsoft\windows nt\currentversion\ime",
+        @"microsoft\windows nt\currentversion\windows",
+        @"microsoft\windows nt\currentversion\font management",
+        @"microsoft\windows nt\currentversion\fontlink",
+        @"microsoft\windows nt\currentversion\fontsubstitutes",
+        @"microsoft\windows nt\currentversion\appcompatflags\compatibility assistant",
+        @"services\bam", @"services\dam", @"control\keyboard layouts",
+        @"control\session manager", @"control\nls",
         @"microsoft\windows nt\currentversion\appcompatflags",
         @"microsoft\windows nt\currentversion\fonts", @"microsoft\windows nt",
         @"microsoft\windows", @"microsoft\directx", @"microsoft\input",
@@ -545,6 +646,12 @@ public sealed class KernelAuditReader {
         if (product) ProductOutside++; else RequiresReview++;
     }
     void TestContext() {
+        Capi(20,10,100);
+        Bracket(21,101,"other-thread");
+        Bracket(20,102,"same-thread");
+        Capi(20,11,103);
+        if (Evidence["bracket/chain/same-thread"]!=1 || Evidence.ContainsKey("bracket/chain/other-thread") ||
+            PendingIntervals!=0) throw new InvalidOperationException("Activity mismatch");
         IntPtr record=Marshal.AllocHGlobal(512);
         try {
             Marshal.Copy(new byte[512],0,record,512);
@@ -572,6 +679,13 @@ public sealed class KernelAuditReader {
                 ContextCounts["registry/late-kcb/25/microsoft/systemcertificates"]!=1 || PendingKcb!=0 ||
                 ContextCounts["registry/set-value/unresolved"]!=1 || ContextProduct!=0)
                 throw new InvalidOperationException("Registry context mismatch");
+            valueStacks.Add((0,0,"test"));
+            if (ValueOwners["microsoft/systemcertificates/ambiguous"]!=1)
+                throw new InvalidOperationException("Duplicate association");
+            valueStacks.Add((20,1000,"test"));
+            valueContext.Add((20,1800,0,"test-key"));
+            if (ValueOwners["test-key/test"]!=1)
+                throw new InvalidOperationException("Missing same-thread association");
             Marshal.StructureToPtr(fileIo,record+24,false);
             subjectPaging[("123","456")]=7;
             Marshal.WriteInt64(data,0,456);

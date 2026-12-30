@@ -327,25 +327,30 @@ pub(super) fn steam_build<'a>(steam: &'a Value, d: &Descriptor) -> Option<&'a Va
         .map(str::parse)
         .collect::<Result<_, _>>()
         .ok()?;
-    let sharing = d.java_major_version == Some(8) && version.starts_with(&[1, 16]);
+    // The selected JAR in mods may be the last verified offline copy.
+    // Java 8 uses the separate e4steam line only for Forge world sharing.
+    // For descriptors without a Java override the catalogued sharing
+    // ranges distinguish the old Forge builds from newer ones.
+    let sharing = d.preserve_world_settings_on_share
+        && eq(&d.loader.kind, "forge")
+        && d.java_major_version.map_or_else(
+            || lm_runtime::supports_steam(steam, &d.minecraft_version, &d.loader.kind, true),
+            |major| major == 8,
+        );
     let bounds = |v: &Value| {
         v.as_array()
             .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
     };
-    steam[if sharing && steam["java8Builds"].is_array() {
-        "java8Builds"
-    } else {
-        "builds"
-    }]
-    .as_array()?
-    .iter()
-    .find(|b| {
-        b["loaders"].as_array().is_some_and(|a| {
-            a.iter()
-                .any(|kind| kind.as_str().is_some_and(|v| eq(v, &d.loader.kind)))
-        }) && bounds(&b["minimumMinecraftVersion"]).is_none_or(|low| version >= low)
-            && bounds(&b["exclusiveMaximumMinecraftVersion"]).is_none_or(|high| version < high)
-    })
+    steam[if sharing { "java8Builds" } else { "builds" }]
+        .as_array()?
+        .iter()
+        .find(|b| {
+            b["loaders"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|kind| kind.as_str().is_some_and(|v| eq(v, &d.loader.kind)))
+            }) && bounds(&b["minimumMinecraftVersion"]).is_none_or(|low| version >= low)
+                && bounds(&b["exclusiveMaximumMinecraftVersion"]).is_none_or(|high| version < high)
+        })
 }
 
 impl Library {
@@ -534,5 +539,91 @@ impl Library {
         controls::defaults(&root, &game, d, receipt)?;
         lm_worlds::saves::prepare(&self.minecraft, &game, path)?;
         Ok(game)
+    }
+}
+
+#[cfg(test)]
+mod steam_tests {
+    use super::*;
+
+    fn descriptor(version: &str) -> Result<Descriptor> {
+        Ok(serde_json::from_value(json!({
+            "schemaVersion": 1, "minecraftVersion": version,
+            "loader": {"type":"forge","version":"1.0"},
+            "javaMajorVersion": 8, "preserveWorldSettingsOnShare": true
+        }))?)
+    }
+
+    fn catalog() -> Value {
+        let row = |minor, patch, name: &str| {
+            json!({
+                "minimumMinecraftVersion":[1,minor,patch],
+                "exclusiveMaximumMinecraftVersion":[1,minor,patch+1],
+                "loaders":["Forge"], "fileName":name,
+                "sizeBytes":name.len(),"sha256":sha(name.as_bytes())
+            })
+        };
+        json!({
+            "builds":[row(12,2,"normal12.jar"),row(16,5,"normal16.jar"),row(18,2,"normal18.jar")],
+            "java8Builds":[row(12,2,"e4steam-12.jar"),row(16,5,"e4steam-16.jar")]
+        })
+    }
+
+    #[test]
+    fn steam_build_uses_the_sharing_flag_and_java_in_both_forge_ranges() -> Result<()> {
+        let catalog = catalog();
+        for (version, index) in [("1.12.2", 0), ("1.16.5", 1)] {
+            let mut d = descriptor(version)?;
+            for java in [Some(8), None, Some(17)] {
+                d.java_major_version = java;
+                for sharing in [true, false] {
+                    d.preserve_world_settings_on_share = sharing;
+                    let key = if sharing && java != Some(17) {
+                        "java8Builds"
+                    } else {
+                        "builds"
+                    };
+                    assert_eq!(steam_build(&catalog, &d), Some(&catalog[key][index]));
+                }
+            }
+        }
+        let mut modern = descriptor("1.18.2")?;
+        modern.java_major_version = None;
+        assert_eq!(steam_build(&catalog, &modern), Some(&catalog["builds"][2]));
+        Ok(())
+    }
+
+    #[test]
+    fn steam_build_keeps_the_only_verified_jar_when_the_download_cache_is_missing() -> Result<()> {
+        struct SavesLink(PathBuf);
+        impl Drop for SavesLink {
+            fn drop(&mut self) {
+                if directory_link(&self.0) {
+                    let _ = fs::remove_dir(&self.0);
+                }
+            }
+        }
+        let exe = std::env::current_exe()?;
+        for (version, file) in [("1.12.2", "e4steam-12.jar"), ("1.16.5", "e4steam-16.jar")] {
+            let local = Stage::new(exe.parent().context("Missing test directory")?)?;
+            let library = Library::new(&local.0)?.with_steam_catalog(catalog());
+            let d = descriptor(version)?;
+            let name = "Forge offline";
+            let root = library.pack(name)?;
+            fs::create_dir_all(root.join("mods"))?;
+            save(&under(&root, DESCRIPTOR)?, &d)?;
+            let game = library.instance(name)?;
+            let _saves = SavesLink(game.join("saves"));
+            let mods = game.join("mods");
+            fs::create_dir_all(&mods)?;
+            let jar = mods.join(file);
+            fs::write(&jar, file.as_bytes())?;
+            for _ in 0..2 {
+                library.prepare_instance(name, &d, None, &AtomicBool::new(false))?;
+                assert_eq!(fs::read(&jar)?, file.as_bytes());
+            }
+            assert!(walk(&library.dir("Personal/PackConflicts")?, |_| true)?.is_empty());
+        }
+        Ok(())
     }
 }

@@ -125,8 +125,8 @@ impl Controller {
                 {
                     self.cancel_transfers();
                 }
-                self.model.steam_name = account.persona.clone();
-                self.model.steam_hint.clone_from(&self.model.steam_name);
+                self.model.steam_name = Some(account.persona.clone());
+                self.model.steam_hint.clone_from(&account.persona);
                 self.account = Some(account);
                 self.network = Some(network);
                 self.publish();
@@ -135,7 +135,7 @@ impl Controller {
                 }
             }
             OnlineEvent::Offline(message) => {
-                self.model.steam_name.clear();
+                self.model.steam_name = None;
                 self.model.steam_hint = message;
                 self.account = None;
                 self.world_status = Default::default();

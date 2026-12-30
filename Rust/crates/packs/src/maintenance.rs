@@ -3,8 +3,10 @@
 use super::*;
 use std::{
     os::windows::fs::{MetadataExt, OpenOptionsExt},
+    sync::{LazyLock, Weak},
     time::Duration,
 };
+use tokio::sync::RwLock;
 
 const OVERLAY: &str = ".portable-pack-launcher-state.json";
 const OWNER: &str = ".pack-sync-plan-owner";
@@ -12,12 +14,93 @@ const SYNC: &[u8] = b"LANMinecraft.PackSync download plan v1\n";
 const TRANSFER: &[u8] = b"LANMinecraft.PackTransfer stage v1\n";
 const DAY: Duration = Duration::from_secs(86400);
 
+// This process may briefly own the very file lock that Play is about to
+// acquire. Only our background cleanup takes a writer. Two launches still
+// compete for the real exclusive OS lock, with no retry on a sharing error.
+fn priority(path: &Path) -> Arc<RwLock<()>> {
+    type Gates = HashMap<PathBuf, Weak<RwLock<()>>>;
+    static GATES: LazyLock<Mutex<Gates>> = LazyLock::new(Mutex::default);
+    let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gate) = gates.get(path).and_then(Weak::upgrade) {
+        return gate;
+    }
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    let gate = Arc::new(RwLock::new(()));
+    gates.insert(path.to_owned(), Arc::downgrade(&gate));
+    gate
+}
+
+/// Background cleanup must acquire this before opening its exclusive file
+/// and release it after that handle closes. Never queue behind the player.
+pub fn try_maintenance(path: &Path) -> Result<impl Send + Sync + use<>> {
+    priority(path)
+        .try_write_owned()
+        .context("Обслуживание отложено на время запуска игры")
+}
+
+/// Hold until the foreground operation has acquired its own file handle.
+pub async fn launch_priority(path: &Path, cancel: &AtomicBool) -> Result<impl Send + Sync + use<>> {
+    check(cancel)?;
+    let gate = priority(path);
+    if let Ok(guard) = gate.clone().try_read_owned() {
+        return Ok(guard);
+    }
+    let ready = gate.read_owned();
+    tokio::pin!(ready);
+    loop {
+        tokio::select! {
+            guard = &mut ready => {
+                check(cancel)?;
+                return Ok(guard);
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => check(cancel)?,
+        }
+    }
+}
+
 /// Non-blocking exclusive pack lease used by background maintenance.
 pub fn maintenance_lease(mc: &Path, name: &str) -> Result<impl Send + Sync + use<>> {
     folder(name)?;
     let library = Library::new(mc.parent().context("Нет корня Minecraft")?)?;
     ensure!(library.minecraft == mc);
-    library.lease(name)
+    library.cleanup_lease(name)
+}
+
+#[tokio::test]
+async fn play_priority_waits_for_own_cleanup_only_and_respects_cancellation() -> Result<()> {
+    use tokio::time::timeout;
+    let exe = std::env::current_exe()?;
+    let stage = Stage::new(exe.parent().unwrap())?;
+    let library = Library::new(&stage.0)?;
+    let cancel = AtomicBool::new(false);
+    let maintenance = maintenance_lease(&library.minecraft, "Сборка")?;
+    let next = library.play_lease("сборка", &cancel);
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    let other = timeout(
+        Duration::from_secs(2),
+        library.play_lease("Вторая", &cancel),
+    )
+    .await??;
+    drop(maintenance);
+    let play = timeout(Duration::from_secs(2), next).await??;
+    assert!(library.cleanup_lease("Сборка").is_err());
+    assert!(
+        timeout(
+            Duration::from_secs(2),
+            library.play_lease("Сборка", &cancel)
+        )
+        .await?
+        .is_err()
+    );
+    drop((other, play));
+    let _cleanup = library.cleanup_lease("Сборка")?;
+    let aborted = library.play_lease("Сборка", &cancel);
+    tokio::pin!(aborted);
+    assert!(futures_util::poll!(&mut aborted).is_pending());
+    cancel.store(true, Ordering::Release);
+    assert!(timeout(Duration::from_secs(2), aborted).await?.is_err());
+    Ok(())
 }
 
 /// A registered publisher and an intact inventory are both required. Call
@@ -165,6 +248,19 @@ fn prune_conflicts(base: &Path, checkpoint: impl Fn() -> Result<()>) -> Result<(
     Ok(())
 }
 impl Library {
+    fn cleanup_lease(&self, name: &str) -> Result<impl Send + Sync + use<>> {
+        let path = self.lease_path(name)?;
+        let guard = try_maintenance(&path)?;
+        // Fields drop in declaration order. Close the OS handle before waking Play.
+        Ok((Lease::new(&path)?, guard))
+    }
+
+    pub(super) async fn play_lease(&self, name: &str, cancel: &AtomicBool) -> Result<Lease> {
+        let path = self.lease_path(name)?;
+        let _guard = launch_priority(&path, cancel).await?;
+        Lease::new(&path)
+    }
+
     pub fn maintain(&self, catalog: &Catalog, cancel: &AtomicBool) -> Result<Vec<String>> {
         let mut warnings = vec![];
         for entry in &catalog.packs {
@@ -195,7 +291,7 @@ impl Library {
         if !root.is_dir() || under(&root, PENDING)?.exists() || !under(&root, MARKER)?.is_file() {
             return Ok(());
         }
-        let _lease = self.lease(name)?;
+        let _lease = self.cleanup_lease(name)?;
         self.stopped(name)?;
         let marker = under(&root, MARKER)?;
         let receipt_file = under(&root, RECEIPT)?;

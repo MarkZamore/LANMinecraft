@@ -340,7 +340,7 @@ fn extract(data: &[u8], dir: &Path) -> io::Result<()> {
     let mut remaining = RETENTION;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let name = entry.name().to_owned();
+        let name = entry.name()?.into_owned();
         if !allowed(&name)
             || !entry.is_file()
             || entry.is_symlink()

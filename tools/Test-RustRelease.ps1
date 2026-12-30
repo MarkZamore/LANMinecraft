@@ -93,7 +93,12 @@ try {
         if (!$types.ContainsKey($type)) { throw "Missing PE resource type $type" }
     }
     $rc = Get-ResourceEntries $types[10]
-    if ($rc.Count -ne 1 -or !$rc.ContainsKey(301)) { throw 'Unexpected payload in RCDATA' }
+    if ($rc.Count -ne 2 -or !$rc.ContainsKey(301) -or !$rc.ContainsKey(302)) { throw 'Unexpected payload in RCDATA' }
+    $notices = Read-ResourceBytes 10 302
+    $noticesHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($notices))
+    if ($noticesHash -ne (Get-FileHash -LiteralPath "$PSScriptRoot/../Rust/build/third-party.zip").Hash) {
+        throw 'Dependency license notices are missing or changed'
+    }
     $ofl = Read-ResourceBytes 10 301
     $oflHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($ofl))
     if ($oflHash -ne (Get-FileHash -LiteralPath "$PSScriptRoot/../Program/Assets/Fonts/OFL.txt").Hash) {

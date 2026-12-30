@@ -64,6 +64,30 @@ impl Drop for Profile {
 }
 
 #[tokio::test]
+async fn play_priority_stale_manifest_cannot_disable_new_selection() -> Result<()> {
+    let profile = Profile::create("проверка")?;
+    let mut app = profile.open(false)?;
+    app.catalog_ready = true;
+    app.startup = false;
+    app.reload()?;
+    app.model.checking_pack = true;
+    app.refresh();
+    assert_eq!(app.model.play.caption, "Проверка сборки");
+    let hint = "Не удалось проверить сборку. Манифест повреждён.";
+    app.launch_checked(app.generation, Some(hint.into()));
+    app.refresh();
+    assert_eq!(app.model.play.caption, "Сборка недоступна");
+    assert_eq!(app.model.play_hint, hint);
+    app.generation += 1;
+    app.launch_checked(app.generation, None);
+    app.launch_checked(app.generation - 1, Some(hint.into()));
+    app.refresh();
+    assert_eq!(app.model.play.caption, "Играть");
+    assert!(app.model.play_hint.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn existing_558_profile_roundtrips_without_steam() -> Result<()> {
     let profile = Profile::create("офлайн")?;
     let mut app = profile.open(false)?;

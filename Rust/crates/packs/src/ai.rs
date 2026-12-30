@@ -1,8 +1,8 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use url::Url;
-#[cfg(all(test, reference_qa, ai_cache_qa))]
-mod cache_qa;
+#[cfg(all(test, reference_qa, any(ai_cache_qa, matrix_qa)))]
+pub(super) mod cache_qa;
 
 const LOCAL: &str = "launcher/local-ai.json";
 const CONTEXT: &str = "launcher/launch-context.json";
@@ -324,7 +324,8 @@ impl Plan {
         ensure!(zip.len() < 100000);
         for i in 0..zip.len() {
             let f = zip.by_index(i)?;
-            let name = f.name().trim_end_matches('/');
+            let path = f.name()?;
+            let name = path.trim_end_matches('/');
             relative(name)?;
             ensure!(!f.is_symlink());
             if f.is_dir() {
@@ -342,7 +343,7 @@ impl Plan {
                 break;
             }
             let mut f = zip.by_index(*i)?;
-            let p = under(&dst, f.name())?;
+            let p = under(&dst, &f.name()?)?;
             let n = f.size();
             valid = p.is_file()
                 && p.metadata()?.len() == n
@@ -355,7 +356,7 @@ impl Plan {
         let tmp = Stage::new(&native)?;
         for i in names.values() {
             let mut f = zip.by_index(*i)?;
-            let p = under(&tmp.0, f.name())?;
+            let p = under(&tmp.0, &f.name()?)?;
             fs::create_dir_all(p.parent().unwrap())?;
             let n = f.size();
             let hash = copy_checked(&mut f, File::create_new(&p)?, n, &cancel)?;

@@ -11,3 +11,6 @@ strip = "debuginfo"
 [profile.dev]
 debug = 1
 incremental = false
+
+[workspace.dependencies]
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

@@ -207,11 +207,7 @@ impl Ui {
                 }
                 Key::Steam => {
                     kind = Kind::Text;
-                    if self.model.steam_name.is_empty() {
-                        "Нет подключения Steam".into()
-                    } else {
-                        format!("Steam: {}", self.model.steam_name)
-                    }
+                    self.model.steam_status()
                 }
                 Key::None | Key::Bar(_) | Key::Card(_) | Key::Dismiss => continue,
             };

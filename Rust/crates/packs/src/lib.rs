@@ -39,7 +39,7 @@ pub mod transfer;
 pub use catalog::*;
 pub use controls::{Preset, PresetRequest, PresetStatus};
 use files::*;
-pub use maintenance::{maintenance_lease, published_pack};
+pub use maintenance::{launch_priority, maintenance_lease, published_pack, try_maintenance};
 pub use manifest::*;
 pub use migration::RemovalPlan;
 
@@ -111,13 +111,15 @@ impl Library {
     fn library(&self, name: &str) -> Result<PathBuf> {
         self.dir(&format!("Launcher/Library/{name}"))
     }
-    fn lease(&self, name: &str) -> Result<Lease> {
+    fn lease_path(&self, name: &str) -> Result<PathBuf> {
         folder(name)?;
-        let path = self.dir(&format!(
+        self.dir(&format!(
             "Personal/Temp/pack-{}.lock",
             sha(name.to_uppercase().as_bytes())
-        ))?;
-        Lease::new(&path)
+        ))
+    }
+    fn lease(&self, name: &str) -> Result<Lease> {
+        Lease::new(&self.lease_path(name)?)
     }
 }
 fn check(cancel: &AtomicBool) -> Result<()> {

@@ -239,7 +239,8 @@ pub(super) fn extract(path: &Path, dest: &Path, tick: &mut Tick<'_>) -> io::Resu
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
         tick(0, 0)?;
-        let rel = entry.name().strip_suffix('/').unwrap_or(entry.name());
+        let name = entry.name()?;
+        let rel = name.strip_suffix('/').unwrap_or(&name);
         if entry.is_symlink()
             || entry.encrypted()
             || !rel.split('/').all(valid_leaf)
@@ -258,7 +259,7 @@ pub(super) fn extract(path: &Path, dest: &Path, tick: &mut Tick<'_>) -> io::Resu
     let mut done = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let p = checked_join(dest, entry.name().trim_end_matches('/'))?;
+        let p = checked_join(dest, entry.name()?.trim_end_matches('/'))?;
         if entry.is_dir() {
             fs::create_dir_all(p)?;
             continue;

@@ -15,6 +15,8 @@ public sealed class LauncherKernelAudit : IDisposable
     const int BufferKB = 64, MaxMiB = 128;
     public static readonly Guid FileProvider = new Guid("edd08927-9cc4-4e65-b970-c2560fb5c289");
     public static readonly Guid RegistryProvider = new Guid("70eb4f03-c1de-4f73-a051-33d13d5413bd");
+    public static readonly Guid ImageProvider = new Guid("22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716");
+    public static readonly Guid CapiProvider = new Guid("5bbca4a8-b209-48dc-a8c7-b23d3e5216fb");
     [StructLayout(LayoutKind.Sequential)]
     struct Descriptor { public ulong Ptr; public uint Size, Type; }
     [StructLayout(LayoutKind.Sequential)]
@@ -162,14 +164,15 @@ public sealed class LauncherKernelAudit : IDisposable
         if (code != 0) throw new Win32Exception(code, action + " (Win32 " + code + ")");
     }
     void Enable(Guid provider, ulong keywords, params short[] events) {
+        bool evidenceOnly=provider==ImageProvider || provider==CapiProvider;
         var ids = Marshal.AllocHGlobal(8);
         var eventList = Marshal.AllocHGlobal(4+2*events.Length);
         var filter = Marshal.AllocHGlobal(48);
         var stack = Marshal.AllocHGlobal(6);
         try {
-            Marshal.WriteInt32(ids,0,Environment.ProcessId);
+            Marshal.WriteInt32(ids,0,evidenceOnly ? checked((int)child.Pid) : Environment.ProcessId);
             Marshal.WriteInt32(ids,4,checked((int)child.Pid));
-            Marshal.StructureToPtr(new Descriptor {Ptr=(ulong)ids.ToInt64(),Size=8,
+            Marshal.StructureToPtr(new Descriptor {Ptr=(ulong)ids.ToInt64(),Size=evidenceOnly ? 4U : 8U,
                 Type=0x80000004}, filter,false); // EVENT_FILTER_TYPE_PID
             // Scope and event filters are cumulative. Kernel-File's shared
             // FILEIO keyword would otherwise request all reads, queries,
@@ -180,6 +183,11 @@ public sealed class LauncherKernelAudit : IDisposable
             Marshal.Copy(events,0,eventList+4,events.Length);
             Marshal.StructureToPtr(new Descriptor {Ptr=(ulong)eventList.ToInt64(),
                 Size=(uint)(4+events.Length*2),Type=0x80000200},filter+16,false);
+            if (evidenceOnly) {
+                var evidence=new Parameters { Version=2, Source=source, Descriptor=filter, Count=2 };
+                Check(EnableTraceEx2(session,ref provider,1,5,keywords,0,5000,ref evidence),"Enable "+provider);
+                return;
+            }
             Marshal.WriteByte(stack,0,1);
             Marshal.WriteByte(stack,1,0);
             Marshal.WriteInt16(stack,2,1);
@@ -213,6 +221,8 @@ public sealed class LauncherKernelAudit : IDisposable
         if (metadataOnly) return;
         Enable(FileProvider,0x1eb0,10,11,12,13,14,16,17,18,19,26,27,28,29,30,31,33);
         Enable(RegistryProvider,0xf745,1,2,3,4,5,6,7,11,13,15);
+        Enable(ImageProvider,0x40,5,6); // ImageLoad / ImageUnload, no process census
+        Enable(CapiProvider,0x1f,10,11,50,51,52,53); // header-only interval evidence
         Thread.Sleep(250);
     }
     public LauncherKernelAudit StartContext() {

@@ -265,9 +265,30 @@ impl Names {
                                 !m.official.is_empty()
                             } else {
                                 m.official.contains(args)
+                                    || property == "steamDiscoveryLanAddMethods"
+                                        && m.official == "(java.lang.String,java.lang.String)"
                             }
                         })
-                })?;
+                });
+                // Before Component.literal and PublishCommand.getSuccessMessage
+                // the native screens constructed components directly.
+                let Some(member) = member else {
+                    match property {
+                        "publishSuccessMethods" => {
+                            self.apply("componentTranslatableWithArgsMethods network/chat/Component translatable (java.lang.String,java.lang.Object[])",&mut add)
+                                .or_else(||self.apply("translatableComponentClasses network/chat/TranslatableComponent dotted",&mut add))?;
+                        }
+                        "steamDiscoveryComponentLiteralMethods" => {
+                            self.apply("steamDiscoveryLiteralComponentClasses network/chat/TextComponent dotted",&mut add)?;
+                            add.insert(property.into(), String::new());
+                        }
+                        "steamDiscoveryLanEntryNarrationMethods" => {
+                            add.insert(property.into(), String::new());
+                        }
+                        _ => return None,
+                    }
+                    continue;
+                };
                 add.insert(property.into(), member.names.clone());
                 if fields.get(4) == Some(&"descriptor") {
                     add.insert(
@@ -386,6 +407,7 @@ pub(super) fn extend(
         ("movement", &["movementListenerClasses"][..]),
         ("common", &["movementListenerClasses"][..]),
         ("lan", &["lanShareScreenClasses"][..]),
+        ("legacy_pause", &["pauseScreenClasses"][..]),
         (
             "policy",
             &["integratedServerClasses", "playerListClasses"][..],
@@ -411,6 +433,19 @@ pub(super) fn extend(
         ("skin", &["playerInfoClasses"][..]),
     ] {
         if kind == "discovery" && !matches!(transport, Some("0.3.2" | "0.3.4")) {
+            continue;
+        }
+        if kind == "legacy_pause"
+            && (!d.sharing
+                || properties["lanPublishEnabled"] != "true"
+                || transport != Some("0.3.4")
+                || !names
+                    .classes
+                    .contains_key("net/minecraft/network/chat/TextComponent")
+                || names
+                    .members
+                    .contains_key("net/minecraft/client/gui/screens/PauseScreen PLAYER_REPORTING"))
+        {
             continue;
         }
         if kind == "policy" && (!d.sharing || properties["lanPublishEnabled"] != "true") {
@@ -495,7 +530,7 @@ mod tests {
                 .split("\n[")
             {
                 let (kind, rows) = group.split_once("]\n").unwrap();
-                if kind == "policy"
+                if matches!(kind, "policy" | "legacy_pause")
                     || kind == "common" && props.contains_key("guestMovementEnabled")
                 {
                     continue;
