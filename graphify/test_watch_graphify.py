@@ -29,7 +29,9 @@ class WatchTests(unittest.TestCase):
     @patch("watch_graphify.subprocess.run")
     def test_changed_sources_rebuild(self, run):
         run.side_effect = [CompletedProcess([], 1, ""), CompletedProcess([], 0, "updated")]
-        self.assertTrue(update())
+        with self.assertLogs(level="INFO") as logs:
+            self.assertTrue(update())
+        self.assertIn("Updated graphify/local/graph.json", logs.output[-1])
         self.assertEqual(run.call_count, 2)
         self.assertEqual(run.call_args.args[0][-1], "-WorkingTree")
 

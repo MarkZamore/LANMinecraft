@@ -45,7 +45,7 @@ def update():
     if result.returncode:
         logging.error("%s", result.stdout[-1500:])
         return False
-        logging.info("Updated %s", (OUT / "source.json").read_text(encoding="utf-8"))
+    logging.info("Updated graphify/local/graph.json")
     return True
 
 
