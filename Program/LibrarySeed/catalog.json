@@ -14,18 +14,6 @@
       "requirementsLevel": "high"
     },
     {
-      "id": "minecraft-5",
-      "legacyId": "all-the-mods-9",
-      "relativePath": "All The Mods 9",
-      "source": {
-        "owner": "MarkZamore",
-        "repo": "All-The-Mods-9",
-        "tag": "pack-latest"
-      },
-      "libraryGroup": "Глобальные сборки",
-      "requirementsLevel": "high"
-    },
-    {
       "id": "minecraft-4",
       "legacyId": "caves-and-dungeons",
       "relativePath": "Caves and Dungeons",

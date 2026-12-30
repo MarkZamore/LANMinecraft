@@ -13,17 +13,6 @@
       "requirementsLevel": "high"
     },
     {
-      "id": "all-the-mods-9",
-      "relativePath": "All the Mods 9",
-      "source": {
-        "owner": "MarkZamore",
-        "repo": "All-the-Mods-9",
-        "tag": "pack-latest"
-      },
-      "libraryGroup": "Глобальные сборки",
-      "requirementsLevel": "high"
-    },
-    {
       "id": "caves-and-dungeons",
       "relativePath": "Caves and Dungeons",
       "source": {
