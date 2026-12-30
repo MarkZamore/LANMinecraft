@@ -334,6 +334,43 @@ fn verified_maintenance_excludes_personal_pending_and_retired() -> Result<()> {
 }
 
 #[test]
+fn cleanup_distinguishes_owned_files_from_directories_and_rechecks_each_run() -> Result<()> {
+    let library = Sandbox::new()?;
+    let catalog = Catalog::seed()?;
+    let entry = &catalog.packs[0];
+    let mut receipt = managed(&library, entry)?;
+    let root = library.pack(&entry.relative_path)?;
+    let state = under(&root, RECEIPT)?;
+    let stop = AtomicBool::new(false);
+    let jar = root.join("mods/main.jar");
+    fs::write(&jar, b"local edit")?;
+    let stamp = receipt.files.remove("mods/main.jar").unwrap();
+    receipt.files.insert("MODS/Main.JAR".into(), stamp.clone());
+    save(&state, &receipt)?;
+    assert!(library.maintain(&catalog, &stop)?.is_empty());
+    assert_eq!(fs::read(&jar)?, b"local edit");
+
+    fs::remove_file(&jar)?;
+    put(&root, "mods/main.jar/old.tmp", b"obsolete")?;
+    let stale = jar.join("old.tmp");
+    receipt.files.insert("mods/main.jar".into(), stamp);
+    save(&state, &receipt)?;
+    assert!(!library.maintain(&catalog, &stop)?.is_empty());
+    assert!(stale.exists());
+    receipt.files.remove("mods/main.jar");
+    let stamp = receipt.files.get_mut("MODS/Main.JAR").unwrap();
+    let hash = std::mem::take(&mut stamp.sha256);
+    save(&state, &receipt)?;
+    assert!(!library.maintain(&catalog, &stop)?.is_empty());
+    assert!(stale.exists());
+    receipt.files.get_mut("MODS/Main.JAR").unwrap().sha256 = hash;
+    save(&state, &receipt)?;
+    assert!(library.maintain(&catalog, &stop)?.is_empty());
+    assert!(jar.is_dir() && !stale.exists());
+    Ok(())
+}
+
+#[test]
 fn files_owned_by_pack_and_local_edits_are_reconciled() -> Result<()> {
     let library = Sandbox::new()?;
     let catalog = Catalog::seed()?;

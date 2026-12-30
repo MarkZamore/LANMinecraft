@@ -915,6 +915,7 @@ pub fn maintain_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod benchmark;
     mod mixed;
     #[test]
     fn distinct_names_within_a_clock_tick() {

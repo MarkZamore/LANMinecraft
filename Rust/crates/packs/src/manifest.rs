@@ -121,8 +121,11 @@ pub struct PackFile {
 }
 impl PackFile {
     pub(crate) fn validate(&self) -> Result<()> {
-        payload(&self.path)?;
-        ensure!(valid_hex(&self.sha256) && self.size_bytes <= i64::MAX as u64);
+        Self::validate_fields(&self.path, &self.sha256, self.size_bytes)
+    }
+    fn validate_fields(path: &str, hash: &str, size: u64) -> Result<()> {
+        payload(path)?;
+        ensure!(valid_hex(hash) && size <= i64::MAX as u64);
         Ok(())
     }
     pub(crate) fn matches(&self, root: &Path) -> Result<bool> {
@@ -314,6 +317,10 @@ pub(crate) struct Receipt {
 }
 impl Receipt {
     pub fn read(root: &Path) -> Result<Option<Self>> {
+        Ok(Self::read_indexed(root)?.map(|(receipt, _)| receipt))
+    }
+    /// Reuse the case-insensitive uniqueness check as the cleanup index.
+    pub(crate) fn read_indexed(root: &Path) -> Result<Option<(Self, HashSet<String>)>> {
         let path = under(root, RECEIPT)?;
         if !ordinary(&path)? {
             return Ok(None);
@@ -324,15 +331,15 @@ impl Receipt {
             "Повреждена квитанция сборки"
         );
         features(r.required_launcher_features.as_deref().unwrap_or_default())?;
-        let mut keys = HashSet::new();
+        let mut keys = HashSet::with_capacity(r.files.len());
         for (path, file) in &r.files {
-            file.file(path).validate()?;
+            PackFile::validate_fields(path, &file.sha256, file.size_bytes)?;
             ensure!(keys.insert(path.to_uppercase()));
         }
         for f in &r.retired_files {
             f.validate()?;
         }
-        Ok(Some(r))
+        Ok(Some((r, keys)))
     }
     pub fn verify(&self, root: &Path, cancel: &AtomicBool) -> Result<()> {
         ensure!(

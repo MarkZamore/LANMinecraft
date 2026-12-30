@@ -330,7 +330,7 @@ impl Library {
         if !eq(&source.key(), &entry.source.key()) {
             return Ok(());
         }
-        let Some(r) = Receipt::read(&root)? else {
+        let Some((r, mut files)) = Receipt::read_indexed(&root)? else {
             return Ok(());
         };
         if r.revision.trim().is_empty() || !r.files.contains_key(DESCRIPTOR) {
@@ -338,7 +338,6 @@ impl Library {
         }
         Descriptor::from_dir(&root)?;
         let overlay = under(&root, OVERLAY)?;
-        let mut files: HashSet<_> = r.files.keys().map(|s| s.to_uppercase()).collect();
         let mut launcher = r.has_complete_launcher_paths;
         let overlay_exists = overlay.exists();
         let _overlay = if overlay_exists {
@@ -370,7 +369,7 @@ impl Library {
         let mut dirs = HashSet::new();
         for f in &files {
             for (i, _) in f.match_indices('/') {
-                dirs.insert(f[..i].to_owned());
+                dirs.insert(&f[..i]);
             }
         }
         let mut stack = vec![String::new()];
@@ -394,10 +393,10 @@ impl Library {
                 check(cancel)?;
                 let item = item?;
                 let part = item.file_name().to_string_lossy().into_owned();
-                if matches!(
-                    part.to_ascii_lowercase().as_str(),
-                    "resourcepacks" | "texturepacks" | "shaderpacks"
-                ) {
+                if ["resourcepacks", "texturepacks", "shaderpacks"]
+                    .iter()
+                    .any(|dir| part.eq_ignore_ascii_case(dir))
+                {
                     continue;
                 }
                 if prefix.is_empty()
@@ -412,11 +411,17 @@ impl Library {
                 } else {
                     format!("{prefix}/{part}")
                 };
+                let key = rel.to_uppercase();
+                let keep = files.contains(&key) || dirs.contains(key.as_str());
+                // Windows returns the file type with the directory enumeration.
+                // Only skip non-mutating work. A directory replacing an owned
+                // file still needs traversal, even if its name is in the receipt.
+                if keep && item.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
                 let Ok(file) = under(&root, &rel) else {
                     continue;
                 };
-                let key = rel.to_uppercase();
-                let keep = dirs.contains(&key) || files.contains(&key);
                 if file.is_dir() {
                     if !keep && !eq(&rel, "mods") {
                         empty.push(rel.clone());
