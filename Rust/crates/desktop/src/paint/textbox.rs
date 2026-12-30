@@ -33,7 +33,7 @@ impl Textbox {
             .encode_utf16()
             .count() as u32
     }
-    fn point(&self, index: usize) -> Rect {
+    pub fn point(&self, index: usize) -> Rect {
         let mut hit = DWRITE_HIT_TEST_METRICS::default();
         let (mut x, mut y) = (0., 0.);
         unsafe {

@@ -1,7 +1,11 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 mod card;
+mod collate;
+pub(crate) mod launch;
+mod memory;
 pub use card::*;
+pub use memory::MemoryPreview;
 
 const INDEX: &str =
     "https://raw.githubusercontent.com/MarkZamore/LANMinecraft/pack-catalog/catalog.json";
@@ -184,7 +188,7 @@ impl Catalog {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         Self::decode(bytes, Some(&Self::seed()?), false)
     }
-    fn decode(bytes: &[u8], previous: Option<&Self>, cached: bool) -> Result<Self> {
+    pub(super) fn decode(bytes: &[u8], previous: Option<&Self>, cached: bool) -> Result<Self> {
         ensure!(bytes.len() <= INDEX_LIMIT as usize);
         let mut data: Self = parse(bytes)?;
         ensure!(
@@ -237,7 +241,8 @@ impl Catalog {
                     data.known_relative_paths.push(path.clone());
                 }
             }
-            if let Some(old) = previous.and_then(|p| p.find(&entry.relative_path))
+            if !cached
+                && let Some(old) = previous.and_then(|p| p.find(&entry.relative_path))
                 && entry.accepts_id(&old.id)
                 && old.source != entry.source
             {
@@ -247,9 +252,17 @@ impl Catalog {
         data.source_history
             .retain(|e| e.source.validate().is_ok() && folder(&e.relative_path).is_ok());
         let mut counts = HashMap::new();
+        let mut seen = HashSet::new();
         data.source_history.reverse();
         data.source_history.retain(|e| {
-            let ct = counts.entry(e.storage_id().to_owned()).or_insert(0);
+            let identity = (
+                e.storage_id().to_lowercase(),
+                e.relative_path.to_lowercase(),
+            );
+            if !seen.insert((identity.clone(), e.source.key())) {
+                return false;
+            }
+            let ct = counts.entry(identity).or_insert(0);
             *ct += 1;
             *ct <= 16
         });
@@ -427,14 +440,7 @@ impl Library {
         cancel: &AtomicBool,
     ) -> Result<Card> {
         let result = async {
-            let raw = http
-                .get(
-                    &fresh(&entry.source.url("pack-manifest.json")?),
-                    LIMIT,
-                    cancel,
-                )
-                .await?;
-            let manifest = Manifest::decode(&raw)?;
+            let (raw, manifest) = self.startup_manifest(&entry.source, http, cancel).await?;
             let bundle = manifest.library.as_ref().context("Нет карточки")?;
             bundle.validate(&manifest.revision)?;
             let path = self.cache(&entry.source)?;
@@ -453,7 +459,7 @@ impl Library {
             check(cancel)?;
             let cache = Cache {
                 entry: entry.clone(),
-                manifest: String::from_utf8(raw)?,
+                manifest: raw,
                 bundle: STANDARD.encode(bytes),
             };
             save(&path, &cache)?;

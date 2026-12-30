@@ -131,7 +131,20 @@ impl Job {
             (nickname, heap) = latest;
             ensure!(!self.cancel.load(Ordering::Acquire), "Запуск отменён");
         };
+        if let Some(advice) = memory::Profile::read(&self.mc, &self.name).launch_warning(heap) {
+            log(&self.mc, &advice);
+            self.tx.post(move |app| {
+                if !app.closing && app.model.preparing {
+                    app.toast("Память игры".into(), advice);
+                }
+                Ok(())
+            });
+        }
         let mut worlds = lm_worlds::prepare_launch(&self.mc, &pack.instance_dir, &context)?;
+        for warning in worlds.model_reset_warnings() {
+            log(&self.mc, warning);
+        }
+        ensure!(!self.cancel.load(Ordering::Acquire), "Запуск отменён");
         worlds.mark_started();
         let start = playtime::timestamp().ok();
         let game = prepared.start().await?;
@@ -167,12 +180,20 @@ impl Controller {
             self.model.name.clone()
         }
     }
-    pub(super) fn play(&mut self) -> Result<()> {
+    pub(super) fn play(&mut self, editing_name: bool) -> Result<()> {
         ensure!(
             lm_runtime::live_sessions(&self.mc)?.is_empty(),
             "Игра уже запущена"
         );
         let account = self.account.clone().context("Включите Steam")?;
+        if editing_name || self.model.name.is_empty() {
+            let name = lm_steam::nickname_from_persona(&account.persona);
+            ensure!(
+                !name.is_empty(),
+                "Не удалось взять никнейм из Steam. Придумайте и сохраните никнейм."
+            );
+            self.commit_name(&name)?;
+        }
         self.launch_cancel = Arc::default();
         let job = Job {
             tx: self.tx.clone(),
@@ -202,11 +223,10 @@ impl Controller {
                     caption: "Играть".into(),
                     ..Default::default()
                 };
-                if result.is_err() {
-                    app.publish();
-                    app.reload()?;
+                match result {
+                    Ok(started) => app.monitor(started),
+                    Err(error) => return app.launch_failed(error),
                 }
-                app.monitor(result?);
                 Ok(())
             });
         });
@@ -233,7 +253,7 @@ impl Controller {
             let mut session = memory::Session::default();
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let wait = game.wait();
+            let wait = game.wait_report();
             tokio::pin!(wait);
             let status = loop {
                 tokio::select! {
@@ -259,7 +279,15 @@ impl Controller {
                 if closed {
                     app.exited()?;
                 }
-                let exit = status?;
+                let exit = match status {
+                    Ok(result)=>result,
+                    Err(error)=>return app.game_failure(error),
+                };
+                if exit.ended_after_shutdown {
+                    log(&app.mc,"Minecraft закончил работу, оставшийся процесс Java завершён после ожидания.");
+                    return Ok(());
+                }
+                let exit=exit.status;
                 ensure!(
                     exit.success(),
                     "Minecraft завершился с ошибкой ({exit}). Подробности в журнале игры."
@@ -268,16 +296,58 @@ impl Controller {
             });
         });
     }
+    fn game_failure(&mut self, error: anyhow::Error) -> Result<()> {
+        if let Some(issue) = error.downcast_ref::<lm_runtime::MemoryIssue>() {
+            log(&self.mc, &format!("{error:#}"));
+            if !self.closing {
+                self.notice(issue.heading(), &issue.to_string());
+            }
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+    pub(super) fn launch_failed(&mut self, error: anyhow::Error) -> Result<()> {
+        self.publish();
+        if self.restart_after_launch()? {
+            log(&self.mc, &format!("{error:#}"));
+            return Ok(());
+        }
+        if let Err(reload) = self.reload() {
+            log(&self.mc, &format!("{reload:#}"));
+        }
+        self.game_failure(error)
+    }
+    fn restart_after_launch(&mut self) -> Result<bool> {
+        if self.closing
+            || !self.install
+            || !self.restart
+            || self.model.running
+            || self.model.preparing
+        {
+            return Ok(false);
+        }
+        let active = lm_runtime::live_sessions(&self.mc)?;
+        if active.is_empty() {
+            self.close();
+            return Ok(true);
+        }
+        self.model.running = true;
+        self.http.limits().set_playing(true);
+        self.publish();
+        self.resume(active);
+        Ok(false)
+    }
     fn exited(&mut self) -> Result<()> {
         self.world_status = Default::default();
         self.model.running = false;
         self.http.limits().set_playing(false);
         self.publish();
+        if self.restart_after_launch()? {
+            return Ok(());
+        }
         self.reload()?;
         self.select_current();
-        if self.install && self.restart {
-            self.close()
-        }
         Ok(())
     }
     pub(super) fn resume(&mut self, live: Vec<GameSession>) {

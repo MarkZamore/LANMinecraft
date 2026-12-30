@@ -12,9 +12,9 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_RENAME_INFO,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo,
-    GetFileInformationByHandle, SetFileInformationByHandle,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
+    FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
 };
 
 fn ordinary(path: &Path) -> Result<()> {
@@ -111,7 +111,7 @@ pub(crate) struct Stage {
     pub path: PathBuf,
     handle: File,
     _guards: Vec<File>,
-    committed: bool,
+    keep: bool,
 }
 impl Stage {
     pub fn new(destination: &Path) -> Result<(Self, File)> {
@@ -135,7 +135,7 @@ impl Stage {
                         path,
                         handle: file,
                         _guards: guards,
-                        committed: false,
+                        keep: false,
                     };
                     let writer = stage.handle.try_clone()?;
                     return Ok((stage, writer));
@@ -146,14 +146,43 @@ impl Stage {
         }
         anyhow::bail!("Невозможно выделить временное имя")
     }
-    pub fn commit(mut self, destination: &Path) -> Result<()> {
-        ordinary(destination)?;
+    /// A reusable sibling is never truncated before the exclusive handle,
+    /// ancestor leases and single-link identity are all in place.
+    pub(crate) fn resume(destination: &Path) -> Result<(Self, File)> {
+        let guards = parents(destination)?;
+        let parent = destination.parent().context("У файла нет каталога")?;
+        let mut partial = destination
+            .file_name()
+            .context("Не задано имя файла")?
+            .to_owned();
+        partial.push(".part");
+        let path = safe_join(parent, Path::new(&partial))?;
+        let handle = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(0)
+            .open(&path)?;
+        let stage = Self {
+            path,
+            handle,
+            _guards: guards,
+            keep: true,
+        };
+        stage.verify_link()?;
         ensure!(
-            self.path.parent() == destination.parent(),
-            "Каталог назначения изменился"
+            stage.handle.metadata()?.is_file(),
+            "Ожидался обычный временный файл"
         );
+        let file = stage.handle.try_clone()?;
+        Ok((stage, file))
+    }
+    fn verify_link(&self) -> Result<()> {
         let mut info: BY_HANDLE_FILE_INFORMATION = Default::default();
-        // SAFETY: The exclusive handle is held continuously since creation.
+        // SAFETY: The exclusive handle is held continuously since opening.
         if unsafe { GetFileInformationByHandle(self.handle.as_raw_handle(), &mut info) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -161,6 +190,15 @@ impl Stage {
             info.nNumberOfLinks == 1 && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
             "Временный файл подменён"
         );
+        Ok(())
+    }
+    pub fn commit(mut self, destination: &Path) -> Result<()> {
+        ordinary(destination)?;
+        ensure!(
+            self.path.parent() == destination.parent(),
+            "Каталог назначения изменился"
+        );
+        self.verify_link()?;
         // std::fs handles long paths internally. The raw Win32 move also
         // needs an extended path for both local volumes and UNC shares.
         // Canonicalize the guarded directory only, not a destination leaf.
@@ -197,13 +235,13 @@ impl Stage {
         {
             return Err(io::Error::last_os_error().into());
         }
-        self.committed = true;
+        self.keep = true;
         Ok(())
     }
 }
 impl Drop for Stage {
     fn drop(&mut self) {
-        if !self.committed {
+        if !self.keep {
             // A pending Tokio write can outlive its future. Mark the exact
             // open file for deletion on last close, even in that case.
             let info = FILE_DISPOSITION_INFO { DeleteFile: true };

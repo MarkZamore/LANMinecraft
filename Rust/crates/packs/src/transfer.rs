@@ -91,6 +91,15 @@ fn name(s: &str) -> Result<()> {
     ensure!(!s.starts_with('.'));
     payload(s)
 }
+fn check_can_import(library: &Library, pack: &str) -> Result<()> {
+    name(pack)?;
+    let root = library.dir("Packs")?;
+    ensure!(
+        !ordinary(&root)? || root.is_dir(),
+        "Папка сборок недоступна или является ссылкой."
+    );
+    Ok(())
+}
 fn report(progress: Reporter<'_>, message: &str, done: u64, total: u64) {
     progress(Progress {
         message: message.to_owned(),
@@ -313,6 +322,7 @@ pub fn import(
     progress: Reporter<'_>,
 ) -> Result<String> {
     let (mut zip, data) = open(archive)?;
+    check_can_import(library, &data.pack_name)?;
     ensure!(
         expected.is_none_or(|s| s == data.pack_name),
         "Имя сборки не совпадает с предложением."
@@ -513,18 +523,34 @@ pub fn send(
     stream.set_read_timeout(Duration::from_secs(1800));
     expect(&mut stream, head.transfer_id, "Stored")
 }
-pub fn accept(
+pub fn accept_with_event(
     library: &Library,
     catalog: &Catalog,
     stream: &mut PeerStream,
     first: &[u8],
-    confirm: impl FnOnce(&str, u64) -> bool,
+    events: (impl FnOnce(&str, u64) -> bool, impl FnOnce(String)),
     cancel: &AtomicBool,
     progress: Reporter<'_>,
-) -> Result<String> {
-    let h = Header::parse(first)?;
+) -> Result<()> {
     stream.set_read_timeout(Duration::from_secs(120));
     stream.set_write_timeout(Duration::from_secs(120));
+    receive(library, catalog, stream, first, events, cancel, progress)
+}
+
+fn receive(
+    library: &Library,
+    catalog: &Catalog,
+    stream: &mut (impl Read + Write),
+    first: &[u8],
+    (confirm, installed): (impl FnOnce(&str, u64) -> bool, impl FnOnce(String)),
+    cancel: &AtomicBool,
+    progress: Reporter<'_>,
+) -> Result<()> {
+    let h = Header::parse(first)?;
+    if let Err(err) = check_can_import(library, &h.pack_name) {
+        reply(stream, h.transfer_id, "Failed")?;
+        return Err(err);
+    }
     if let Err(err) = free_space(&library.minecraft, h.bytes) {
         reply(stream, h.transfer_id, "NoSpace")?;
         return Err(err);
@@ -550,10 +576,123 @@ pub fn accept(
             progress,
         )
     })();
-    reply(
-        stream,
-        h.transfer_id,
-        if received.is_ok() { "Stored" } else { "Failed" },
-    )?;
-    received
+    match received {
+        Ok(name) => {
+            // The install is durable even when the last reply cannot reach the sender.
+            installed(name);
+            reply(stream, h.transfer_id, "Stored")
+        }
+        Err(error) => {
+            let _ = reply(stream, h.transfer_id, "Failed");
+            Err(error)
+        }
+    }
+}
+
+#[cfg(all(test, reference_qa))]
+mod tests {
+    use super::*;
+    use std::{
+        cell::Cell,
+        io::{Cursor, ErrorKind},
+    };
+
+    struct FakePeer<'a> {
+        input: Cursor<Vec<u8>>,
+        replies: Vec<u8>,
+        installed: &'a Cell<bool>,
+    }
+    impl Read for FakePeer<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+    impl Write for FakePeer<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.installed.get() {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+            self.replies.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn invalid_packs_root_prevents_prompt_and_lost_ack_keeps_install() -> Result<()> {
+        let dir = fs::canonicalize(std::env::var("LM_PACK_QA_ROOT")?)?;
+        ensure!(dir.ends_with("artifacts/agent-runs/rust-migration/packs"));
+        let catalog = Catalog::parse(&read(&dir.join("catalog.json"), LIMIT)?)?;
+        let local = Stage::new(&dir)?;
+        let library = Library::new(&local.0)?;
+        let mut data = read(&dir.join("558.lanpack"), MAX)?;
+        let id = Uuid::new_v4();
+        let header = serde_json::to_vec(&Header {
+            protocol: PACK.into(),
+            protocol_version: PROTOCOL_VERSION,
+            transfer_id: id,
+            pack_name: "Hide and Hunt".into(),
+            bytes: data.len() as u64,
+            sha256: sha(&data),
+        })?;
+        reply(&mut data, id, "Sent")?;
+        let stored = Cell::new(false);
+        let mut peer = FakePeer {
+            input: Cursor::new(data),
+            replies: Vec::new(),
+            installed: &stored,
+        };
+        let cancel = AtomicBool::new(false);
+        let dir = library.dir("Packs")?;
+        fs::create_dir_all(dir.parent().unwrap())?;
+        fs::write(&dir, b"not a directory")?;
+        assert!(
+            receive(
+                &library,
+                &catalog,
+                &mut peer,
+                &header,
+                (
+                    |_: &str, _| panic!("Unexpected prompt"),
+                    |_| panic!("Unexpected callback")
+                ),
+                &cancel,
+                &|_| {}
+            )
+            .is_err()
+        );
+        expect(&mut peer.replies.as_slice(), id, "Failed")?;
+        assert_eq!(peer.input.position(), 0);
+        peer.replies.clear();
+        fs::remove_file(&dir)?;
+        fs::create_dir(&dir)?;
+        let target = library.pack("Hide and Hunt (2)")?;
+        let result = receive(
+            &library,
+            &catalog,
+            &mut peer,
+            &header,
+            (
+                |name: &str, n| name == "Hide and Hunt" && n > 0,
+                |name| {
+                    assert_eq!(name, "Hide and Hunt (2)");
+                    assert!(target.join(DESCRIPTOR).is_file());
+                    stored.set(true);
+                },
+            ),
+            &cancel,
+            &|_| {},
+        );
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            ErrorKind::BrokenPipe
+        );
+        assert!(stored.get() && target.join(RECEIPT).is_file());
+        expect(&mut peer.replies.as_slice(), id, "Accepted")?;
+        Ok(())
+    }
 }

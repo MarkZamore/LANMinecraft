@@ -7,6 +7,7 @@ param(
     [Parameter(Mandatory)][ValidateRange(1,65535)][int]$ReleaseNumber,
     [string]$AntivirusEvidencePath,
     [string]$CiAntivirusEvidencePath,
+    [string]$ExpectedLatestIdentity,
     [switch]$AllowUnavailableHostedDefender,
     [switch]$Publish
 )
@@ -14,6 +15,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'GhRetry.ps1')
 . (Join-Path $PSScriptRoot 'HostedDefenderPolicy.ps1')
 . (Join-Path $PSScriptRoot 'CompressedHistoryRelease.ps1')
+. (Join-Path $PSScriptRoot 'ReleasePair.ps1')
 $assetRoot = [IO.Path]::GetFullPath($AssetDirectory, (Get-Location).ProviderPath)
 $commit = $CommitSha.ToLowerInvariant()
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
@@ -135,23 +137,9 @@ try {
     else { throw 'Publication outside the hosted workflow requires a completed clean antivirus scan.' }
     Assert-PublicationHead
     $latest = Read-Latest
-    if ($null -eq $latest) {
-        $refs = @(Invoke-CheckedGh api "repos/$Repository/git/matching-refs/tags/latest" | ConvertFrom-Json)
-        if (@($refs | Where-Object ref -eq 'refs/tags/latest').Count) { [void](Invoke-CheckedGh api --method DELETE "repos/$Repository/git/refs/tags/latest") }
-        [void](Invoke-CheckedGh release create latest @assetPaths $manifestPath --repo $Repository --target $commit --latest --title 'Latest LANMinecraft.exe' --notes $releaseNotes)
-    }
-    else {
-        [void](Invoke-CheckedGh release upload latest @assetPaths --repo $Repository --clobber)
-        Assert-PublicationHead
-        [void](Read-Latest)
-        # The pointer changes last, after every checked payload was uploaded.
-        [void](Invoke-CheckedGh release upload latest $manifestPath --repo $Repository --clobber)
-        $current = Invoke-CheckedGh release view latest --repo $Repository --json assets | ConvertFrom-Json
-        foreach ($asset in @($current.assets | Where-Object { -not $expected.Contains($_.name) })) {
-            [void](Invoke-CheckedGh release delete-asset latest $asset.name --repo $Repository --yes)
-        }
-        [void](Invoke-CheckedGh release edit latest --repo $Repository --target $commit --title 'Latest LANMinecraft.exe' --notes $releaseNotes)
-    }
+    if ($null -eq $latest -or !$ExpectedLatestIdentity) { throw 'The existing verified latest pair is required' }
+    Publish-ReleasePair $Repository $ExpectedLatestIdentity $assetRoot
+    [void](Invoke-CheckedGh release edit latest --repo $Repository --target $commit --title 'Latest LANMinecraft.exe' --notes $releaseNotes)
     Write-Host ("Published verified release $ReleaseNumber ($commit).")
 }
 finally { foreach ($held in $locks) { $held.Dispose() } }

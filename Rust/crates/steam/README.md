@@ -36,6 +36,7 @@ cargo test --locked --manifest-path Rust/Cargo.toml -p lm-steam
 cargo clippy --locked --manifest-path Rust/Cargo.toml -p lm-steam --all-targets -- -D warnings
 cargo run --locked --manifest-path Rust/Cargo.toml -p lm-steam --example verify_native -- "$(Resolve-Path 'LocalSources/LANMinecraft Components/Program/Native/steam_api64.dll')"
 cargo test --locked --manifest-path Rust/Cargo.toml -p lanminecraft --bin LANMinecraft maintenance::
+cargo test --locked --manifest-path Rust/Cargo.toml -p lanminecraft --bin LANMinecraft online::
 ```
 
-Пример `verify_native` проверяет файл и разрешает экспорты без запуска сеанса Steam. Тесты используют локальное TCP-соединение для PNG, служебные файлы внутри отдельного каталога теста, имитацию кадров и подтверждений. Они не подтверждают реальную доставку между аккаунтами, восстановление соединения при перезапуске Steam, прохождение трафика через ретранслятор или отрисовку Java в реальном полноэкранном режиме. Для этих сценариев нужна отдельная проверка.
+Пример `verify_native` проверяет файл и разрешает экспорты без инициализации Steam API. Тесты используют локальное TCP-соединение для PNG, служебные файлы внутри отдельного каталога теста, имитацию кадров и подтверждений. Результаты и границы проверок приведены в [сводке](../../../Program/Docs/RustMigration/STEAM-CHECKS.md).

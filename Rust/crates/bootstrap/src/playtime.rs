@@ -287,6 +287,7 @@ impl Drop for ShutdownWindow {
 pub(crate) fn command(action: &str, args: &[String]) -> Result<i32> {
     let exe = env::current_exe()?;
     let root = exe.parent().context("Нет каталога приложения")?;
+    crate::private_temp(root)?;
     if action == "--prune-playtime" {
         let input = io::stdin();
         // SAFETY: the borrowed stdin handle remains alive for the query.
@@ -299,6 +300,10 @@ pub(crate) fn command(action: &str, args: &[String]) -> Result<i32> {
         prune(root, &keys)?;
         return Ok(0);
     }
+    track(root, args)
+}
+
+fn track(root: &Path, args: &[String]) -> Result<i32> {
     let resume = args.len() == 5 && args[4] == "--resume";
     if args.len() != 4 && !resume {
         return Ok(87);
@@ -381,8 +386,12 @@ pub(crate) fn command(action: &str, args: &[String]) -> Result<i32> {
 }
 
 #[cfg(test)]
+pub(crate) mod fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    mod cases;
     #[test]
     fn keeps_utf8_bom_and_escaped_ascii_key_compatibility() {
         let s = Snapshot::parse(b"\xef\xbb\xbf{\"Repo-\\u0041\":97500000}").unwrap();

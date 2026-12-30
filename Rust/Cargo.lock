@@ -746,6 +746,7 @@ name = "lm-bootstrap"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "lm-fonts",
  "lm-io",
  "serde",
@@ -760,12 +761,12 @@ name = "lm-desktop"
 version = "0.1.0"
 dependencies = [
  "lm-fonts",
+ "lm-packs",
  "png",
  "serde_json",
  "windows",
  "windows-core",
  "windows-numerics",
- "windows-sys 0.61.2",
  "zip",
 ]
 

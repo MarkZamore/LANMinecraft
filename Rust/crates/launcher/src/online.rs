@@ -78,6 +78,13 @@ fn report(tx: &Queue, world: Option<(u64, u64)>, text: &str, fraction: Option<f6
         Ok(())
     })
 }
+
+enum Operation {
+    SendWorld,
+    ReceiveWorld,
+    SendPack,
+    ReceivePack,
+}
 impl Controller {
     /// Preserve the published wire key while local files and reports continue
     /// to use the current installation directory.
@@ -91,7 +98,7 @@ impl Controller {
     }
     pub fn start_network(&mut self, dll: &Path) -> Result<()> {
         let mut online = Online::start(dll, &self.mc.join("Personal"))?;
-        online.restore_skin(Path::new(self.settings.get("skinPath").trim()));
+        online.restore_skin(&self.settings.skin_source(&self.mc));
         let events = online.take_events();
         let tx = self.tx.clone();
         thread::Builder::new()
@@ -181,6 +188,10 @@ impl Controller {
         Ok(())
     }
     fn receiver(&self, peer: &str, diagnostic: bool) -> Result<(SteamId, PeerNetwork)> {
+        ensure!(
+            !self.closing && (diagnostic || !self.transfer_busy()),
+            "Дождитесь окончания текущей операции."
+        );
         let id = peer.parse::<SteamId>().map_err(anyhow::Error::msg)?;
         ensure!(
             self.peers
@@ -235,16 +246,22 @@ impl Controller {
             })
         });
     }
+    fn transfer_busy(&self) -> bool {
+        self.sending
+            || self.model.preparing
+            || self.model.running
+            || self.model.busy
+            || !self.catalog_ready
+    }
     fn incoming(&mut self, mut data: Incoming) -> Result<()> {
         if self.account.is_none() || data.stream.is_closed() {
             return Ok(());
         }
+        if data.persona.trim().is_empty() {
+            data.persona = data.peer.to_string();
+        }
         let (tx, mc, stop) = (self.tx.clone(), self.mc.clone(), self.stop.clone());
-        let busy = self.sending
-            || self.model.preparing
-            || self.model.running
-            || self.model.busy
-            || !self.catalog_ready;
+        let busy = self.transfer_busy();
         match data.protocol.as_str() {
             protocol::REPORT => {
                 self.workers.spawn_blocking(move || {
@@ -310,7 +327,7 @@ impl Controller {
                     );
                     if reserve {
                         tx.post(move |a| {
-                            a.finish_transfer(result.map(|_| None).map_err(Into::into))
+                            a.finish_transfer(Operation::ReceiveWorld, result.map_err(Into::into))
                         })
                     }
                 });
@@ -322,18 +339,48 @@ impl Controller {
                 self.channels.push(data.stream.clone());
                 self.workers.spawn_blocking(move || {
                     let channel = data.stream.clone();
-                    let result = packs::accept(
+                    let mut declined = false;
+                    let result = packs::accept_with_event(
                         &library,
                         &catalog,
                         &mut data.stream,
                         &data.first,
-                        |name, size| {
-                            ask(&tx, false, pack_offer(&data.persona, name, size), &channel)
-                        },
+                        (
+                            |name: &str, size| {
+                                let accepted = ask(
+                                    &tx,
+                                    false,
+                                    pack_offer(&data.persona, name, size),
+                                    &channel,
+                                );
+                                if accepted {
+                                    tx.post(|a| {
+                                        a.model.pack_offers_accepted += 1;
+                                        Ok(())
+                                    });
+                                } else {
+                                    declined = true;
+                                }
+                                accepted
+                            },
+                            |name| {
+                                // The pack is on disk even if the final Stored ACK
+                                // fails. Preserve its membership independently.
+                                tx.post(move |a| {
+                                    a.member.add(&name);
+                                    a.store_membership()
+                                })
+                            },
+                        ),
                         &stop,
                         &|p| report(&tx, None, &p.message, p.fraction),
                     );
-                    tx.post(move |a| a.finish_transfer(result.map(Some)));
+                    tx.post(move |a| {
+                        a.finish_transfer(
+                            Operation::ReceivePack,
+                            if declined { Ok(()) } else { result },
+                        )
+                    });
                 });
             }
             _ => (),
@@ -348,7 +395,7 @@ impl Controller {
             stream.cancel()
         }
     }
-    fn finish_transfer(&mut self, result: Result<Option<String>>) -> Result<()> {
+    fn finish_transfer(&mut self, operation: Operation, result: Result<()>) -> Result<()> {
         self.tasks -= 1;
         self.sending = false;
         let world = self.transfer.take().and_then(|s| s.completed_world());
@@ -356,7 +403,24 @@ impl Controller {
         self.transfer_bytes = (0, 0);
         self.model.world_transfer = Default::default();
         self.model.pack_transfer = Default::default();
-        let pack = result?;
+        if let Err(e) = result {
+            let title = match operation {
+                Operation::SendWorld => "Передача мира прервалась",
+                Operation::ReceiveWorld => "Не удалось получить мир",
+                Operation::SendPack => "Не удалось передать сборку",
+                Operation::ReceivePack => "Не удалось получить сборку",
+            };
+            log(&self.mc, &format!("{title}: {e:#}"));
+            let detail = if matches!(operation, Operation::SendWorld) {
+                format!(
+                    "Если обрывается снова, попросите игрока не закрывать Steam и лаунчер и не запускать Minecraft во время передачи.\n\nПодробности: {e}"
+                )
+            } else {
+                e.to_string()
+            };
+            self.notice(title, &detail);
+            return Ok(());
+        }
         if let Some((path, received)) = world {
             let id = path.to_string_lossy().into_owned();
             if received || self.model.selected_world == id {
@@ -366,10 +430,7 @@ impl Controller {
                 self.settings.save()?;
             }
         }
-        if let Some(name) = pack {
-            self.member.add(&name);
-            self.store_membership()?;
-        } else {
+        if !matches!(operation, Operation::ReceivePack) {
             self.reload()?
         }
         Ok(())
@@ -389,7 +450,7 @@ impl Controller {
         self.transfer = Some(session.clone());
         self.workers.spawn_blocking(move || {
             let result = lm_worlds::transfer::send(&network, peer, &world.path, &session);
-            tx.post(move |a| a.finish_transfer(result.map(|_| None).map_err(Into::into)));
+            tx.post(move |a| a.finish_transfer(Operation::SendWorld, result.map_err(Into::into)));
         });
         Ok(())
     }
@@ -417,11 +478,14 @@ impl Controller {
                         report(&tx, None, &p.message, p.fraction)
                     })
                 });
-            tx.post(move |a| a.finish_transfer(result.map(|_| None)));
+            tx.post(move |a| a.finish_transfer(Operation::SendPack, result));
         });
         Ok(())
     }
     pub fn send_report(&mut self, peer: String, message: String) -> Result<()> {
+        if self.reporting {
+            return Ok(());
+        }
         let (peer, network) = self.receiver(&peer, true)?;
         let account = self.account.clone().context("Steam ещё не подключён.")?;
         let (tx, mc, p) = (self.tx.clone(), self.mc.clone(), self.presence());
@@ -440,7 +504,7 @@ impl Controller {
         let friends = self.service.as_ref().map_or(0, Online::friend_count);
         let mut state = serde_json::json!({
             "launcher.state": p.state,
-            "launcher.identityId": account.uuid,
+            "launcher.identityId": account.id.to_string(),
             "launcher.playerName": p.player_name,
             "game.running": flag(self.model.running),
             "game.preparing": flag(self.model.preparing),

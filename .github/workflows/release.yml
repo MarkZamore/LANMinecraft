@@ -103,6 +103,10 @@ jobs:
         shell: pwsh
         run: ./Program/Bootstrap/Test-VerifiedCandidateProvenance.ps1
 
+      - name: Test publication recovery without GitHub access
+        shell: pwsh
+        run: ./.github/scripts/Test-ReleasePair.ps1
+
   build:
     runs-on: windows-latest
     outputs:
@@ -252,8 +256,15 @@ jobs:
           & .\.github\scripts\Publish-LatestRelease.ps1 `
             -AssetDirectory (Join-Path $env:GITHUB_WORKSPACE 'artifacts') `
             -Repository '${{ github.repository }}' -CommitSha '${{ github.sha }}' `
-            -ReleaseNumber ([int]$env:RELEASE_NUMBER) -AntivirusEvidencePath $scans[0].FullName -AllowUnavailableHostedDefender -Publish
+            -ReleaseNumber ([int]$env:RELEASE_NUMBER) -AntivirusEvidencePath $scans[0].FullName -ExpectedLatestIdentity $env:ORIGINAL_LATEST -AllowUnavailableHostedDefender -Publish
           & ./.github/workflows/Protect-Release558.ps1 -Mode AfterPublish
+
+      - name: Reconcile an interrupted release switch
+        if: (failure() || cancelled()) && (steps.publish.outcome == 'failure' || steps.publish.outcome == 'cancelled')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/workflows/Protect-Release558.ps1 -Mode RecoverOwned
 
       - name: Prepare exact candidate
         if: failure() && steps.publish.outcome == 'failure' && steps.antivirus.outcome == 'failure'

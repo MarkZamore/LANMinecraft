@@ -1,10 +1,12 @@
 use super::*;
+mod frame;
 
 #[test]
 fn real_hidden_hwnds_ready_once_modal_escape_and_toast_stack() -> WinResult<()> {
     let (updates, rx) = channel();
     let (tx, actions) = channel();
     let host = RefCell::new(Host {
+        popup: None,
         accessibility: None,
         ui: Ui::new(Model::default(), tx),
         rx,
@@ -17,6 +19,7 @@ fn real_hidden_hwnds_ready_once_modal_escape_and_toast_stack() -> WinResult<()> 
         children: vec![],
     });
     unsafe {
+        let _dpi = frame::ThreadDpi::per_monitor();
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         let test_class = w!("LANMinecraft.Test.HiddenHost");
@@ -43,18 +46,52 @@ fn real_hidden_hwnds_ready_once_modal_escape_and_toast_stack() -> WinResult<()> 
         let send = |hwnd, msg, key| SendMessageW(hwnd, msg, Some(WPARAM(key)), Some(LPARAM(0)));
         let _ = send(parent, WM_PAINT, 0);
         assert!(matches!(actions.try_recv(), Ok(Action::Ready)));
+        frame::verify(parent, &host)?;
+        let scale = GetDpiForWindow(parent) as f32 / 96.;
         SetWindowPos(
             parent,
             None,
             0,
             0,
-            1200,
-            840,
+            (1000. * scale) as i32,
+            (680. * scale) as i32,
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
         )?;
         let _ = send(parent, WM_PAINT, 0);
         assert!(host.borrow().error.is_none());
         assert!(actions.try_recv().is_err());
+        host.borrow_mut().ui.update(Model {
+            packs: (0..24)
+                .map(|i| crate::Choice {
+                    id: i.to_string(),
+                    label: format!("Сборка {i}"),
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let _ = send(parent, WM_PAINT, 0);
+        for _ in 0..14 {
+            host.borrow_mut().ui.key(9, false, false, false);
+            host.borrow_mut().ui.key(115, false, false, false);
+            if host.borrow().ui.list_open() {
+                break;
+            }
+        }
+        assert!(host.borrow().ui.list_open());
+        let _ = send(parent, WM_PAINT, 0);
+        assert!(host.borrow().popup.is_some());
+        for key in [13, 27, 115] {
+            let _ = send(parent, WM_KEYDOWN, key);
+            assert!(!host.borrow().ui.list_open());
+            assert!(host.borrow().popup.is_none());
+            let _ = send(parent, WM_PAINT, 0);
+            let _ = send(parent, WM_KEYDOWN, 115);
+            let _ = send(parent, WM_PAINT, 0);
+            assert!(host.borrow().popup.is_some());
+        }
+        let _ = send(parent, WM_KEYDOWN, 40);
+        assert!(matches!(actions.try_recv(),Ok(Action::SelectPack(id)) if id=="1"));
+        assert!(host.borrow().popup.is_none());
         for sequence in 1..=5 {
             let message = Message {
                 sequence,

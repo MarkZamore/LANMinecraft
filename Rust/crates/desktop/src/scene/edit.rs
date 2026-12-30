@@ -35,6 +35,13 @@ impl Editor {
     }
 }
 impl Ui {
+    pub fn composition_anchor(&self) -> Option<Rect> {
+        if !self.editing_text() {
+            return None;
+        }
+        let layout = self.editor.fields[Editor::index(&self.focus)].as_ref()?;
+        Some(layout.point(self.editor.caret))
+    }
     fn field_value(&self) -> Option<&str> {
         match self.focus {
             Key::Name => Some(&self.name),

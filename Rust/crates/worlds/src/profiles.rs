@@ -4,7 +4,6 @@ use crate::{
     transaction::Tx,
 };
 use lm_steam::legacy_name;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const SETTINGS: &str = "data/minecraft/world_gen_settings.dat";
@@ -335,9 +334,6 @@ fn prepare_one(
     if level != Nbt::read(&level_path)? {
         write_nbt(tx, &level_path, &level)?
     }
-    if launch && storage == PlayerStorage::Standard {
-        apply_model_request(minecraft, world, c, tx)?;
-    }
     manifest::update(minecraft, world, storage, c, tx)
 }
 pub(crate) fn prepare_all(
@@ -384,60 +380,4 @@ pub(crate) fn prepare_transfer(
     let mut tx = Tx::new(minecraft, "Prepare world transfer")?;
     prepare_one(minecraft, world, c, storage, &mut tx, outgoing, false)?;
     tx.commit()
-}
-fn reset(player: &mut Compound) -> io::Result<bool> {
-    let model = player
-        .ensure_group("neoforge:attachments")?
-        .ensure_group("yes_steve_model:model_id")?;
-    if matches!(model.get("disabled"),Some(Tag::Value(1,v)) if v==&[1]) {
-        return Ok(false);
-    }
-    model.set("disabled", Tag::Value(1, vec![1]));
-    if !matches!(model.get("model_id"),Some(Tag::Value(8,v)) if v.len()>2 && &v[2..]!=b"disabled") {
-        let id = Tag::Value(8, b"\0\x07default".to_vec());
-        model.set("model_id", id.clone());
-        model.set("select_texture", id);
-    }
-    Ok(true)
-}
-fn apply_model_request(
-    minecraft: &Path,
-    world: &Path,
-    c: &WorldContext,
-    tx: &mut Tx<'_>,
-) -> io::Result<()> {
-    let token = checked_join(
-        minecraft,
-        &format!(
-            "Packs/{}/launcher/player-model-reset.txt",
-            c.build_relative_path
-        ),
-    )?;
-    if !token.is_file() {
-        return Ok(());
-    }
-    let text = fs::read_to_string(&token)?;
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(text.trim_start_matches('\u{feff}').trim().as_bytes())
-    );
-    let marker = checked_join(world, ".player-model-reset")?;
-    if marker.is_file() && fs::read_to_string(&marker)?.trim() == digest {
-        return Ok(());
-    }
-    for p in children(&world.join("playerdata"))? {
-        if p.is_file() && filename(&p)?.ends_with(".dat") {
-            let mut file = Nbt::read(&p)?;
-            if reset(&mut file.root)? {
-                write_nbt(tx, &p, &file)?
-            }
-        }
-    }
-    let path = world.join("level.dat");
-    let mut file = Nbt::read(&path)?;
-    let data = file.root.ensure_group("Data")?;
-    if data.group("Player")?.is_some() && reset(data.ensure_group("Player")?)? {
-        write_nbt(tx, &path, &file)?
-    }
-    tx.write(&marker, format!("{digest}\r\n").as_bytes())
 }

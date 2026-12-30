@@ -8,9 +8,11 @@ mod native;
 #[cfg(feature = "desktop")]
 mod online;
 mod settings;
+#[cfg(feature = "desktop")]
+mod startup;
 
 use anyhow::{Context, Result};
-use std::{env, fs, path::Path};
+use std::env;
 const COMMIT: &str = env!("LAUNCHER_COMMIT");
 const RELEASE: &str = env!("LAUNCHER_RELEASE");
 
@@ -29,6 +31,8 @@ fn spike_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<Vec<
     Some(args.map(|a| a.to_string_lossy().into_owned()).collect())
 }
 fn start() -> Result<()> {
+    #[cfg(feature = "desktop")]
+    let mut trace = startup::StartupTrace::begin();
     let exe = env::current_exe()?;
     let root = exe.parent().context("Недоступен каталог лаунчера")?;
     #[cfg(feature = "desktop")]
@@ -43,12 +47,7 @@ fn start() -> Result<()> {
     } else {
         None
     };
-    let tmp = lm_io::safe_join(root, Path::new("Minecraft/Personal/Temp"))?;
-    fs::create_dir_all(&tmp)?;
-    for k in ["TEMP", "TMP"] {
-        // SAFETY: no application threads have started. Only this process inherits the new paths.
-        unsafe { env::set_var(k, &tmp) }
-    }
+    lm_bootstrap::private_temp(root)?;
     #[cfg(feature = "desktop")]
     if let Some(args) = spike {
         let Some(prepared) = lm_bootstrap::prepare_interactive(root)? else {
@@ -63,16 +62,18 @@ fn start() -> Result<()> {
     #[cfg(feature = "desktop")]
     let live = lm_runtime::live_sessions(&root.join("Minecraft"))?;
     #[cfg(feature = "desktop")]
-    if lm_bootstrap::update::prestart(root, COMMIT, !live.is_empty())?
-        == lm_bootstrap::update::Startup::Exit
-    {
-        return Ok(());
-    }
+    let pending = match lm_bootstrap::update::prestart(root, COMMIT, !live.is_empty())? {
+        lm_bootstrap::update::Startup::Exit => return Ok(()),
+        lm_bootstrap::update::Startup::WaitForGame => true,
+        lm_bootstrap::update::Startup::Continue => false,
+    };
+    #[cfg(feature = "desktop")]
+    trace.mark("предстарт");
     let Some(prepared) = lm_bootstrap::prepare_interactive(root)? else {
         std::process::exit(1223)
     };
     #[cfg(feature = "desktop")]
-    return app::desktop(root, prepared, live);
+    return app::desktop(root, prepared, live, pending, trace);
     #[cfg(not(feature = "desktop"))]
     {
         let _ = (

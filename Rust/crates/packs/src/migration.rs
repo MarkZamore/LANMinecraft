@@ -345,7 +345,15 @@ impl RemovalPlan {
                     folders.push(p);
                 }
             }
-            plans.push(lm_worlds::RemovalPlan::for_build(&library.minecraft, name)?);
+            // Previous and current aliases can point at the same canonical
+            // world directory. Count and remove an approved world only once.
+            let plan = lm_worlds::RemovalPlan::for_build(&library.minecraft, name)?;
+            if !plans
+                .iter()
+                .any(|p: &lm_worlds::RemovalPlan| p.targets() == plan.targets())
+            {
+                plans.push(plan);
+            }
         }
         Ok(Self {
             java: lm_runtime::JavaRemoval::plan(&library.minecraft, &names)?,
@@ -357,6 +365,9 @@ impl RemovalPlan {
     }
     pub fn worlds(&self) -> usize {
         self.world_plans.iter().map(|p| p.targets().len()).sum()
+    }
+    pub fn directories(&self) -> &[PathBuf] {
+        &self.folders
     }
     pub fn java_majors(&self) -> Vec<u32> {
         self.java.majors()

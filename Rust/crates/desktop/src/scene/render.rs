@@ -202,7 +202,7 @@ impl Ui {
         self.chevron(
             c,
             rect(r.right() - 34., r.y, 32., r.h),
-            self.chevrons[3 + i],
+            self.chevrons[3 + i].value,
             color,
         );
         self.hit(Key::Combo(i), r, active, &text);
@@ -236,7 +236,13 @@ impl Ui {
             id,
             r,
             enabled,
-            if i == 1 {
+            if i == 0 && !self.model.selected_pack_installed {
+                "Эта сборка ещё не скачана"
+            } else if i == 1 && self.selected[1].is_empty() {
+                "Мир не выбран"
+            } else if self.model.running {
+                "Сначала закройте игру."
+            } else if i == 1 {
                 "Удалить выбранный мир с компьютера"
             } else {
                 "Удалить сборку с компьютера"
@@ -347,9 +353,11 @@ impl Ui {
     fn track(&mut self, c: &Canvas, index: usize, clip: Rect, content: f32, bar: Rect) {
         let s = &mut self.scroll[index];
         s.max = (content - clip.h).max(0.);
+        self.repositioned |= s.offset > s.max;
         s.offset = s.offset.min(s.max);
         s.target = s.target.min(s.max);
         s.clip = clip;
+        s.track = bar;
         if s.max <= 0. {
             return;
         }
@@ -384,10 +392,8 @@ impl Ui {
         } else {
             self.launcher(c, w, h, state);
         }
-        if let Some(i) = self.popup {
-            self.dropdown(c, i, w, h);
-        }
-        if self.time >= self.tip_time
+        if self.popup.is_none()
+            && self.time >= self.tip_time
             && self.press == Key::None
             && let Some(hit) = self
                 .hit
@@ -473,7 +479,7 @@ impl Ui {
             editable,
         );
         // WPF's unscrolled Auto grid reserves a DIP between its leading rows.
-        let gap = if self.reveal.iter().all(|v| *v == 0.) {
+        let gap = if self.reveal[..3].iter().all(|v| v.value == 0.) {
             1.
         } else {
             0.
@@ -565,14 +571,9 @@ impl Ui {
             .iter()
             .enumerate()
         {
-            let amount = self.reveal[i];
-            let smooth = if amount < 0.5 {
-                4. * amount.powi(3)
-            } else {
-                1. - 4. * (1. - amount).powi(3)
-            };
+            let amount = self.reveal[i].value;
             let border = c.scale.round() / c.scale;
-            let height = 44. + smooth * (if i == 2 { 188. } else { 148. } + border);
+            let height = 44. + amount * (if i == 2 { 188. } else { 148. } + border);
             let panel = rect(24., top, main, height);
             let head = rect(24., top, main, 44.);
             c.fill(panel, 8., SURFACE);
@@ -592,14 +593,27 @@ impl Ui {
             self.chevron(
                 c,
                 rect(head.right() - 38., head.y, 34., 44.),
-                self.chevrons[i],
+                self.chevrons[i].value,
                 TEXT,
             );
             self.hit(Key::Section(i), head, true, "");
+            if i == 1 && self.reveal_incoming_pack && amount >= 1. {
+                let progress_y = top + 52. + border + 88.;
+                let scroll = &mut self.scroll[0];
+                let delta = if progress_y < body.y {
+                    progress_y - body.y
+                } else {
+                    (progress_y + 36. - body.bottom()).max(0.)
+                };
+                scroll.offset = (scroll.shown() + delta).max(0.);
+                scroll.cancel_motion();
+                self.repositioned = true;
+                self.reveal_incoming_pack = false;
+            }
             if amount > 0. {
                 c.push(panel);
                 self.clip = body.clipped(panel);
-                c.fade(self.clip, self.section_fade[i], || {
+                c.fade(self.clip, self.section_fade[i].value, || {
                     self.transfer(
                         c,
                         i,
@@ -767,22 +781,33 @@ impl Ui {
         );
         let clip = rect(inner.x, inner.y + 48., inner.w - 32., inner.h - 48.);
         c.push(clip);
-        let start = clip.y - self.scroll[1].shown();
         if self.history_width != clip.w {
             self.history_rows.clear();
             self.history_width = clip.w;
         }
         let mut extent = self.history_rows.last().map_or(0., |(y, h)| y + 36. + h);
-        // Match ChangelogPager: instantiate just the first 50 entries,
-        // extending the list one page at a time near the last visible row.
-        if self.history_rows.is_empty() || extent + start <= clip.bottom() + 100. {
-            let shown = self.history_rows.len();
-            for (_, text) in self.model.changelog.iter().skip(shown).take(50) {
-                let h = c.metrics(text, Caption, clip.w).1;
-                self.history_rows.push((extent, h));
-                extent += 36. + h;
-            }
+        // MainWindow.ApplyChangelog restores every previously shown page
+        // before ScrollViewer can clamp an existing offset to the first page.
+        let shown = self.history_rows.len();
+        let count = if shown == 0 {
+            self.history_shown.max(50).next_multiple_of(50)
+        } else if extent - self.scroll[1].offset - clip.h <= clip.h * 0.5 {
+            50
+        } else {
+            0
+        };
+        for (_, text) in self.model.changelog.iter().skip(shown).take(count) {
+            let h = c.metrics(text, Caption, clip.w).1;
+            self.history_rows.push((extent, h));
+            extent += 36. + h;
         }
+        self.history_shown = self.history_rows.len();
+        let max = (extent - clip.h).max(0.);
+        if self.scroll[1].offset > max {
+            self.scroll[1].offset = max;
+            self.scroll[1].cancel_motion();
+        }
+        let start = clip.y - self.scroll[1].shown();
         let first = self
             .history_rows
             .partition_point(|(y, h)| start + y + 24. + h < clip.y);
@@ -817,30 +842,35 @@ impl Ui {
             rect(inner.right() - 16., clip.y, 16., clip.h),
         );
     }
-    fn dropdown(&mut self, c: &Canvas, i: usize, w: f32, h: f32) {
+    pub fn dropdown_anchor(&mut self) -> Option<(Rect, f32)> {
+        let i = self.popup?;
         let Some(owner) = self
             .hit
             .iter()
-            .find(|hit| hit.id == Key::Combo(i))
+            .find(|hit| hit.enabled && hit.id == Key::Combo(i))
             .map(|v| v.area)
         else {
             self.popup = None;
-            return;
+            return None;
         };
         let total = self.items(i).len() as f32 * 36.;
-        let height = (total + 10.).min(280.).min(h);
-        let top = if owner.bottom() + height + 4. > h {
-            (owner.y - height - 4.).max(0.)
-        } else {
-            owner.bottom() + 4.
-        };
-        let r = rect(owner.x.min(w - owner.w), top, owner.w, height);
+        Some((owner, (total + 10.).min(280.)))
+    }
+    pub fn dropdown(&mut self, c: &Canvas, origin: Rect) {
+        let i = self.popup.expect("popup anchor");
+        let total = self.items(i).len() as f32 * 36.;
+        let r = rect(0., 0., origin.w, origin.h);
+        c.begin(r);
         c.fill(r, 8., POPUP);
         c.outline(r, 8., BORDER);
         let clip = r.inset(5., 5.);
         c.push(clip);
         self.clip = clip;
         self.hit.clear();
+        let scroll = &mut self.scroll[4];
+        scroll.max = (total - clip.h).max(0.);
+        scroll.offset = scroll.offset.min(scroll.max);
+        scroll.target = scroll.target.min(scroll.max);
         let selected = self.selected_index(i);
         for j in 0..self.items(i).len() {
             let row = rect(
@@ -853,8 +883,8 @@ impl Ui {
                 continue;
             }
             let id = Key::Choice(j);
-            if self.hover == id || self.highlighted == j {
-                c.fill(row, 8., 0x18ffffff);
+            if self.hover == id || selected == j {
+                c.fill(row, 8., HOVER);
             }
             if selected == j {
                 c.fill(rect(row.x, row.y + 10., 3., 16.), 1.5, self.accent);
@@ -864,7 +894,7 @@ impl Ui {
             self.hit(id, row, true, &label);
         }
         c.pop();
-        self.clip = rect(0., 0., w, h);
+        self.clip = r;
         self.track(
             c,
             4,
@@ -872,5 +902,18 @@ impl Ui {
             total,
             rect(clip.right() - 16., clip.y, 16., clip.h),
         );
+        // Captured mouse messages use parent-client coordinates, even for
+        // the portion of the owned popup extending past the bottom edge.
+        let shift = |r: &mut Rect| {
+            r.x += origin.x;
+            r.y += origin.y;
+        };
+        for hit in &mut self.hit {
+            shift(&mut hit.area);
+        }
+        let scroll = &mut self.scroll[4];
+        shift(&mut scroll.clip);
+        shift(&mut scroll.thumb);
+        shift(&mut scroll.track);
     }
 }

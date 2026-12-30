@@ -73,8 +73,11 @@ struct Content {
     mods: Vec<Row>,
 }
 
-pub(crate) fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
     use windows_sys::Win32::Globalization::{CompareStringEx, NORM_IGNORECASE};
+    if let Some(result) = collate::icu(a, b) {
+        return result;
+    }
     let left: Vec<u16> = a.encode_utf16().collect();
     let right: Vec<u16> = b.encode_utf16().collect();
     // SAFETY: The API uses the supplied counted UTF-16 slices and user locale.

@@ -186,9 +186,14 @@ impl Ui {
                         "Добавить".into()
                     }
                 }
-                Key::Link(url) => {
+                Key::Link { name, url, .. } => {
                     kind = Kind::Link;
-                    url.clone()
+                    target = url.clone();
+                    name.clone()
+                }
+                Key::ModText { name, .. } => {
+                    kind = Kind::Text;
+                    name.clone()
                 }
                 Key::Node(_) => "Дополнения".into(),
                 Key::Libraries => "Библиотеки".into(),
@@ -273,9 +278,7 @@ impl Ui {
                 (row.area.bottom() - scroll.clip.bottom()).max(0.)
             };
             scroll.offset = (scroll.offset + adjustment).clamp(0., scroll.max);
-            scroll.target = scroll.offset;
-            scroll.speed = 0.;
-            scroll.bounce = 0.;
+            scroll.cancel_motion();
         }
         self.set_focus(item.key.clone());
         if invoke && item.invokes() {

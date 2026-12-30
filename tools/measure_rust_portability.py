@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes as c
+import hashlib
 import json
 from pathlib import Path
 from statistics import median
@@ -68,6 +69,39 @@ def inventory(root):
     return dict(bootstrap=sizes, minecraftUnique=totals, catalog=sorted(catalog))
 
 
+def compare_libraries(a, b):
+    # Limit inspection to public card data in the two QA installations.
+    def snapshot(exe):
+        folder = exe.parent / "Minecraft/Launcher/Library"
+        target = folder / "catalog.json"
+        check(target)
+        catalog = json.loads(target.read_text(encoding="utf-8-sig"))
+        files = {}
+        for item in folder.glob("*.json"):
+            if len(item.stem) != 64 or any(ch not in "0123456789abcdef" for ch in item.stem.lower()):
+                continue
+            check(item)
+            card = json.loads(item.read_text(encoding="utf-8-sig"))
+            canonical = json.dumps(card, sort_keys=True, separators=(",", ":"))
+            files[item.stem] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        history = catalog.get("sourceHistory") or []
+        unique = {json.dumps(row, sort_keys=True) for row in history}
+        launch = folder / "Launch"
+        cached = []
+        if launch.exists() and ordinary(launch):
+            for item in launch.glob("*.json"):
+                check(item)
+                cached.append(item.stat().st_size)
+        return catalog, files, dict(packCount=len(catalog["packs"]), cards=len(files),
+                                    history=len(history), uniqueHistory=len(unique),
+                                    launchFiles=len(cached), launchBytes=sum(cached))
+
+    x, cards_a, report_a = snapshot(a)
+    y, cards_b, report_b = snapshot(b)
+    return dict(reference=report_a, rust=report_b, equalCards=cards_a == cards_b,
+                differingFields=sorted(k for k in set(x) | set(y) if x.get(k) != y.get(k)))
+
+
 class Gpu:
     def __init__(self):
         self.issue = None
@@ -118,10 +152,132 @@ def cpu(process):
     return round(values.user + values.system, 4)
 
 
-def trial(exe, expected, label):
+show_async = bind(U, "ShowWindowAsync", w.BOOL, H, c.c_int)
+iconic = bind(U, "IsIconic", w.BOOL, H)
+foreground = bind(U, "GetForegroundWindow", H)
+input_time = bind(U, "GetLastInputInfo", w.BOOL, P)
+
+
+def input_stamp():
+    state = (D * 2)(8, 0)
+    if not input_time(c.byref(state)):
+        raise c.WinError(c.get_last_error())
+    return state[1]
+
+
+class UserActive(Exception):
+    pass
+
+
+def wait_quietly(hwnd, seconds):
+    until = clock() + seconds
+    previous = input_stamp()
+    while clock() < until:
+        time.sleep(max(0, min(.05, until - clock())))
+        current = input_stamp()
+        if current != previous and foreground() == hwnd:
+            raise UserActive("The user is interacting with the measured window. Leaving it open.")
+        previous = current
+
+
+def owned(process, hwnd):
+    if not process.is_running() or main_window(process.pid) != hwnd:
+        raise RuntimeError("Lost the original measured window")
+
+
+def stay(process, hwnd, minimized, duration, action=None):
+    gpu = Gpu()
+    first = cpu(process)
+    since = clock()
+    ticks, rss, private, threads, background, messages = [], [], [], [], [], []
+    psutil.cpu_percent()
+    try:
+        for second in range(1, duration + 1):
+            wait_quietly(hwnd, max(0, since + second - clock()))
+            owned(process, hwnd)
+            if bool(iconic(hwnd)) != minimized:
+                raise UserActive("Unexpected window state. Leaving the launcher open.")
+            start = clock()
+            if not ping(hwnd, 0, 0, 0, 2, 3000, None):
+                raise RuntimeError("Main window unresponsive")
+            messages.append(millis(start))
+            ticks.append(cpu(process))
+            memory = process.memory_info()
+            rss.append(memory.rss)
+            private.append(memory.private)
+            threads.append(process.num_threads())
+            background.append(psutil.cpu_percent())
+            gpu.sample(process.pid)
+            if action is not None and action.poll() is not None:
+                break
+        elapsed = clock() - since
+        return dict(seconds=round(elapsed, 2), cpu=round(ticks[-1] - first, 4),
+                    cpuOneCore=round((ticks[-1] - first) * 100 / elapsed, 3),
+                    cpuHost=median(background), pingMedian=round(median(messages), 2),
+                    pingMax=max(messages), gpu=gpu.summary(), rss=median(rss),
+                    private=median(private), threads=max(threads))
+    finally:
+        gpu.close()
+
+
+def exercise_library(process, exe, hwnd, start, label):
+    owned(process, hwnd)
+    window = w.RECT()
+    get_rect(hwnd, c.byref(window))
+    # Let the startup jobs finish. Cap the wait and retain the condition as evidence.
+    end = start + 75
+    last = cpu(process)
+    quiet = 0
+    stamp = clock()
+    while clock() < end:
+        wait_quietly(hwnd, 1)
+        current = cpu(process)
+        delta = (current - last) / (clock() - stamp)
+        quiet = quiet + 1 if delta < .05 else 0
+        if quiet >= 4 and clock() - start >= 35:
+            break
+        last, stamp = current, clock()
+    print(json.dumps(dict(label=label, pid=process.pid, settled=quiet >= 4,
+                          prelude=millis(start), dpi=get_dpi(hwnd),
+                          rect=[window.right - window.left, window.bottom - window.top])), flush=True)
+    print(json.dumps(dict(label=label, idle=stay(process, hwnd, False, 12))), flush=True)
+    path = PROJECT / "tools/Measure-LibraryActions.ps1"
+    args = ["pwsh", "-NoProfile", "-NoLogo", "-NonInteractive", "-MTA", "-File",
+            str(path), "-SubjectId", str(process.pid), "-Window", str(hwnd), "-Executable", str(exe)]
+    action = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        library = stay(process, hwnd, False, 45, action)
+        stdout, stderr = action.communicate(timeout=2)
+        if action.returncode:
+            raise RuntimeError(stderr.decode("utf-8", "replace")[:1800])
+        print(json.dumps(dict(label=label, navigation=library,
+                              actions=json.loads(stdout.decode("utf-8-sig")))), flush=True)
+    finally:
+        if action.poll() is None:
+            action.kill()
+            action.wait(timeout=10)
+    owned(process, hwnd)
+    show_async(hwnd, 7)  # SW_SHOWMINNOACTIVE
+    wait_quietly(hwnd, 1)
+    print(json.dumps(dict(label=label, minimized=stay(process, hwnd, True, 12))), flush=True)
+    owned(process, hwnd)
+    show_async(hwnd, 4)  # SW_SHOWNOACTIVATE
+    until = clock() + 5
+    while iconic(hwnd) and clock() < until:
+        wait_quietly(hwnd, .02)
+    if iconic(hwnd):
+        raise RuntimeError("Unable to restore the measured window")
+    wait_quietly(hwnd, .5)
+    print(json.dumps(dict(label=label, after=inventory(exe.parent))), flush=True)
+
+
+def trial(exe, expected, label, library=False):
     check(exe)
     if digest(exe) != expected:
         raise RuntimeError("EXE changed")
+    if expected != SHA558 and b"/releases/download/latest/" in exe.read_bytes():
+        raise RuntimeError("Refusing to run an online self-updating development executable")
     mutex = open_mutex(0x100000, False, "Local\\LANMinecraft.SingleInstance")
     if mutex:
         close(mutex)
@@ -135,6 +291,7 @@ def trial(exe, expected, label):
     si.dwFlags = subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = 4  # Real visible GUI, request no activation.
     p = None
+    leave_open = False
     free = psutil.virtual_memory().available
     psutil.cpu_percent()
     try:
@@ -158,6 +315,21 @@ def trial(exe, expected, label):
         if not ping(hwnd, 0, 0, 0, 2, 3000, None):
             raise RuntimeError("Main window not responding")
         responsive = millis(start)
+        if library:
+            try:
+                exercise_library(process, exe, hwnd, start, label)
+            except UserActive:
+                leave_open = True
+                raise
+            finally:
+                if not leave_open:
+                    owned(process, hwnd)
+                    if not post(hwnd, 0x0010, 0, 0) or p.wait(timeout=30) != 0:
+                        raise RuntimeError("Subject failed to close")
+                    if digest(exe) != expected:
+                        raise RuntimeError("Unexpected replacement")
+            print(json.dumps(dict(label=label, closed=True)), flush=True)
+            return
         rect = w.RECT()
         get_rect(hwnd, c.byref(rect))
         dpi = get_dpi(hwnd)
@@ -197,7 +369,7 @@ def trial(exe, expected, label):
                               commit=[info.pagefile, info.peak_pagefile], gpu=gpu.summary(),
                               close=hidden, exit=exited)), flush=True)
     finally:
-        if p and p.poll() is None:
+        if p and p.poll() is None and not leave_open:
             p.kill()
             p.wait(timeout=10)
         gpu.close()
@@ -206,7 +378,9 @@ def trial(exe, expected, label):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", default="rust-migration")
-    parser.add_argument("--sequence", choices=("AA", "ABBA"), required=True)
+    parser.add_argument("--sequence", choices=("AA", "ABBA", "A", "B", "CACHE"), required=True)
+    parser.add_argument("--library", action="store_true")
+    parser.add_argument("--rust-sha", help="Verified non-updating executable SHA in the Rust fixture")
     args = parser.parse_args()
     if not args.task or not all(ch.isalnum() or ch in "_-" for ch in args.task):
         parser.error("Invalid task")
@@ -219,14 +393,23 @@ def main():
     U.SetProcessDpiAwarenessContext(P(-4))
     a = base / "reference/LANMinecraft.exe"
     b = base / "Лаунчер Rust/LANMinecraft.exe"
-    if "B" in args.sequence:
+    if args.sequence == "CACHE":
+        print(json.dumps(compare_libraries(a, b)))
+        return
+    if "B" in args.sequence and args.library:
+        check(b)
+        bhash = (args.rust_sha or "").lower()
+        if not bhash or bhash != digest(b):
+            parser.error("Provide the exact non-updating build SHA")
+    elif "B" in args.sequence:
         optimized = base / "target/x86_64-pc-windows-msvc/release/LANMinecraft.exe"
         check(optimized)
         bhash = digest(optimized)
     for i, label in enumerate(args.sequence, 1):
         if i > 1:
             time.sleep(11)
-        trial(a if label == "A" else b, SHA558 if label == "A" else bhash, f"{args.sequence}-{i}")
+        trial(a if label == "A" else b, SHA558 if label == "A" else bhash,
+              f"{args.sequence}-{i}", args.library)
 
 
 if __name__ == "__main__":

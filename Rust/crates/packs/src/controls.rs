@@ -129,7 +129,9 @@ impl Library {
         let Some(source) = self.source(catalog, path)? else {
             return Ok(false);
         };
-        let manifest = sync::fetch(&source, http, cancel).await?;
+        let manifest = self
+            .preview_manifest(&source, catalog.find(path), http, cancel)
+            .await?;
         let before = self.preset(path)?;
         let root = self.pack(path)?;
         let planned = if let Some(preset) = manifest.files.iter().find(|f| eq(&f.path, PRESET)) {

@@ -28,6 +28,19 @@ impl std::fmt::Display for Cancelled {
 }
 impl std::error::Error for Cancelled {}
 
+/// Use the same per-installation scratch directory in the UI, observer and
+/// update helper. Only the helper knows the real root of a staged executable.
+pub fn private_temp(root: &std::path::Path) -> anyhow::Result<()> {
+    let _directory = native::Dir::root(root)?.personal()?.child("Temp")?;
+    let temp = root.join("Minecraft/Personal/Temp");
+    for key in ["TEMP", "TMP"] {
+        // SAFETY: Windows synchronizes process environment updates. This is
+        // called before starting workers, without modifying the registry.
+        unsafe { std::env::set_var(key, &temp) }
+    }
+    Ok(())
+}
+
 pub fn handle_command() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next()?;

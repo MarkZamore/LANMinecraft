@@ -171,6 +171,9 @@ fn key(name: &str, card: u32) -> String {
 }
 impl Profile {
     pub fn read(mc: &Path, name: &str) -> Self {
+        Self::for_selection(mc, name, true)
+    }
+    pub fn for_selection(mc: &Path, name: &str, installed: bool) -> Self {
         if name.trim().is_empty() {
             return Self::default();
         }
@@ -197,7 +200,9 @@ impl Profile {
                 }
             }
         }
-        if !dir.is_dir() {
+        // The presence of a cached preset or abandoned download by itself
+        // does not mean that a published pack is an installed vanilla pack.
+        if !installed || !dir.is_dir() {
             return p;
         }
         let read = |s: &str| {
@@ -207,9 +212,7 @@ impl Profile {
         };
         p.older = read("portable-pack.json")["minecraftVersion"]
             .as_str()
-            .and_then(|v| v.strip_prefix("1."))
-            .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
-            .is_some_and(|v| v < 13);
+            .is_some_and(Self::older_version);
         p.ai = read("launcher/local-ai.json")["reserveMemoryMb"]
             .as_u64()
             .unwrap_or_default()
@@ -242,6 +245,21 @@ impl Profile {
         p.count = Some(files.len() + extra as usize);
         p
     }
+    fn older_version(version: &str) -> bool {
+        version
+            .strip_prefix("1.")
+            .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+            .is_some_and(|v| v < 13)
+    }
+    #[cfg(feature = "desktop")]
+    pub fn apply_preview(&mut self, preview: lm_packs::MemoryPreview) -> String {
+        self.count = Some(preview.mod_count);
+        self.mod_mb = preview.mod_bytes as f64 / 1048576.;
+        self.assets_mb = preview.asset_bytes as f64 / 1048576.;
+        self.ai = preview.ai_reserve_mb;
+        self.older = Self::older_version(&preview.minecraft_version);
+        preview.minecraft_version
+    }
     fn spill(&self) -> u32 {
         if self.card == 0 || self.count.is_none() {
             return 0;
@@ -270,10 +288,14 @@ impl Profile {
         }
         (((mb + self.ai as f64) / 1024.).ceil() as u32).clamp(1, 127)
     }
+    fn wanted_heap(&self) -> Option<u32> {
+        let n = self.count?;
+        let base = if self.older { 1024. } else { 2048. };
+        Some((((base + n as f64 * 9.383) / 1024.).round() as u32).clamp(2, 20))
+    }
     pub fn recommendation(&self, bytes: u64) -> u32 {
-        let wanted = match self.count {
-            Some(n) => (((if self.older { 1024. } else { 2048. }) + n as f64 * 9.383) / 1024.)
-                .round() as u32,
+        let wanted = match self.wanted_heap() {
+            Some(n) => n,
             None if self.measured.is_some() => 10,
             None => {
                 let whole = ((bytes as f64 / GIB as f64 * 2. / 3.).round() as u32).max(2);
@@ -286,6 +308,22 @@ impl Profile {
             .clamp(2, 20)
             .min(whole.saturating_sub(self.reserve(whole)).max(2))
             .min(allowed(bytes))
+    }
+    fn launch_advice(&self, heap: u32, bytes: u64) -> Option<String> {
+        if heap >= self.wanted_heap()? {
+            return None;
+        }
+        let needed = self.recommendation(bytes);
+        Some(if needed > allowed(bytes) {
+            "Обнаружен компьютер со слабой аурой".to_string()
+        } else {
+            format!("Этой сборке мало {heap} ГБ, поставьте в RAM от {needed} ГБ.")
+        })
+    }
+    /// Compare the actual chosen JVM heap with the selected pack, even when
+    /// Windows limits the displayed recommendation. Never change the setting.
+    pub fn launch_warning(&self, heap: u32) -> Option<String> {
+        self.launch_advice(heap, total())
     }
     pub fn describe(&self, heap: u32) -> (u32, String) {
         let max = max_heap();
@@ -402,6 +440,99 @@ mod tests {
         p.measured = Some((3072, 4120));
         p.ai = 2048;
         assert_eq!(p.reserve(24), 7);
+    }
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn published_pack_demand_replaces_machine_fallback() {
+        let published = |mod_count, mod_bytes| lm_packs::MemoryPreview {
+            minecraft_version: "1.21.1".into(),
+            mod_count,
+            mod_bytes,
+            asset_bytes: 0,
+            ai_reserve_mb: 0,
+        };
+        let mut profile = Profile::default();
+        let fallback = profile.recommendation(32 * GIB);
+        let game = profile.apply_preview(published(88, 88 * 1_200_000));
+        assert_eq!(game, "1.21.1");
+        assert_eq!(profile.recommendation(32 * GIB), 3);
+        assert!(fallback > 3);
+        profile.apply_preview(published(882, 882 * 2_200_000));
+        assert_eq!(profile.recommendation(32 * GIB), 10);
+        let without_ai = profile.recommendation(20 * GIB);
+        profile.apply_preview(lm_packs::MemoryPreview {
+            ai_reserve_mb: 3072,
+            ..published(882, 882 * 2_200_000)
+        });
+        assert_eq!(profile.recommendation(20 * GIB), without_ai - 3);
+    }
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn preview_keeps_local_measurements_and_respects_old_minecraft() {
+        let mut profile = Profile {
+            card: 8,
+            measured: Some((2048, 4096)),
+            ..Profile::default()
+        };
+        let version = profile.apply_preview(lm_packs::MemoryPreview {
+            minecraft_version: "1.12.2".into(),
+            mod_count: 287,
+            mod_bytes: 540 << 20,
+            asset_bytes: 81 << 20,
+            ai_reserve_mb: 0,
+        });
+        assert_eq!(version, "1.12.2");
+        assert_eq!(profile.measured, Some((2048, 4096)));
+        assert_eq!(profile.card, 8);
+        assert_eq!((profile.mod_mb, profile.assets_mb), (540., 81.));
+        assert_eq!(profile.recommendation(32 * GIB), 4);
+    }
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn published_heap_matches_558_for_three_ram_sizes() {
+        // DLL 1.0.558.0, no GPU override or prior session. The full
+        // differential suite passes all profiles via an ephemeral variable.
+        let reference = std::env::var("LM_MEMORY_ROWS").unwrap_or_else(|_| {
+            [
+                "0|1.21.1|644|1447957765|4560928|0|2,6,8",
+                "2|1.20.1|559|2325968455|1396560|3072|2,3,7",
+                "15|1.6.4|11|60097044|0|0|2,2,2",
+                "16|1.12.2|146|297907849|0|0|2,2,2",
+                "18|26.3|212|293689859|4233089|0|2,4,4",
+            ]
+            .join("\n")
+        });
+        assert!(!reference.is_empty());
+        for row in reference.lines() {
+            let fields: Vec<_> = row.split('|').collect();
+            assert_eq!(fields.len(), 7);
+            let mut profile = Profile::default();
+            profile.apply_preview(lm_packs::MemoryPreview {
+                minecraft_version: fields[1].into(),
+                mod_count: fields[2].parse().unwrap(),
+                mod_bytes: fields[3].parse().unwrap(),
+                asset_bytes: fields[4].parse().unwrap(),
+                ai_reserve_mb: fields[5].parse().unwrap(),
+            });
+            let values = [8, 16, 32].map(|gb| profile.recommendation(gb * GIB).to_string());
+            assert_eq!(values.join(","), fields[6], "profile {}", fields[0]);
+        }
+        println!("Checked {} profiles", reference.lines().count());
+    }
+    #[test]
+    fn warning_compares_the_actual_heap_with_the_pack_demand() {
+        let mut p = Profile::default();
+        assert_eq!(p.launch_advice(1, 32 * GIB), None);
+        p.count = Some(287);
+        assert_eq!(p.wanted_heap(), Some(5));
+        assert_eq!(
+            p.launch_advice(4, 32 * GIB).as_deref(),
+            Some("Этой сборке мало 4 ГБ, поставьте в RAM от 5 ГБ.")
+        );
+        assert!(p.launch_advice(5, 32 * GIB).is_none());
+        assert!(p.launch_advice(4, 8 * GIB).is_some());
+        p.older = true;
+        assert!(p.launch_advice(4, 32 * GIB).is_none());
     }
     #[test]
     fn rejects_short_or_paging() {

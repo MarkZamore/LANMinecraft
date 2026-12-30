@@ -2,6 +2,7 @@
 //! Public entry points take the Minecraft directory beside LANMinecraft.exe.
 mod manifest;
 mod metadata;
+mod model_reset;
 mod nbt;
 mod profiles;
 pub mod saves;
@@ -61,7 +62,12 @@ pub fn list_worlds(
 ) -> io::Result<Vec<WorldEntry>> {
     let root = minecraft.join("Worlds");
     let mut entries = Vec::new();
-    for path in saves::enumerate(minecraft)? {
+    for path in saves::display_paths(minecraft)? {
+        // A parent might have been replaced since discovery. Do not read or
+        // update identity through a reparse point, even for a visible row.
+        if guard(minecraft, &path).is_err() || !matches!(saves::world(&path), Ok(true)) {
+            continue;
+        }
         let name = filename(&path)?.to_owned();
         let original = read_metadata(&path);
         let mut m = original
@@ -74,7 +80,10 @@ pub fn list_worlds(
             && let Ok(_lock) = lock_closed(&path)
         {
             m.bind(context, false);
-            if original.as_ref().ok().and_then(Option::as_ref) != Some(&m) {
+            if original.as_ref().ok().and_then(Option::as_ref) != Some(&m)
+                && guard(minecraft, &path.join(METADATA)).is_ok()
+                && matches!(saves::world(&path), Ok(true))
+            {
                 // Keep the row visible for readonly media too.
                 let _ = json(&path.join(METADATA), &m);
             }
@@ -107,12 +116,14 @@ pub fn recover(minecraft: &Path) -> io::Result<()> {
 
 #[derive(Debug, Clone)]
 pub struct WorldSession {
+    model_reset_warnings: Vec<String>,
     minecraft: PathBuf,
     game_dir: PathBuf,
     context: WorldContext,
     started: SystemTime,
 }
-/// Prepare the selected pack only, with one undo journal spanning its worlds.
+/// Identity preparation is limited to the selected pack. An explicit one-time
+/// model reset also visits older worlds, each with its own journal and lock.
 pub fn prepare_launch(
     minecraft: &Path,
     game_dir: &Path,
@@ -126,8 +137,15 @@ pub fn prepare_launch(
     let root = for_build(minecraft, &context.build_relative_path)?;
     let worlds = saves::direct_worlds(&root)?;
     profiles::prepare_all(minecraft, &worlds, context)?;
+    let model_reset_warnings = model_reset::run(minecraft, &context.build_relative_path);
+    if !model_reset_warnings.is_empty() {
+        // A locked, newer or malformed world may be deferred. A failed
+        // rollback in this process must stop the launch until recovery.
+        transaction::ensure_reset_idle(minecraft)?;
+    }
     waypoints::prepare(minecraft, game_dir, &worlds, context)?;
     Ok(WorldSession {
+        model_reset_warnings,
         minecraft: minecraft.to_owned(),
         game_dir: game_dir.to_owned(),
         context: context.clone(),
@@ -135,6 +153,9 @@ pub fn prepare_launch(
     })
 }
 impl WorldSession {
+    pub fn model_reset_warnings(&self) -> &[String] {
+        &self.model_reset_warnings
+    }
     /// Call immediately before starting the JVM, after lengthy preparation if necessary.
     pub fn mark_started(&mut self) {
         self.started = SystemTime::now()

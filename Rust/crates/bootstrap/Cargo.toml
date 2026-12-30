@@ -6,9 +6,10 @@ publish = false
 
 [features]
 default = []
-self-update = ["dep:lm-io", "dep:tokio"]
+self-update = ["dep:lm-io", "dep:tokio", "dep:chrono"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 lm-fonts = { path = "../fonts" }
 lm-io = { path = "../io", optional = true }
 tokio = { version = "1", features = ["rt", "time", "macros"], optional = true }

@@ -92,6 +92,42 @@ pub(crate) fn enumerate(minecraft: &Path) -> io::Result<Vec<PathBuf>> {
     result.sort();
     Ok(result)
 }
+/// UI discovery only. An unreadable entry may hide itself, never its siblings.
+/// Mutations and transfers require the complete scan in enumerate().
+pub(super) fn display_paths(minecraft: &Path) -> io::Result<Vec<PathBuf>> {
+    fn visit(
+        minecraft: &Path,
+        dir: &Path,
+        allow_builds: bool,
+        paths: &mut Vec<PathBuf>,
+    ) -> io::Result<()> {
+        guard(minecraft, dir)?;
+        if checked(dir)?.is_none() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(dir)? {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if filename(&path).is_err() || !candidate(&path) {
+                continue;
+            }
+            match world(&path) {
+                Ok(true) => paths.push(path),
+                Ok(false) if allow_builds => {
+                    // Never descend on error (including a linked level.dat).
+                    let _ = visit(minecraft, &path, false, paths);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    let mut paths = Vec::new();
+    visit(minecraft, &minecraft.join("Worlds"), true, &mut paths)?;
+    paths.sort();
+    Ok(paths)
+}
 fn migrate(minecraft: &Path) -> io::Result<()> {
     for p in direct_worlds(&for_build(minecraft, "")?)? {
         let Ok(Some(m)) = read_metadata(&p) else {

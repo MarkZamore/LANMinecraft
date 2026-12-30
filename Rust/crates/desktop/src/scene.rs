@@ -1,7 +1,6 @@
 use crate::{model::*, paint::*};
 use std::{
     collections::{HashMap, HashSet},
-    sync::mpsc::Sender,
     time::Instant,
 };
 pub(crate) mod accessibility;
@@ -33,7 +32,15 @@ pub enum Key {
     Draft,
     Card(usize),
     Membership,
-    Link(String),
+    Link {
+        path: String,
+        name: String,
+        url: String,
+    },
+    ModText {
+        path: String,
+        name: String,
+    },
     Node(String),
     Libraries,
     Answer(usize),
@@ -51,30 +58,55 @@ struct Hit {
 #[derive(Debug, Default)]
 struct Scroll {
     clip: Rect,
+    track: Rect,
     offset: f32,
     target: f32,
     max: f32,
     bounce: f32,
     speed: f32,
+    pending: f32,
     thumb: Rect,
 }
 impl Scroll {
     fn wheel(&mut self, steps: f32, animated: bool) {
+        if self.max <= 0. || steps == 0. {
+            return;
+        }
         let next = self.target - steps * 36.;
         self.target = next.clamp(0., self.max);
         if !animated {
             self.offset = self.target;
+            self.cancel_motion();
             return;
         }
-        if next != self.target && self.max > 0. {
-            self.speed = (self.speed + 8. * (self.target - next)).clamp(-480., 480.);
+        if next != self.target {
+            let impulse = 8. * (self.target - next);
+            if (self.offset - self.target).abs() < 0.5 {
+                self.bounce = (self.bounce + impulse.signum() * 1.5).clamp(-18., 18.);
+                self.speed = (self.speed + impulse).clamp(-480., 480.);
+            } else {
+                self.pending = (self.pending + impulse).clamp(-480., 480.);
+            }
+        } else if self.target > 0. && self.target < self.max {
+            self.pending = 0.;
         }
     }
+    fn cancel_motion(&mut self) {
+        self.target = self.offset;
+        self.speed = 0.;
+        self.bounce = 0.;
+        self.pending = 0.;
+    }
     fn advance(&mut self, dt: f32) -> bool {
+        let dt = dt.clamp(0., 0.25);
         let moving = self.offset != self.target || self.speed != 0. || self.bounce != 0.;
         self.offset += (self.target - self.offset) * (1. - (-dt / 0.075).exp());
         if (self.offset - self.target).abs() < 0.25 {
             self.offset = self.target;
+        }
+        if (self.offset - self.target).abs() <= 4. {
+            self.speed = (self.speed + self.pending).clamp(-480., 480.);
+            self.pending = 0.;
         }
         let freq = 156f32.sqrt();
         let (s, c) = (dt * freq).sin_cos();
@@ -93,9 +125,46 @@ impl Scroll {
     }
 }
 
+/// WPF starts a reversed animation at the current value and still uses the
+/// complete duration of its replacement clock.
+#[derive(Clone, Copy, Default)]
+struct Motion {
+    from: f32,
+    to: f32,
+    t: f32,
+    value: f32,
+}
+impl Motion {
+    fn advance(&mut self, show: bool, dt: f32, seconds: f32, curve: fn(f32) -> f32) -> bool {
+        let target = if show { 1. } else { 0. };
+        if self.to != target {
+            self.to = target;
+            self.from = self.value;
+            self.t = 0.;
+        }
+        if self.value == target {
+            return false;
+        }
+        self.t = (self.t + dt / seconds).min(1.);
+        self.value = if self.t == 1. {
+            target
+        } else {
+            self.from + curve(self.t) * (target - self.from)
+        };
+        true
+    }
+}
+fn cubic(t: f32) -> f32 {
+    if t < 0.5 {
+        4. * t.powi(3)
+    } else {
+        1. - 4. * (1. - t).powi(3)
+    }
+}
+
 pub struct Ui {
     pub model: Model,
-    pub tx: Sender<Action>,
+    pub tx: crate::Actions,
     pub pick_skin: bool,
     pub close: bool,
     pub motion: bool,
@@ -108,9 +177,11 @@ pub struct Ui {
     sent: Option<String>,
     selected: [String; 6],
     expanded: [bool; 3],
-    reveal: [f32; 3],
-    section_fade: [f32; 3],
-    chevrons: [f32; 9],
+    reveal_incoming_pack: bool,
+    repositioned: bool,
+    reveal: [Motion; 4],
+    section_fade: [Motion; 4],
+    chevrons: [Motion; 10],
     transitions: HashMap<String, f32>,
     hover: Key,
     press: Key,
@@ -139,12 +210,13 @@ pub struct Ui {
     toast_start: f32,
     sequence: u64,
     history_width: f32,
+    history_shown: usize,
     history_rows: Vec<(f32, f32)>,
 }
 impl Ui {
-    pub fn new(model: Model, tx: Sender<Action>) -> Self {
+    pub fn new(model: Model, tx: impl Into<crate::Actions>) -> Self {
         let mut ui = Self {
-            tx,
+            tx: tx.into(),
             close: false,
             pick_skin: false,
             editing: model.name.is_empty(),
@@ -157,9 +229,11 @@ impl Ui {
             sent: None,
             selected: Default::default(),
             expanded: [false; 3],
-            reveal: [0.; 3],
-            section_fade: [0.; 3],
-            chevrons: [0.; 9],
+            reveal_incoming_pack: false,
+            repositioned: false,
+            reveal: Default::default(),
+            section_fade: Default::default(),
+            chevrons: Default::default(),
             transitions: HashMap::new(),
             hover: Key::None,
             press: Key::None,
@@ -189,12 +263,20 @@ impl Ui {
             sequence: 0,
             model: Model::default(),
             history_width: 0.,
+            history_shown: 0,
             history_rows: Vec::new(),
         };
         ui.update(model);
         ui
     }
     pub fn update(&mut self, next: Model) {
+        if next.pack_offers_accepted > self.model.pack_offers_accepted {
+            self.deactivate();
+            self.exit_card();
+            self.catalog = false;
+            self.expanded[1] = true;
+            self.reveal_incoming_pack = true;
+        }
         if !self.editing
             || self.pending_name && self.name == next.name
             || self.name.is_empty() && self.model.name.is_empty() && self.focus != Key::Name
@@ -280,12 +362,14 @@ impl Ui {
             .unwrap_or(0)
     }
     pub fn tick(&mut self) -> bool {
-        let now = Instant::now();
+        self.tick_at(Instant::now())
+    }
+    fn tick_at(&mut self, now: Instant) -> bool {
         let dt = (now - self.last).as_secs_f32().min(0.25);
         self.last = now;
         let old = self.time;
         self.time += dt;
-        let mut paint = false;
+        let mut paint = std::mem::take(&mut self.repositioned);
         let advance = |value: &mut f32, goal: bool, duration: f32| {
             let previous = *value;
             let step = if self.motion { dt / duration } else { 1. };
@@ -296,33 +380,31 @@ impl Ui {
             };
             previous != *value
         };
+        let motion_step = if self.motion { dt } else { 1. };
         for (i, amount) in self.chevrons.iter_mut().enumerate() {
             let expanded = if i < 3 {
                 self.expanded[i]
+            } else if i == 9 {
+                self.libraries
             } else {
                 self.popup == Some(i - 3)
             };
-            paint |= advance(amount, expanded, 0.12);
+            paint |= amount.advance(expanded, motion_step, 0.12, |t| 1. - (1. - t).powi(3));
         }
         self.transitions.retain(|path, value| {
             let opening = self.open.contains(path);
             paint |= advance(value, opening, 0.12);
             *value > 0. && *value < 1.
         });
-        for i in 0..3 {
-            paint |= advance(&mut self.section_fade[i], self.expanded[i], 0.16);
-            let target = if self.expanded[i] { 1. } else { 0. };
-            let v = &mut self.reveal[i];
-            if *v != target {
-                *v = if !self.motion {
-                    target
-                } else if target > *v {
-                    (*v + dt / 0.2).min(1.)
-                } else {
-                    (*v - dt / 0.18).max(0.)
-                };
-                paint = true;
-            }
+        for i in 0..4 {
+            let show = if i < 3 {
+                self.expanded[i]
+            } else {
+                self.libraries
+            };
+            paint |= self.section_fade[i].advance(show, motion_step, 0.16, |t| t);
+            paint |=
+                self.reveal[i].advance(show, motion_step, if show { 0.2 } else { 0.18 }, cubic);
         }
         for (i, s) in self.scroll.iter_mut().enumerate() {
             if self.popup.is_none() || i == 4 {
@@ -369,10 +451,13 @@ impl Ui {
             && self.hit.iter().any(|h| h.enabled && h.id == self.hover)
     }
     pub fn hover_link(&self) -> bool {
-        matches!(self.hover, Key::Link(_) | Key::Card(_))
+        matches!(self.hover, Key::Link { .. } | Key::Card(_))
     }
     pub fn catalog_visible(&self) -> bool {
         self.catalog
+    }
+    pub fn list_open(&self) -> bool {
+        self.popup.is_some()
     }
     pub fn deactivate(&mut self) {
         self.popup = None;
@@ -391,17 +476,15 @@ impl Ui {
         }
         if let Key::Bar(i) = self.press {
             let s = &mut self.scroll[i];
-            let ratio = ((y - s.clip.y - self.drag) / (s.clip.h - s.thumb.h).max(1.)).clamp(0., 1.);
+            let ratio =
+                ((y - s.track.y - self.drag) / (s.track.h - s.thumb.h).max(1.)).clamp(0., 1.);
             s.offset = s.max * ratio;
-            s.target = s.offset;
+            s.cancel_motion();
             return true;
         }
         let new = self.find(x, y);
         if new == self.hover {
             return false;
-        }
-        if let Key::Choice(i) = new {
-            self.highlighted = i;
         }
         self.hover = new;
         self.tip_time = self.time + 0.6;
@@ -458,17 +541,27 @@ impl Ui {
         self.scroll[index].wheel(steps, self.motion);
     }
     fn send(&self, action: Action) {
-        let _ = self.tx.send(action);
+        self.tx.send(action);
     }
     fn exit_card(&mut self) {
         if let Some(id) = self.card.take() {
             self.offsets.insert(id, self.scroll[3].offset);
         }
         self.libraries = false;
+        self.reveal[3] = Motion::default();
+        self.section_fade[3] = Motion::default();
+        self.chevrons[9] = Motion::default();
     }
     fn activate(&mut self, key: Key) {
         match key {
-            Key::Play => self.send(Action::Play),
+            Key::Play => {
+                self.set_focus(Key::Play);
+                let editing_name = self.editing;
+                self.name.clone_from(&self.model.name);
+                self.editing = false;
+                self.pending_name = false;
+                self.send(Action::Play { editing_name });
+            }
             Key::Library => {
                 self.catalog = !self.catalog;
                 self.focus = Key::None;
@@ -493,11 +586,11 @@ impl Ui {
             Key::Preset => self.send(Action::ApplyPreset),
             Key::Update => self.send(Action::Update),
             Key::Combo(i) => {
+                if self.popup.take() == Some(i) || self.items(i).is_empty() {
+                    return;
+                }
                 self.popup = Some(i);
-                let parent = &mut self.scroll[0];
-                parent.target = parent.offset;
-                parent.speed = 0.;
-                parent.bounce = 0.;
+                self.scroll[0].cancel_motion();
                 self.highlighted = self.selected_index(i);
                 let y = (self.highlighted as f32 * 36. - 108.).max(0.);
                 self.scroll[4] = Scroll {
@@ -510,10 +603,11 @@ impl Ui {
                 if let Some(i) = self.popup.take() {
                     if let Some(item) = self.items(i).get(j) {
                         let id = item.id.clone();
+                        let changed = self.selected[i] != id;
                         self.selected[i] = id.clone();
-                        if i == 0 {
+                        if changed && i == 0 {
                             self.send(Action::SelectPack(id));
-                        } else if i == 1 {
+                        } else if changed && i == 1 {
                             self.send(Action::SelectWorld(id));
                         }
                     }
@@ -523,7 +617,12 @@ impl Ui {
             Key::Trash(0) => self.send(Action::RemovePack(self.selected[0].clone())),
             Key::Trash(1) => self.send(Action::RemoveWorld(self.selected[1].clone())),
             Key::Trash(_) => self.send(Action::RemovePersonal(self.selected[3].clone())),
-            Key::Section(i) => self.expanded[i] = !self.expanded[i],
+            Key::Section(i) => {
+                self.expanded[i] = !self.expanded[i];
+                if i == 1 {
+                    self.reveal_incoming_pack = false;
+                }
+            }
             Key::Send(0) => self.send(Action::SendWorld {
                 id: self.selected[1].clone(),
                 peer: self.selected[2].clone(),
@@ -556,7 +655,7 @@ impl Ui {
                     self.send(Action::ToggleMembership(id.clone()));
                 }
             }
-            Key::Link(url) => self.send(Action::OpenLink(url)),
+            Key::Link { url, .. } => self.send(Action::OpenLink(url)),
             Key::Node(path) => {
                 let was_expanded = self.open.remove(&path);
                 if self.motion {
@@ -628,23 +727,30 @@ impl Ui {
     pub fn key(&mut self, vk: u32, shift: bool, ctrl: bool, alt: bool) {
         if let Some(i) = self.popup {
             match vk {
-                27 | 115 => self.popup = None,
+                13 | 27 | 115 => self.popup = None,
                 38 | 40 if alt => self.popup = None,
-                38 | 40 => {
+                33..=36 | 38 | 40 => {
                     let n = self.items(i).len();
                     if n > 0 {
-                        self.highlighted = self
-                            .highlighted
-                            .saturating_add_signed(if vk == 38 { -1 } else { 1 })
-                            .min(n - 1);
-                        let s = &mut self.scroll[4];
-                        let y = self.highlighted as f32 * 36.;
-                        s.target = y.min(s.target).max(y + 36. - s.clip.h).max(0.);
-                        s.offset = s.target;
+                        let page = (self.scroll[4].clip.h / 36.).floor().max(1.) as usize;
+                        let next = match vk {
+                            33 => self.highlighted.saturating_sub(page),
+                            34 => (self.highlighted + page).min(n - 1),
+                            35 => n - 1,
+                            36 => 0,
+                            38 => self.highlighted.saturating_sub(1),
+                            _ => (self.highlighted + 1).min(n - 1),
+                        };
+                        if next != self.highlighted {
+                            self.activate(Key::Choice(next));
+                        }
                     }
                 }
-                13 | 32 => self.activate(Key::Choice(self.highlighted)),
+                32 => self.activate(Key::Choice(self.highlighted)),
                 _ => {}
+            }
+            if self.popup.is_none() {
+                self.focus = Key::Combo(i);
             }
             return;
         }

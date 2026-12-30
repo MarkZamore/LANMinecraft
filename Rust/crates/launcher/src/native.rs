@@ -1,4 +1,6 @@
 use anyhow::{Result, ensure};
+#[cfg(all(test, feature = "desktop"))]
+mod instance_test;
 use std::{
     io,
     ptr::null_mut,

@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -101,6 +104,7 @@ struct State {
     limit: usize,
     idle: bool,
     since: Instant,
+    paused: Option<Instant>,
     bytes: u64,
     last: f64,
 }
@@ -148,13 +152,15 @@ impl Limits {
         )
     }
     fn create(network: usize, cpu: usize, disk: usize, adaptive: bool) -> Self {
+        let now = Instant::now();
         Self(Arc::new(Budget {
             adaptive,
             state: Mutex::new(State {
                 active: 0,
                 limit: network,
                 idle: false,
-                since: Instant::now(),
+                since: now,
+                paused: Some(now),
                 bytes: 0,
                 last: 0.,
             }),
@@ -183,15 +189,21 @@ impl Limits {
             .await
             .expect("private pool")
     }
-    pub(crate) async fn network(&self) -> Slot {
+    pub(crate) async fn network<'a>(&self, cancel: &'a AtomicBool) -> Slot<'a> {
         loop {
             let changed = self.0.changed.notified();
             {
                 let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 if s.active < if s.idle { s.limit.min(2) } else { s.limit } {
+                    // Time spent choosing a pack or unpacking between requests
+                    // is not network congestion. Keep partial busy intervals.
+                    if let Some(pause) = s.paused.take() {
+                        s.since += pause.elapsed();
+                    }
                     s.active += 1;
                     return Slot {
                         limits: self.clone(),
+                        cancel,
                         bytes: 0,
                         congested: false,
                     };
@@ -205,22 +217,34 @@ impl Limits {
         if s.idle { s.limit.min(2) } else { s.limit }
     }
 }
-pub(crate) struct Slot {
+pub(crate) struct Slot<'a> {
     pub limits: Limits,
+    cancel: &'a AtomicBool,
     pub bytes: u64,
     pub congested: bool,
 }
-impl Drop for Slot {
+impl Drop for Slot<'_> {
     fn drop(&mut self) {
         let budget = &self.limits.0;
         let mut s = budget.state.lock().unwrap_or_else(|e| e.into_inner());
         s.active -= 1;
-        s.bytes = s.bytes.saturating_add(self.bytes);
         let elapsed = s.since.elapsed();
         if !budget.adaptive {
             drop(s);
             budget.changed.notify_waiters();
             return;
+        }
+        // User intent is not evidence of server congestion. Ignore cancelled
+        // bodies, including a long wait before the first response header.
+        let cancelled = self.cancel.load(Ordering::Acquire);
+        if !cancelled {
+            s.bytes = s.bytes.saturating_add(self.bytes);
+        }
+        if cancelled {
+            if s.active == 0 {
+                s.since = Instant::now();
+                s.bytes = 0;
+            }
         } else if self.congested {
             s.limit = (s.limit / 2).max(2);
             s.since = Instant::now();
@@ -241,6 +265,9 @@ impl Drop for Slot {
             s.since = Instant::now();
             s.bytes = 0;
         }
+        if s.active == 0 {
+            s.paused = Some(Instant::now());
+        }
         drop(s);
         budget.changed.notify_waiters();
     }
@@ -248,6 +275,7 @@ impl Drop for Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static RUNNING: AtomicBool = AtomicBool::new(false);
     #[test]
     fn disk_pool_is_bounded_by_device_cpu_and_memory() {
         let mut c = Capacity {
@@ -278,7 +306,7 @@ mod tests {
     #[tokio::test]
     async fn sequential_budget_stays_sequential() {
         let limits = Limits::fixed(1, 1, 1);
-        let mut one = limits.network().await;
+        let mut one = limits.network(&RUNNING).await;
         one.congested = true;
         limits.set_playing(true);
         assert_eq!(limits.width(), 1);
@@ -287,24 +315,49 @@ mod tests {
         assert_eq!(limits.width(), 1);
     }
     #[tokio::test]
+    async fn idle_time_is_not_a_throughput_sample() {
+        let limits = Limits::new(Capacity {
+            cores: 8,
+            available: 1 << 30,
+        });
+        let mut busy = limits.network(&RUNNING).await;
+        busy.bytes = 1 << 20;
+        limits.0.state.lock().unwrap().since -= Duration::from_secs(1);
+        drop(busy);
+        let before = limits.width();
+        // No requests were issued while the player selected a pack.
+        {
+            let mut state = limits.0.state.lock().unwrap();
+            state.since -= Duration::from_secs(1);
+            *state.paused.as_mut().unwrap() -= Duration::from_secs(1);
+        }
+        let mut next = limits.network(&RUNNING).await;
+        next.bytes = 512;
+        drop(next);
+        assert_eq!(limits.width(), before);
+    }
+    #[tokio::test]
     async fn throttles_new_requests_without_cancelling_live_ones() {
         let limits = Limits::new(Capacity {
             cores: 8,
             available: 1 << 30,
         });
-        let mut slot = limits.network().await;
+        let mut slot = limits.network(&RUNNING).await;
         slot.congested = true;
         drop(slot);
         assert_eq!(limits.width(), 4);
         limits.set_playing(true);
-        let (s, t) = (limits.network().await, limits.network().await);
+        let (s, t) = (
+            limits.network(&RUNNING).await,
+            limits.network(&RUNNING).await,
+        );
         assert!(
-            tokio::time::timeout(Duration::from_millis(10), limits.network())
+            tokio::time::timeout(Duration::from_millis(10), limits.network(&RUNNING))
                 .await
                 .is_err()
         );
         drop(s);
-        let _next = limits.network().await;
+        let _next = limits.network(&RUNNING).await;
         drop(t);
         limits.set_playing(false);
         assert_eq!(limits.width(), 4);

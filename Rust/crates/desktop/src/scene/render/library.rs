@@ -248,7 +248,16 @@ impl Ui {
                 },
                 Center,
             );
-            self.hit(Key::Membership, r, enabled, "");
+            self.hit(
+                Key::Membership,
+                r,
+                enabled,
+                if enabled {
+                    ""
+                } else {
+                    "Дождитесь загрузки настроек, завершения игры, подготовки или передачи мира."
+                },
+            );
         }
         let mut top = start + 256.;
         let desc = c.metrics(&card.description, Paragraph, width).1;
@@ -289,16 +298,19 @@ impl Ui {
             );
         }
         let aux = y + 16.;
+        let node_count = rows.len();
+        let shown = self.reveal[3].value;
         if !card.libraries.is_empty() {
             y = aux + 44.;
-            if self.libraries {
-                y = self.tree(
+            if shown > 0. {
+                let full = self.tree(
                     c,
                     &card.libraries,
                     &mut rows,
                     &format!("{}-lib", card.id),
                     rect(57., y + 9., width - 32., 0.),
                 ) + 16.;
+                y += (full - y) * shown;
             }
         }
         let section = rect(24., top, view.w, y + 17. - top);
@@ -307,7 +319,7 @@ impl Ui {
             let panel = rect(41., aux, width, y - aux);
             c.fill(panel, 8., SURFACE);
             c.outline(panel, 8., BORDER);
-            if self.libraries {
+            if shown > 0. {
                 c.fill(rect(41., aux + 44., width, 1.), 0., 0x1c000000);
             }
         }
@@ -321,6 +333,48 @@ impl Ui {
         for (cy, name) in headings {
             c.text(rect(41., cy, width, 20.), name, Button, TEXT, Left);
         }
+        let library_rows = rows.split_off(node_count);
+        self.tree_rows(c, rows, view);
+        if !library_rows.is_empty() {
+            let viewport = view.clipped(rect(41., aux + 44., width, y - aux - 44.));
+            if viewport.h > 0. {
+                self.clip = viewport;
+                c.push(viewport);
+                c.fade(viewport, self.section_fade[3].value, || {
+                    self.tree_rows(c, library_rows, viewport)
+                });
+                c.pop();
+                self.clip = view;
+            }
+        }
+        if !card.libraries.is_empty() {
+            let area = rect(41., aux, width, 44.);
+            self.chevron(
+                c,
+                rect(area.right() - 38., aux, 34., 44.),
+                self.chevrons[9].value,
+                TEXT,
+            );
+            c.text(
+                area.inset(16., 0.),
+                "Вспомогательные библиотеки",
+                Button,
+                TEXT,
+                Left,
+            );
+            self.hit(Key::Libraries, area, true, "");
+        }
+        c.pop();
+        self.clip = rect(0., 0., w, h);
+        self.track(
+            c,
+            3,
+            view,
+            section.bottom() + 16. - start,
+            rect(w - 20., view.y, 16., view.h),
+        );
+    }
+    fn tree_rows(&mut self, c: &Canvas, rows: Vec<TreeRow<'_>>, view: Rect) {
         for TreeRow {
             r,
             node,
@@ -361,7 +415,7 @@ impl Ui {
                     |x: f32, y: f32| (r.x + 8. + cos * x - sin * y, r.y + 10. + sin * x + cos * y);
                 c.line(point(-6.375, -6.375), point(6.375, 0.), MUTED);
                 c.line(point(6.375, 0.), point(-6.375, 6.375), MUTED);
-                self.hit(Key::Node(path), area, true, "");
+                self.hit(Key::Node(path.clone()), area, true, "");
             }
             let content = rect(
                 r.x + 24.,
@@ -370,19 +424,36 @@ impl Ui {
                 r.h,
             );
             let mut fg = TEXT;
+            let width = c.metrics(&node.name, Body, content.w).0.min(content.w);
+            let bounds = rect(content.x, content.y, width, r.h);
             if let Some(url) = &node.url {
-                let key = Key::Link(url.clone());
+                // A project can publish multiple modules under the same URL.
+                // Focus and release must identify the actual row, not its URL.
+                let key = Key::Link {
+                    path,
+                    name: node.name.clone(),
+                    url: url.clone(),
+                };
                 if self.hover == key || self.focus == key {
                     fg = self.accent;
-                    let end = content.x + c.metrics(&node.name, Body, content.w).0;
+                    let end = content.x + width;
                     c.line(
                         (content.x, content.bottom() - 2.),
                         (end, content.bottom() - 2.),
                         fg,
                     );
                 }
-                let w = c.metrics(&node.name, Body, content.w).0.min(content.w);
-                self.hit(key, rect(content.x, content.y, w, r.h), true, url);
+                self.hit(key, bounds, true, url);
+            } else {
+                self.hit(
+                    Key::ModText {
+                        path,
+                        name: node.name.clone(),
+                    },
+                    bounds,
+                    false,
+                    &node.version,
+                );
             }
             c.text(content, &node.name, Body, fg, Wrap);
             if limit < r.bottom() {
@@ -390,32 +461,6 @@ impl Ui {
                 self.clip = view;
             }
         }
-        if !card.libraries.is_empty() {
-            let area = rect(41., aux, width, 44.);
-            self.chevron(
-                c,
-                rect(area.right() - 36., aux, 36., 44.),
-                if self.libraries { 1. } else { 0. },
-                TEXT,
-            );
-            c.text(
-                area.inset(16., 0.),
-                "Вспомогательные библиотеки",
-                Button,
-                TEXT,
-                Left,
-            );
-            self.hit(Key::Libraries, area, true, "");
-        }
-        c.pop();
-        self.clip = rect(0., 0., w, h);
-        self.track(
-            c,
-            3,
-            view,
-            section.bottom() + 16. - start,
-            rect(w - 20., view.y, 16., view.h),
-        );
     }
     fn tree<'a>(
         &self,

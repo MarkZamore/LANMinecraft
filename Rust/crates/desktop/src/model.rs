@@ -128,6 +128,7 @@ pub struct Model {
     pub can_update: bool,
     pub can_preset: bool,
     pub can_remove_pack: bool,
+    pub selected_pack_installed: bool,
     pub can_change_library: bool,
     pub can_send_world: bool,
     pub can_send_pack: bool,
@@ -135,6 +136,8 @@ pub struct Model {
     pub message: Option<Message>,
     /// Worker increments only after a confirmed Stored response.
     pub reports_delivered: u64,
+    /// Advance only when the user accepts an incoming personal pack.
+    pub pack_offers_accepted: u64,
     pub close: bool,
 }
 
@@ -142,7 +145,9 @@ pub struct Model {
 pub enum Action {
     /// Emitted once, after the first successful Direct2D EndDraw.
     Ready,
-    Play,
+    Play {
+        editing_name: bool,
+    },
     Update,
     SelectPack(String),
     SelectWorld(String),

@@ -2,6 +2,8 @@ use super::*;
 use std::{io::Read, path::PathBuf, sync::mpsc::channel};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
+mod acceptance;
+
 fn model() -> Model {
     let options = |s: &str| {
         vec![
@@ -34,6 +36,66 @@ fn model() -> Model {
     }
 }
 #[test]
+fn play_commits_memory_and_reports_an_empty_nickname_draft() {
+    let (tx, rx) = channel();
+    let mut ui = Ui::new(model(), tx);
+    ui.activate(Key::Save);
+    ui.input("");
+    assert!(ui.name.is_empty());
+    ui.set_focus(Key::Memory);
+    ui.memory = "10".into();
+    ui.activate(Key::Play);
+    assert!(matches!(rx.try_recv(), Ok(Action::SetMemory(10))));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::Play { editing_name: true })
+    ));
+    assert_eq!(ui.name, "MarkZamore");
+    assert!(!ui.editing);
+    ui.activate(Key::Play);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::Play {
+            editing_name: false
+        })
+    ));
+}
+
+#[test]
+fn accepted_pack_reveals_progress_from_library_once() {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+    }
+    {
+        let (canvas, _) = Canvas::offscreen(820, 560, 1., std::path::Path::new("")).unwrap();
+        let mut ui = Ui::new(model(), channel().0);
+        ui.motion = false;
+        ui.activate(Key::Section(0));
+        ui.activate(Key::Library);
+        let accepted = Model {
+            pack_offers_accepted: 1,
+            ..model()
+        };
+        ui.update(accepted.clone());
+        assert!(ui.expanded[1] && !ui.catalog);
+        for _ in 0..2 {
+            assert!(ui.tick());
+            ui.draw(&canvas, 820., 560.);
+            canvas.end().unwrap();
+        }
+        let progress = ui.hit.iter().find(|h| h.id == Key::Send(1)).unwrap();
+        assert!((progress.area.h - 36.).abs() < 0.1);
+        assert!(ui.scroll[0].offset > 0.);
+        ui.activate(Key::Library);
+        ui.update(accepted);
+        assert!(ui.catalog);
+    }
+    unsafe {
+        CoUninitialize();
+    }
+}
+
+#[test]
 fn dropdown_keeps_its_own_viewport_and_confirms_the_stable_id() {
     let (tx, rx) = channel();
     let mut ui = Ui::new(model(), tx);
@@ -44,9 +106,40 @@ fn dropdown_keeps_its_own_viewport_and_confirms_the_stable_id() {
     assert_eq!(ui.scroll[0].target, 0.);
     assert_eq!(ui.scroll[4].target, 36.);
     ui.key(40, false, false, false);
-    ui.key(13, false, false, false);
     assert_eq!(ui.popup, None);
     assert!(matches!(rx.recv().unwrap(),Action::SelectPack(id) if id=="b"));
+}
+#[test]
+fn dropdown_hit_testing_outside_the_client_and_click_away() {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+    }
+    {
+        let (canvas, _) = Canvas::offscreen(260, 82, 1., std::path::Path::new("")).unwrap();
+        let (tx, rx) = channel();
+        let mut ui = Ui::new(model(), tx);
+        let area = rect(16., 505., 260., 82.);
+        for _ in 0..3 {
+            ui.activate(Key::Combo(0));
+            ui.dropdown(&canvas, area);
+            canvas.end().unwrap();
+            ui.mouse(5., 25., true);
+            ui.mouse(5., 25., false);
+            assert!(!ui.list_open());
+            assert!(rx.try_recv().is_err());
+        }
+        ui.activate(Key::Combo(0));
+        ui.dropdown(&canvas, area);
+        canvas.end().unwrap();
+        ui.mouse(35., 566., true);
+        ui.mouse(35., 566., false);
+        assert!(!ui.list_open());
+        assert!(matches!(rx.try_recv(), Ok(Action::SelectPack(id)) if id=="b"));
+        assert!(rx.try_recv().is_err());
+    }
+    unsafe {
+        CoUninitialize();
+    }
 }
 #[test]
 fn draft_survives_updates_and_escape_restores_name() {
@@ -146,6 +239,29 @@ fn first_scroll_reverses_and_stops() {
 }
 
 #[test]
+fn viewport_bounces_only_on_arrival_and_cancels_when_locked() {
+    let mut scroll = Scroll {
+        max: 100.,
+        ..Default::default()
+    };
+    scroll.wheel(-4., true);
+    assert_eq!(scroll.pending, -352.);
+    scroll.advance(0.016);
+    assert!(scroll.offset > 0.);
+    assert_eq!(scroll.bounce, 0.);
+    scroll.advance(0.25);
+    assert!(scroll.bounce < 0.);
+    assert_eq!(scroll.pending, 0.);
+    scroll.wheel(5., false);
+    assert_eq!(scroll.shown(), 0.);
+    scroll.wheel(1., true);
+    assert_eq!(scroll.bounce, 1.5);
+    assert_eq!(scroll.speed, 288.);
+    scroll.cancel_motion();
+    assert!(!scroll.advance(0.016));
+}
+
+#[test]
 fn report_owns_its_scroll_and_respects_utf16_hit_testing() {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
@@ -161,6 +277,8 @@ fn report_owns_its_scroll_and_respects_utf16_hit_testing() {
         ui.draw(&canvas, 900., 940.);
         canvas.end().unwrap();
         let clip = ui.scroll[6].clip;
+        let anchor = ui.composition_anchor().unwrap();
+        assert!(clip.contains(anchor.x, anchor.y));
         let bottom = ui.scroll[6].offset;
         assert!(bottom > 0.);
         ui.wheel(clip.x + 20., clip.y + 12., 1.);
@@ -202,14 +320,14 @@ fn animated_section_draws_reversible_content_without_unlocking_busy_recipient() 
         ui.activate(Key::Section(0));
         ui.last = Instant::now() - std::time::Duration::from_millis(75);
         assert!(ui.tick());
-        let phase = ui.reveal[0];
+        let phase = ui.reveal[0].value;
         assert!(phase > 0. && phase < 1.);
         ui.draw(&canvas, 820., 700.);
         canvas.end().unwrap();
         ui.activate(Key::Section(0));
         ui.last = Instant::now() - std::time::Duration::from_millis(25);
         ui.tick();
-        assert!(ui.reveal[0] < phase);
+        assert!(ui.reveal[0].value > 0. && ui.reveal[0].value < phase);
         ui.motion = false;
         ui.activate(Key::Section(0));
         ui.tick();
@@ -386,6 +504,7 @@ fn dump_png(
 #[ignore = "Renders PNGs into an explicitly named QA run. See tools/RustUiBaseline."]
 fn capture_native() {
     let out = qa_dir("native");
+    catalog::verify_order(out.parent().unwrap());
     let probe = std::env::var_os("LANMINECRAFT_UI_PROBE").is_some();
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
@@ -444,9 +563,8 @@ fn capture_native() {
                     ui.draft="Опишите проблему: что произошло и что должно было произойти.\nТекст сохраняется при сворачивании секции.".into();
                     if mode.starts_with("expanded") {
                         ui.expanded = [true; 3];
-                        ui.reveal = [1.; 3];
-                        ui.section_fade = [1.; 3];
-                        ui.chevrons[..3].fill(1.);
+                        ui.motion = false;
+                        ui.tick();
                     }
                     ui.catalog = matches!(mode, "library" | "pack-detail" | "pack-mods");
                     if mode.starts_with("pack-") {
@@ -463,6 +581,8 @@ fn capture_native() {
                             ui.open.insert(format!("{}-{label}-{i}", card.id));
                         }
                         ui.libraries = module && mode == "pack-mods";
+                        ui.motion = false;
+                        ui.tick();
                     }
                     ui.draw_state(&canvas, width, height, state);
                     canvas.end().unwrap();

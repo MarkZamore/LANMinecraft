@@ -175,20 +175,22 @@ pub(super) struct Previews {
 }
 impl Previews {
     fn prime(&mut self, cards: &[Card]) {
+        let revisions: HashMap<_, _> = cards.iter().map(|c| (c.id.as_str(), &c.preview)).collect();
+        let matches = |id: &String, bytes: &Arc<[u8]>| {
+            revisions
+                .get(id.as_str())
+                .is_some_and(|rev| Arc::ptr_eq(rev, bytes))
+        };
         self.entries.retain(|id, entry| {
-            let current = cards
-                .iter()
-                .any(|c| c.id == *id && Arc::ptr_eq(&c.preview, &entry.bytes));
+            let current = matches(id, &entry.bytes);
             if !current {
                 self.pixels -= entry.pixels;
             }
             current
         });
-        self.outstanding.get_mut().retain(|id, bytes| {
-            cards
-                .iter()
-                .any(|c| c.id == *id && Arc::ptr_eq(bytes, &c.preview))
-        });
+        self.outstanding
+            .get_mut()
+            .retain(|id, bytes| matches(id, bytes));
         if cards.is_empty() {
             self.worker = None;
             return;
@@ -259,6 +261,7 @@ impl Previews {
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.outstanding.get_mut().clear();
+                    self.worker = None;
                     break;
                 }
             };
@@ -321,6 +324,134 @@ impl Canvas {
             self.publish().unwrap();
             assert!(start.elapsed() < Duration::from_secs(10));
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::File, io::Read, path::Path};
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+    fn data() -> Arc<[u8]> {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../Program/LibrarySeed/all-the-mods-10.zip");
+        let mut archive = zip::ZipArchive::new(File::open(src).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        archive
+            .by_name("preview.jpg")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes.into()
+    }
+    fn frame() -> Canvas {
+        Canvas::offscreen(820, 560, 1., Path::new("")).unwrap().0
+    }
+    #[test]
+    fn incremental_revisions_and_target_recreation() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        {
+            let image = data();
+            let mut cards = vec![Card {
+                id: "changing".into(),
+                preview: Arc::from([1u8, 2, 3]),
+                ..Card::default()
+            }];
+            let mut canvas = frame();
+            canvas.prime(&cards);
+            let w = canvas.previews.worker.as_ref().unwrap();
+            assert_ne!(
+                w.thread.as_ref().unwrap().thread().id(),
+                thread::current().id()
+            );
+            cards[0].preview = image.clone();
+            canvas.prime(&cards);
+            canvas.settle();
+            let cache = &canvas.previews.entries["changing"];
+            assert!(cache.bitmap.is_some());
+            assert!(Arc::ptr_eq(&cache.bytes, &image));
+            cards.push(Card {
+                id: "invalid".into(),
+                preview: Arc::from([0u8; 4]),
+                ..Card::default()
+            });
+            canvas.prime(&cards);
+            assert_eq!(canvas.previews.outstanding.borrow().len(), 1);
+            canvas.settle();
+            assert!(canvas.previews.entries["invalid"].bitmap.is_none());
+
+            // A recreated target owns a fresh cache, including for unchanged sources.
+            drop(canvas);
+            let mut canvas = frame();
+            assert!(canvas.previews.entries.is_empty());
+            canvas.prime(&cards);
+            canvas.settle();
+            assert!(canvas.previews.entries["changing"].bitmap.is_some());
+            canvas.prime(&[]);
+            assert!(canvas.previews.worker.is_none());
+            assert_eq!(canvas.previews.pixels, 0);
+            assert!(!canvas.publishing());
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn bounded_publication_and_shutdown_with_full_inbox() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        let image = data();
+        {
+            let cards = (0..25)
+                .map(|id| Card {
+                    id: id.to_string(),
+                    preview: image.clone(),
+                    ..Card::default()
+                })
+                .collect::<Vec<_>>();
+            let mut canvas = frame();
+            canvas.prime(&cards);
+            let mut peak = Duration::ZERO;
+            let mut batches = 0;
+            let start = Instant::now();
+            while canvas.publishing() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                let slice = Instant::now();
+                if canvas.publish().unwrap() {
+                    batches += 1;
+                    peak = peak.max(slice.elapsed());
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            eprintln!(
+                "25 JPEG previews, {batches} publication slices, longest {peak:?}, elapsed {:?}",
+                start.elapsed()
+            );
+            assert!(batches > 1);
+            assert!(canvas.previews.pixels <= MAX_PIXELS);
+            assert!(canvas.previews.entries.values().all(|e| e.bitmap.is_some()));
+            drop(canvas);
+            let mut canvas = frame();
+            canvas.prime(&cards);
+            // Two jobs dequeued without publication leave one completed image
+            // and one being decoded or blocked inside sync_channel::send.
+            let worker = canvas.previews.worker.as_ref().unwrap();
+            let start = Instant::now();
+            while worker.queue.0.lock().unwrap().pending.len() > cards.len() - 2 {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::sleep(Duration::from_millis(1));
+            }
+            drop(canvas);
+        }
+        assert_eq!(Arc::strong_count(&image), 1);
+        unsafe {
+            CoUninitialize();
         }
     }
 }

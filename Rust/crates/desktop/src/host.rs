@@ -17,7 +17,7 @@ use windows::{
         UI::{
             Controls::{MARGINS, WM_MOUSELEAVE},
             HiDpi::*,
-            Input::KeyboardAndMouse::*,
+            Input::{Ime::*, KeyboardAndMouse::*},
             Shell::{Common::COMDLG_FILTERSPEC, *},
             WindowsAndMessaging::*,
         },
@@ -30,9 +30,11 @@ const SECONDARY: PCWSTR = w!("LANMinecraft.Rust.Notification");
 const FINISH: u32 = WM_APP + 13;
 const PICK: u32 = WM_APP + 14;
 mod accessibility;
+mod popup;
 mod secondary;
 use secondary::{Child, Role};
 struct Host {
+    popup: Option<popup::Popup>,
     accessibility: Option<accessibility::Session>,
     ui: Ui,
     rx: Receiver<Model>,
@@ -49,12 +51,32 @@ pub fn run(
     actions: Sender<Action>,
     updates: Receiver<Model>,
 ) -> Result<(), String> {
+    run_with(
+        initial,
+        move |action| {
+            let _ = actions.send(action);
+        },
+        updates,
+    )
+}
+
+/// Deliver actions synchronously on the window thread. The callback should
+/// enqueue work and return promptly, without reentering the window procedure.
+pub fn run_with(
+    initial: Model,
+    actions: impl Fn(Action) + Send + Sync + 'static,
+    updates: Receiver<Model>,
+) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
             .map_err(|err| err.to_string())?;
-        let result = window(initial, actions, updates);
+        let result = window(
+            initial,
+            crate::Actions(std::sync::Arc::new(actions)),
+            updates,
+        );
         CoUninitialize();
         result.map_err(|e| e.to_string())
     }
@@ -82,8 +104,9 @@ fn register(instance: HINSTANCE, main_class: PCWSTR) -> WinResult<()> {
         Ok(())
     }
 }
-fn window(initial: Model, tx: Sender<Action>, rx: Receiver<Model>) -> WinResult<()> {
+fn window(initial: Model, tx: crate::Actions, rx: Receiver<Model>) -> WinResult<()> {
     let host = RefCell::new(Host {
+        popup: None,
         accessibility: None,
         ui: Ui::new(initial, tx),
         rx,
@@ -318,7 +341,12 @@ fn choose_skin(hwnd: HWND) -> WinResult<PathBuf> {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(
-            FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_DONTADDTORECENT | FOS_NOCHANGEDIR,
+            dialog.GetOptions()?
+                | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST
+                | FOS_PATHMUSTEXIST
+                | FOS_DONTADDTORECENT
+                | FOS_NOCHANGEDIR,
         )?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("PNG (*.png)"),
@@ -416,7 +444,7 @@ impl Host {
             self.ui.reset_previews = true;
         }
         if let Some(canvas) = &mut self.canvas {
-            if self.ui.reset_previews {
+            if self.role == Role::Main && self.ui.reset_previews {
                 canvas.prime(&self.ui.model.library);
                 self.ui.reset_previews = false;
             }
@@ -427,12 +455,16 @@ impl Host {
                     .draw_secondary(canvas, w as f32 / scale, h as f32 / scale);
             }
             canvas.end()?;
+            if self.role == Role::Main && self.draw_list(hwnd, scale).is_err() {
+                self.popup = None;
+                self.draw_list(hwnd, scale)?;
+            }
             if let Some(session) = &self.accessibility {
                 session.refresh(&self.ui, scale);
             }
             if !self.ready && self.role == Role::Main {
                 self.ready = true;
-                let _ = self.ui.tx.send(Action::Ready);
+                self.ui.tx.send(Action::Ready);
             }
         }
         Ok(())
@@ -448,6 +480,7 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         if msg == WM_DESTROY {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                host.popup.take();
                 host.accessibility.take();
             }
             if let Ok(host) = (*ptr).try_borrow() {
@@ -465,8 +498,17 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         if msg == PICK {
             let tx = (*ptr).borrow().ui.tx.clone();
-            if let Ok(path) = choose_skin(hwnd) {
-                let _ = tx.send(Action::SelectSkin(path));
+            match choose_skin(hwnd) {
+                Ok(path) => {
+                    tx.send(Action::SelectSkin(path));
+                }
+                Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => {}
+                Err(error) => {
+                    let text =
+                        windows::core::HSTRING::from(format!("Не удалось выбрать скин. {error}"));
+                    let _ =
+                        MessageBoxW(Some(hwnd), &text, w!("LANMinecraft"), MB_OK | MB_ICONERROR);
+                }
             }
             return LRESULT(0);
         }
@@ -517,6 +559,8 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 app.preferences();
             }
             WM_SIZE => {}
+            WM_MOVE if app.ui.list_open() => {}
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN if app.ui.list_open() => app.ui.deactivate(),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
@@ -585,6 +629,11 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 }
             }
             WM_ACTIVATE if w.0 & 0xffff == 0 => app.ui.deactivate(),
+            WM_KILLFOCUS => {
+                app.surrogate = None;
+                drop(app);
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             WM_CANCELMODE | WM_CAPTURECHANGED => app.ui.deactivate(),
             WM_MOUSELEAVE => redraw = app.ui.pointer(-1., -1.),
             WM_MOUSEMOVE => {
@@ -612,8 +661,10 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 app.ui.mouse(x, y, true);
             }
             WM_LBUTTONUP => {
-                let _ = ReleaseCapture();
                 app.ui.mouse(x, y, false);
+                if !app.ui.list_open() && GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
             }
             WM_MOUSEWHEEL => {
                 let mut p = POINT {
@@ -648,12 +699,51 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     _ => app.ui.key(w.0 as u32, held(VK_SHIFT), ctrl, held(VK_MENU)),
                 }
             }
+            WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
+                let caret = app.ui.composition_anchor();
+                drop(app);
+                if let Some(caret) = caret {
+                    let context = ImmGetContext(hwnd);
+                    if !context.0.is_null() {
+                        let x = (caret.x * scale).round() as i32;
+                        let _ = ImmSetCompositionWindow(
+                            context,
+                            &COMPOSITIONFORM {
+                                dwStyle: CFS_POINT,
+                                ptCurrentPos: POINT {
+                                    x,
+                                    y: (caret.y * scale).round() as i32,
+                                },
+                                ..Default::default()
+                            },
+                        );
+                        let _ = ImmSetCandidateWindow(
+                            context,
+                            &CANDIDATEFORM {
+                                dwStyle: CFS_CANDIDATEPOS,
+                                ptCurrentPos: POINT {
+                                    x,
+                                    y: (caret.bottom() * scale).round() as i32,
+                                },
+                                ..Default::default()
+                            },
+                        );
+                        let _ = ImmReleaseContext(hwnd, context);
+                    }
+                }
+                // The default IME window owns composition and emits committed
+                // UTF-16 through WM_IME_CHAR -> WM_CHAR exactly once.
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             WM_CHAR => {
                 let ch = w.0 as u16;
+                let previous = app.surrogate.take();
                 if (0xd800..=0xdbff).contains(&ch) {
                     app.surrogate = Some(ch);
                 } else if ch >= 32 && ch != 127 {
-                    let text = if let Some(hi) = app.surrogate.take() {
+                    let text = if let Some(hi) = previous
+                        && (0xdc00..=0xdfff).contains(&ch)
+                    {
                         String::from_utf16(&[hi, ch])
                     } else {
                         String::from_utf16(&[ch])
@@ -670,7 +760,14 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 return DefWindowProcW(hwnd, msg, w, l);
             }
         }
-        if matches!(msg, WM_MOUSEWHEEL | WM_LBUTTONUP | WM_KEYDOWN) && !app.fast {
+        if !app.ui.list_open() {
+            app.popup.take();
+        }
+        if matches!(
+            msg,
+            WM_MOUSEWHEEL | WM_LBUTTONUP | WM_KEYDOWN | WM_SYSKEYDOWN
+        ) && !app.fast
+        {
             app.ui.step_soon();
             app.fast = true;
             SetTimer(Some(hwnd), 1, 16, None);

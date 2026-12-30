@@ -1,5 +1,21 @@
 # Проверки перед выпуском
 
+## Кандидат на Rust
+
+Профили ниже проверяют эталон и общие контракты. Для кандидата дополнительно из корня проекта подготовить один зарегистрированный стенд по AGENTS.md. Задать `CARGO_TARGET_DIR` внутри его каталога и выполнить из `Rust` следующие команды. CI воспроизводит их в [rust-check.yml](../.github/workflows/rust-check.yml).
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --locked --all-features
+cargo test --locked -p lm-bootstrap --lib
+cargo build --locked -p lm-bootstrap --example update_probe --features self-update
+pwsh -NoProfile -File ./crates/bootstrap/tests/Test-UpdateMigration.ps1 -TaskName rust-migration
+cargo build --locked --release -p lanminecraft --features self-update
+```
+
+Пример с `-TaskName rust-migration` ожидает одноимённый стенд. Перед каждым следующим шагом проверять код возврата. Последняя команда предназначена для проверки PE через [Test-RustRelease.ps1](../tools/Test-RustRelease.ps1) без запуска из target. [Переходы](../Program/Docs/RustMigration/RELEASE.md) с открытием окна проверяются отдельной сборкой без опроса latest. Экспорты PNG, реальные игровые профили и сравнения с 558 требуют специальных входов. Обычный cargo test их не заменяет. Условия и прогоны перечислены в [журнале](../Program/Docs/RustMigration/STATUS.md).
+
 Время игры проверяют `NativePortableHostTests.OuterResourcesAndPacketKeepTheProductIdentityWithoutTheUnusedSdkApphost` и `PackCatalogTests.LibraryFitsRealControlsAndTreeExpansionSurvivesNavigation`. Для замера ожидания и финальной записи при закрытии игры через 25 секунд после контрольной записи используйте `tools/Test-PlaytimeObserver.ps1 -Executable <изолированный EXE в artifacts/agent-runs>`. Для проверки подписей в WPF используйте `MeasureLayout --library-only --playtime`.
 
 Перед отдельным `dotnet test` выполнить также `tools/Prepare-DesktopComponentTests.ps1` в том же процессе PowerShell. Wrapper делает это автоматически. Пакеты .NET/WPF, оформления и Steam проверяются целиком и переиспользуются из одного кеша. Архитектура и native first-start сценарии: [DESKTOP-COMPONENTS.md](../tools/DESKTOP-COMPONENTS.md). `NativePortableHostTests` обслуживает точные пакеты локальным HTTP fixture, проверяет отмену во время загрузки и после ошибки, оба варианта Range, retry/repair, офлайн, concurrency, full ICO, DPI и updater roundtrip. Эти сценарии используют только собственные процессы и не требуют computer-use.

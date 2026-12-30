@@ -16,8 +16,11 @@ impl Controller {
         if self.closing {
             return Ok(());
         }
+        self.refresh_permissions();
         match action {
             Action::Ready => {
+                self.trace.mark("кадр");
+                log(&self.mc, &self.trace.describe());
                 update::confirm(&self.root)?;
                 self.check_updates();
             }
@@ -33,7 +36,7 @@ impl Controller {
                     answer(self, button.filter(|i| *i < p.message.buttons.len()))?;
                 }
             }
-            Action::Play if self.model.can_play => self.play()?,
+            Action::Play { editing_name } if self.model.can_play => self.play(editing_name)?,
             Action::Update if self.install => {
                 self.restart = true;
                 if !self.model.running && !self.model.preparing {
@@ -59,9 +62,7 @@ impl Controller {
                 self.model.memory_gb = gb.clamp(1, self.model.max_memory_gb);
                 self.settings.data["maxMemoryGb"] = self.model.memory_gb.into();
                 self.settings.save()?;
-                self.model.memory_hint = memory::Profile::read(&self.mc, &self.model.selected_pack)
-                    .describe(self.model.memory_gb)
-                    .1;
+                self.model.memory_hint = self.memory_profile.describe(self.model.memory_gb).1;
             }
             Action::SelectSkin(path) if !self.model.running => {
                 ensure!(path.is_absolute(), "Не выбран файл скина");
@@ -70,9 +71,7 @@ impl Controller {
                 } else {
                     lm_steam::inspect_skin(&path)?;
                 }
-                self.settings.data["skinPath"] =
-                    path.to_str().context("Некорректный путь к скину")?.into();
-                self.settings.save()?;
+                self.settings.set_skin_source(&self.mc, &path)?;
                 self.model.skin_hint = skin_hint(&self.game_version).into();
             }
             Action::ApplyPreset if self.model.can_preset && !self.model.preparing => {
@@ -89,6 +88,7 @@ impl Controller {
                     Some(1),
                     move |app, button| {
                         if button == Some(0)
+                            && app.model.can_preset
                             && !app.model.running
                             && !app.model.preparing
                             && app.model.selected_pack == pack
@@ -169,10 +169,10 @@ impl Controller {
             self.notice("Имя не сохранилось", text);
             return Ok(());
         }
-        if name != self.settings.get("playerName") {
-            self.settings.data["previousPlayerName"] = self.settings.get("playerName").into();
-            self.settings.data["playerName"] = name.into();
-            self.settings.save()?;
+        self.commit_name(name)
+    }
+    pub(super) fn commit_name(&mut self, name: &str) -> Result<()> {
+        if self.settings.commit_name(name)? {
             self.model.name = name.to_owned();
             self.publish();
         }

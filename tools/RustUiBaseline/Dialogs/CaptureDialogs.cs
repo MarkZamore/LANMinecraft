@@ -44,6 +44,24 @@ internal static class CaptureDialogs
     private static void Main(string[] args)
     {
         var repo = Path.GetFullPath(args[0]);
+        if (args[1] == "--order")
+        {
+            // Match CatalogPack.BuildTree. Export row numbers, including ties,
+            // without recreating the comparison inside the Rust exporter.
+            var order = new SortedDictionary<string, int[]>(StringComparer.Ordinal);
+            foreach (var path in Directory.EnumerateFiles(Path.Combine(repo, "Program", "LibrarySeed"), "*.zip"))
+            {
+                using var archive = System.IO.Compression.ZipFile.OpenRead(path);
+                using var stream = archive.GetEntry("library.json")!.Open();
+                using var json = JsonDocument.Parse(stream);
+                order[Path.GetFileName(path)] = json.RootElement.GetProperty("mods").EnumerateArray()
+                    .Select((item, row) => (row, name: item.GetProperty("name").GetString()))
+                    .OrderBy(item => item.name, StringComparer.CurrentCultureIgnoreCase)
+                    .Select(item => item.row).ToArray();
+            }
+            Console.WriteLine(JsonSerializer.Serialize(order));
+            return;
+        }
         var output = Path.GetFullPath(args[1]);
         var runs = Path.Combine(repo, "artifacts", "agent-runs");
         var relative = Path.GetRelativePath(runs, output).Split(Path.DirectorySeparatorChar);

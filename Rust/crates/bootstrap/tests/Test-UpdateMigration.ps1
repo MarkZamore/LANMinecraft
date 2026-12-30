@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_-]+$')][string] $TaskName,
     [string] $Release558,
     [string[]] $PackageDirectories,
-    [ValidateSet('Compact','Chain')][string] $Desktop
+    [ValidateSet('Compact','Local','Chain')][string] $Desktop,
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string] $Rebuilt550Sha
 )
 
 $ErrorActionPreference = 'Stop'
@@ -123,7 +124,7 @@ function Set-LegacyFixture([string] $Slot, [string] $Mode) {
     if (Test-Path $ready) { throw "Unexpected state $ready" }
     if (Test-Path $result) { Remove-Item -LiteralPath $result }
     $null = New-Item -ItemType Directory -Path $ready
-    Copy-Item -LiteralPath $Release558 -Destination $launcher
+    Copy-Item -LiteralPath $legacyExecutable -Destination $launcher
     Copy-Item -LiteralPath $probe -Destination "$ready/LANMinecraft.exe"
     $manifest = [ordered]@{
         schemaVersion = 2
@@ -142,12 +143,12 @@ function Set-LegacyFixture([string] $Slot, [string] $Mode) {
 }
 
 function Assert-LegacyHandoff([string] $Expected) {
-    Wait-UpdateCondition { Test-Path $result } 'No restart after 558'
+    Wait-UpdateCondition { Test-Path $result } "No restart after $legacyNumber"
     Wait-UpdateCondition { !(Get-Process -Name LANMinecraft -ErrorAction SilentlyContinue) } 'Launcher still active'
     if ((Get-Content $result -Raw) -ne $Expected -or (Get-Content $timeFile -Raw) -cne $timeData -or
         (Get-UpdateHash $launcher) -ne $probeSha -or (Test-Path $journal) -or (Test-Path "$updates/Ready") -or
         (Test-Path "$updates/LANMinecraft.exe.bak")) { throw 'Unexpected state after replacement' }
-    "PASS 558 $Expected"
+    "PASS $legacyNumber $Expected"
 }
 
 # Run in another process so the original 558 installer can wait for the caller to exit.
@@ -348,26 +349,74 @@ function Test-DesktopHandoff {
         [Threading.Mutex]::TryOpenExisting('Local\LANMinecraft.SingleInstance',[ref]$null)) {
         throw 'Close the other QA session before the desktop migration test'
     }
-    $dir = Join-Path $testRoot 'Игра 558'
+    $dir = Join-Path $testRoot "Игра $legacyNumber"
     $launcher = Join-Path $dir 'LANMinecraft.exe'
     $updates = Join-Path $dir 'Minecraft/Personal/Updates'
     $proofs = @{}
     Initialize-DesktopData
     Initialize-LegacyComponents
-    Copy-Item -LiteralPath "$base/reference/LANMinecraft.exe" -Destination $launcher
+    Copy-Item -LiteralPath $legacyExecutable -Destination $launcher
     if ((Get-UpdateHash $launcher) -ne $legacySha) { throw 'Wrong reference launcher' }
     if ($Desktop -eq 'Compact') {
         Invoke-DesktopReplacement "$base/target/x86_64-pc-windows-msvc/compact/LANMinecraft.exe"
+    } elseif ($Desktop -eq 'Local') {
+        Invoke-DesktopReplacement "$base/target/x86_64-pc-windows-msvc/release/LANMinecraft.exe"
     } else {
         Invoke-DesktopReplacement "$base/qa-A/LANMinecraft.exe"
         Invoke-DesktopReplacement "$base/qa-B/LANMinecraft.exe"
     }
 }
 
-python "$workspace/tools/workspace_storage.py" --check | Out-Null
-if ($LASTEXITCODE) { throw 'Storage check failed' }
+function Test-Direct550Handoff {
+    if ((Get-Process -Name LANMinecraft -ErrorAction SilentlyContinue) -or
+        [Threading.Mutex]::TryOpenExisting('Local\LANMinecraft.SingleInstance',[ref]$null)) {
+        throw 'Use an isolated session without a running launcher'
+    }
+    $dir = Join-Path $testRoot 'Игра 550'
+    $launcher = Join-Path $dir 'LANMinecraft.exe'
+    $updates = Join-Path $dir 'Minecraft/Personal/Updates'
+    $journal = Join-Path $updates 'install-journal.json'
+    $result = Join-Path $dir 'result.txt'
+    $timeFile = Join-Path $dir 'Minecraft/Personal/time.json'
+    Initialize-LegacyComponents
+    $null = New-Item -ItemType Directory -Path $updates
+    [IO.File]::WriteAllText($timeFile,$timeData)
+    Set-LegacyFixture 'Ready' 'legacy-restart'
+    Start-UpdateSubject
+    # The probe's existing acknowledgement is constant across C# versions.
+    Assert-LegacyHandoff 'confirmed-558'
+    'PASS direct 550 -> local manifest 559, SHA, restart, time.json'
+}
+
+function Assert-UpdateBudget {
+    # Another test or Cargo can retire a file during enumeration. Repeat
+    # incomplete scans only. An over-budget scan always fails immediately.
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $report = python "$workspace/tools/workspace_storage.py" --check
+        if ($LASTEXITCODE -eq 0) { return }
+        if ($LASTEXITCODE -ne 2 -or $attempt -eq 3) {
+            throw "Storage check failed ($LASTEXITCODE): $report"
+        }
+        Start-Sleep -Milliseconds 500
+    }
+}
+Assert-UpdateBudget
 Assert-OrdinaryPath $base
 if (!(Test-Path "$base/RUN.json" -PathType Leaf)) { throw 'A QA run with RUN.json is required' }
+$legacyNumber = 558
+$legacyExecutable = "$base/reference/LANMinecraft.exe"
+if ($Release558 -and !$Desktop) { $legacyExecutable = $Release558 }
+if ($Rebuilt550Sha) {
+    if ($Release558) { throw 'Test each old application separately' }
+    $legacyNumber = 550
+    $legacyExecutable = "$base/legacy550/published/LANMinecraft.exe"
+    Assert-OrdinaryPath $legacyExecutable
+    if ((Get-UpdateHash $legacyExecutable) -ne $Rebuilt550Sha -or
+        (Get-Item $legacyExecutable).VersionInfo.ProductVersion -cne '1.0.550+55806b41d5472d6620b7b3449e6a00f7f9e6a47e') {
+        throw 'Require a local publish of the exact release 550 commit'
+    }
+    $legacySha = $Rebuilt550Sha
+}
 $null = New-Item -ItemType Directory -Path $testRoot
 try {
     if ($Desktop) {
@@ -377,12 +426,15 @@ try {
     Assert-OrdinaryPath $probe
     $probeSha = Get-UpdateHash $probe
     "Testing update_probe $probeSha"
+    if ($Rebuilt550Sha) {
+        Test-Direct550Handoff
+        return
+    }
     foreach ($mode in @('install','restart','rollback')) { Test-RustHandoff $mode }
     # Let the short-lived rollback helper release its image mapping.
     Start-Sleep -Milliseconds 500
     if ($Release558) { Test-LegacyHandoff }
 } finally {
     Remove-UpdateSandbox
-    python "$workspace/tools/workspace_storage.py" --check | Out-Null
-    if ($LASTEXITCODE) { throw 'Storage check failed after cleanup' }
+    Assert-UpdateBudget
 }

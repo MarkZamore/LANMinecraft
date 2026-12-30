@@ -1,13 +1,15 @@
 #requires -Version 7.2
-# Read-only unless the hosted main publisher explicitly requests Preserve.
+# Read-only except for Preserve and RecoverOwned in the hosted main publisher.
 [CmdletBinding()]
 param(
-    [ValidateSet('Inspect','Preserve','BeforePublish','AfterPublish')][string] $Mode = 'Inspect',
-    [string] $PreviousIdentity
+    [ValidateSet('Inspect','Preserve','RecoverOwned','BeforePublish','AfterPublish','Archive','ManualCheck','ManualReadback')][string] $Mode = 'Inspect',
+    [string] $PreviousIdentity,
+    [string] $CandidateDirectory
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../scripts/GhRetry.ps1')
+. (Join-Path $PSScriptRoot '../scripts/ReleasePair.ps1')
 $repository = 'MarkZamore/LANMinecraft'
 $archive = 'launcher-558'
 $reference = '372cbd9d089d06115a3a694cadefa9b008fc080b'
@@ -77,7 +79,7 @@ function Assert-Archived558 {
     Assert-LatestTag
 }
 
-if ($Mode -ne 'Inspect') {
+if ($Mode -in 'Preserve','RecoverOwned','BeforePublish','AfterPublish') {
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
         $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
         $env:GITHUB_REPOSITORY -cne $repository -or $env:GITHUB_JOB -cne 'publish' -or
@@ -85,7 +87,8 @@ if ($Mode -ne 'Inspect') {
         $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or [int]$env:RELEASE_NUMBER -le 558) {
         throw 'Only the authorized main release job may run this operation'
     }
-    Assert-MainHead
+    # A moved main must not prevent rollback of our own interrupted upload.
+    if ($Mode -ne 'RecoverOwned') { Assert-MainHead }
 }
 
 $root = Join-Path $workspace 'artifacts/agent-runs'
@@ -101,6 +104,21 @@ try {
         requiredResults = @('Release hashes in job log')
     } | ConvertTo-Json | Set-Content -LiteralPath "$scratch/RUN.json" -Encoding UTF8
     Assert-LatestTag
+    if ($Mode -eq 'RecoverOwned') {
+        $lock = Get-PairAsset (Get-PairRelease $repository) $pairLockName
+        if (!$lock) { return }
+        Assert-Archived558
+        Repair-OwnedReleasePair $repository $env:GITHUB_RUN_ID $env:GITHUB_RUN_ATTEMPT
+        return
+    }
+    if ($Mode -eq 'Archive') {
+        Assert-Archived558
+        return
+    }
+    if ($Mode -eq 'Preserve' -and (Get-PairAsset (Get-PairRelease $repository) $pairLockName)) {
+        Assert-Archived558
+        Repair-PendingReleasePair $repository
+    }
     $initial = Get-ReleaseIdentity 'latest'
     if ($Mode -eq 'BeforePublish' -and $initial -cne $PreviousIdentity) {
         throw 'Latest changed since backup validation'
@@ -126,10 +144,11 @@ try {
         [void](Invoke-CheckedReleaseRequest release create $archive $binary $pointer --repo $repository --target $reference --prerelease --latest=false --title $title --notes $notes)
     }
     Assert-Archived558
-    if ($Mode -eq 'AfterPublish') {
+    if ($Mode -in 'AfterPublish','ManualReadback') {
+        $sourceFolder = if ($Mode -eq 'AfterPublish') { Join-Path $workspace 'artifacts' } else { $CandidateDirectory }
         $expected = @{}
         foreach ($name in 'LANMinecraft.exe','update.json') {
-            $file = Join-Path $workspace "artifacts/$name"
+            $file = Join-Path $sourceFolder $name
             $expected[$name] = @{
                 length = (Get-Item -LiteralPath $file).Length
                 digest = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -141,6 +160,7 @@ try {
     if ($Mode -eq 'Preserve') {
         "latest-identity=$initial" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
     }
+    if ($Mode -eq 'ManualCheck') { return $initial }
     Write-Host "Verified published recovery pair $archive ($reference)"
 } finally {
     # Clean only the two generated file names in fresh per-invocation directories.

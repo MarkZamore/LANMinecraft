@@ -57,6 +57,7 @@ impl Child {
         ui.motion = owner.ui.motion;
         ui.accent = owner.ui.accent;
         let mut state = Host {
+            popup: None,
             accessibility: None,
             ui,
             role,
@@ -259,7 +260,7 @@ impl Host {
         match Child::create(parent, self, msg) {
             Ok(child) => self.children.push(child),
             Err(_) if !toast => {
-                let _ = self.ui.tx.send(Action::Answer {
+                self.ui.tx.send(Action::Answer {
                     sequence,
                     button: None,
                 });

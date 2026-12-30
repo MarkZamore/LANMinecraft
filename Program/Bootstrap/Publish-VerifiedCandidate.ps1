@@ -13,6 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 . (Join-Path $repositoryRoot '.github\scripts\GhRetry.ps1')
+. (Join-Path $repositoryRoot '.github\scripts\ReleasePair.ps1')
 $publisher = Join-Path $repositoryRoot '.github\scripts\Publish-LatestRelease.ps1'
 $commit = $ExpectedCommit.ToLowerInvariant()
 function Assert-PlainAncestors([string]$Path) {
@@ -52,13 +53,22 @@ function Assert-CandidateCiJobs([object[]]$Jobs) {
     if ($Jobs.name -ccontains 'release') {
         throw 'The candidate has an unsupported legacy release job.'
     }
+    $rust = @($Jobs | Where-Object { $_.steps.name -ccontains 'Build and inspect without executing the launcher' })
+    if ($rust.Count -ne 1 -or $rust[0].name -cnotmatch '^rust-check / ') {
+        throw 'Missing or ambiguous Rust workflow'
+    }
     $required = @{
-        verify = @{ 'Run Release tests' = 'success' }
+        $rust[0].name = @{
+            'Lint all targets' = 'success'; 'Test workspace with updater enabled' = 'success'
+            'Test local updater handoff' = 'success'; 'Build and inspect without executing the launcher' = 'success'
+        }
+        verify = @{ 'Run Release tests' = 'success'; 'Test publication recovery without GitHub access' = 'success' }
         build = @{
             'Build portable EXE' = 'success'; 'Create update manifest' = 'success'
             'Verify release contents' = 'success'; 'Upload release assets' = 'success'
         }
         publish = @{
+            'Validate the staged PE and preserve the last managed release' = 'success'
             # The jobs API can report success for a continued scan failure.
             # The workflow's artifact-upload condition checks its original outcome.
             'Scan portable host' = @('success', 'failure'); 'Publish latest release' = 'failure'
@@ -236,8 +246,17 @@ try {
     if ($avProof.Result -ne 'Passed' -or $avProof.After.Sha256 -ne $checked.Manifest.sha256) { throw 'Exact downloaded CI bytes did not pass local antivirus verification.' }
     $proof.Result = 'Passed'; $proof.ExecutableSha256 = $avProof.After.Sha256; $proof.AntivirusEvidence = $avProofs[0]
     if ($Publish) {
-        & $publisher -AssetDirectory $assetRoot -Repository $Repository -CommitSha $commit -ReleaseNumber $ExpectedRelease -AntivirusEvidencePath $avProofs[0] -CiAntivirusEvidencePath $ciScanPath -Publish
+        if ($Repository -cne 'MarkZamore/LANMinecraft') { throw 'Unexpected launcher update channel' }
+        $guard = Join-Path $repositoryRoot '.github\workflows\Protect-Release558.ps1'
+        & (Join-Path $repositoryRoot 'tools\Test-RustRelease.ps1') -ExecutablePath $checked.Executable -CommitSha $commit -ReleaseNumber $ExpectedRelease -ManifestPath (Join-Path $assetRoot 'update.json') -ExpectUpdater
+        if (Get-PairAsset (Get-PairRelease $Repository) $pairLockName) {
+            & $guard -Mode Archive
+            Repair-PendingReleasePair $Repository
+        }
+        $latestIdentity = & $guard -Mode ManualCheck
+        & $publisher -AssetDirectory $assetRoot -Repository $Repository -CommitSha $commit -ReleaseNumber $ExpectedRelease -AntivirusEvidencePath $avProofs[0] -CiAntivirusEvidencePath $ciScanPath -ExpectedLatestIdentity $latestIdentity -Publish
         $proof.Published = $true
+        & $guard -Mode ManualReadback -CandidateDirectory $assetRoot
     }
     else { Write-Host 'Candidate verified; no GitHub release was changed. Explicit -Publish is required for publication.' }
 }

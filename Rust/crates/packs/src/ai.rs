@@ -1,6 +1,8 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use url::Url;
+#[cfg(all(test, reference_qa, ai_cache_qa))]
+mod cache_qa;
 
 const LOCAL: &str = "launcher/local-ai.json";
 const CONTEXT: &str = "launcher/launch-context.json";
@@ -57,6 +59,15 @@ impl Item {
             && self.path.metadata()?.len() == self.size
             && eq(&hash_file(&self.path)?, &self.sha))
     }
+    fn additional_space(&self) -> Result<u64> {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(".part");
+        let partial = PathBuf::from(path);
+        if ordinary(&partial)? && partial.is_file() {
+            return Ok(self.size.saturating_sub(partial.metadata()?.len()));
+        }
+        Ok(self.size)
+    }
 }
 #[derive(Clone, Debug)]
 pub(super) struct Plan {
@@ -106,6 +117,10 @@ fn reference(s: &str, registry: &Url) -> Result<(String, String)> {
     Ok((parts.join("/"), tag.to_owned()))
 }
 impl Plan {
+    pub(crate) fn reserve_memory_mb(&self) -> u32 {
+        // read() validates this field against 512..=131072.
+        self.requirements.reserve_memory_mb as u32
+    }
     pub fn read(
         library: &Library,
         entries: &[PackFile],
@@ -237,7 +252,8 @@ impl Plan {
         tick: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<()> {
         let _lock = Lease::new(&under(&self.cache, "prepare.lock")?)?;
-        free_space(&self.cache, self.pending()?.saturating_add(64 << 20))?;
+        let mut missing = Vec::new();
+        let mut pending = 0u64;
         for item in &self.files {
             check(cancel)?;
             let valid = {
@@ -248,8 +264,18 @@ impl Plan {
             if valid {
                 continue;
             }
+            pending = pending
+                .checked_add(item.additional_space()?)
+                .context("Слишком большая модель")?;
+            missing.push(item);
+        }
+        if !missing.is_empty() {
+            free_space(&self.cache, pending.saturating_add(64 << 20))?;
+        }
+        for item in missing {
+            check(cancel)?;
             fs::create_dir_all(item.path.parent().unwrap())?;
-            http.download(
+            http.download_resumable(
                 &item.url,
                 &item.path,
                 Some(item.size),
@@ -371,7 +397,9 @@ impl PreparedPack {
             plan.verify(&self.pack_dir, &self.instance_dir)?;
             plan.install_runtime(java_home)?;
             fs::create_dir_all(plan.manifest.parent().unwrap())?;
-            write_atomic(&plan.manifest, &plan.bytes)?;
+            if !read(&plan.manifest, 65536).is_ok_and(|bytes| bytes == plan.bytes) {
+                write_atomic(&plan.manifest, &plan.bytes)?;
+            }
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
             let addr = listener.local_addr()?.to_string();
             values.insert("localAi.endpoint", format!("http://{addr}"));

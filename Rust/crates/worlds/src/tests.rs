@@ -2,6 +2,7 @@ use super::*;
 use nbt::{Compound, Nbt, Tag};
 use std::ops::Deref;
 use uuid::Uuid;
+mod model_reset;
 
 pub(crate) struct Sandbox(PathBuf);
 impl Sandbox {
@@ -183,6 +184,82 @@ fn switch_junction_and_adopt_same_names_without_overwrite() {
     saves::prepare(&root, &game, "Other").unwrap();
     assert!(!game.join("saves/Новый мир (1)").exists());
     assert_eq!(list_worlds(&root, None).unwrap().len(), 2)
+}
+
+struct ListingJunction(PathBuf);
+impl ListingJunction {
+    fn new(link: PathBuf, target: &Path) -> Self {
+        saves::create_junction(&link, target).unwrap();
+        Self(link)
+    }
+}
+impl Drop for ListingJunction {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        fs::remove_dir(&self.0).unwrap();
+        #[cfg(not(windows))]
+        fs::remove_file(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn listing_isolates_bad_level_without_weakening_destructive_scans() {
+    let root = Sandbox::new();
+    let c = ctx(1, "1.20.1");
+    let good = world(&root, &c, "Сосед");
+    let before = fs::read(good.join("level.dat")).unwrap();
+    let flat = root.join("Worlds/Старый мир");
+    let broken = root.join("Worlds/Pack/Ошибка");
+    let outside = root.join("Другая папка");
+    for path in [&flat, &outside, &broken] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(flat.join("level.dat"), b"flat").unwrap();
+    fs::write(outside.join("level.dat"), b"outside").unwrap();
+    let _bad = ListingJunction::new(broken.join("level.dat"), &outside);
+    let _alias = ListingJunction::new(root.join("Worlds/Ссылка"), &outside);
+    for context in [None, Some(&c)] {
+        let rows = list_worlds(&root, context).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.path == good));
+        assert!(rows.iter().any(|row| row.path == flat));
+    }
+    assert!(!broken.join(METADATA).exists());
+    assert!(!outside.join(METADATA).exists());
+    // Migration, preparation, removal and transfer still use strict checks.
+    assert!(saves::world(&broken).is_err());
+    assert!(saves::enumerate(&root).is_err());
+    assert!(saves::direct_worlds(&root.join("Worlds/Pack")).is_err());
+    assert!(RemovalPlan::new(&root, None).is_err());
+    assert!(RemovalPlan::new(&root, Some(&broken)).is_err());
+    assert!(prepare_launch(&root, &root.join("game"), &c).is_err());
+    assert_eq!(fs::read(good.join("level.dat")).unwrap(), before);
+    assert_eq!(fs::read(outside.join("level.dat")).unwrap(), b"outside");
+}
+
+#[test]
+fn listing_rejects_a_linked_world_root_and_isolates_a_broken_flat_world() {
+    let root = Sandbox::new();
+    let c = ctx(1, "1.20.1");
+    let outside = root.join("Другая папка");
+    fs::create_dir_all(outside.join("Скрытый мир")).unwrap();
+    fs::write(outside.join("Скрытый мир/level.dat"), b"outside").unwrap();
+    assert!(list_worlds(&root, Some(&c)).unwrap().is_empty());
+    {
+        let _link = ListingJunction::new(root.join("Worlds"), &outside);
+        assert!(list_worlds(&root, Some(&c)).is_err());
+        assert!(!outside.join("Скрытый мир").join(METADATA).exists());
+    }
+    let good = world(&root, &c, "Корректный");
+    let bad = root.join("Worlds/Старый");
+    fs::create_dir_all(bad.join("Вложенная папка")).unwrap();
+    fs::write(bad.join("Вложенная папка/level.dat"), b"not a pack").unwrap();
+    let _level = ListingJunction::new(bad.join("level.dat"), &outside);
+    let rows = list_worlds(&root, Some(&c)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, good);
+    assert!(!bad.join("Вложенная папка").join(METADATA).exists());
+    assert!(saves::enumerate(&root).is_err());
 }
 #[test]
 fn all_formats_change_accounts_and_restore_the_original_character() {

@@ -97,6 +97,7 @@ fn real_uia_client_reads_library_h2_help_offscreen_and_invokes_card() -> WinResu
     cards[23].name = "Последняя сборка".into();
     cards[23].description = "Описание последней сборки".into();
     let host = RefCell::new(Host {
+        popup: None,
         accessibility: None,
         ui: Ui::new(
             Model {

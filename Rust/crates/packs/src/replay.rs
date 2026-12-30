@@ -1,6 +1,7 @@
 //! Local comparison with the published 558 DLL. This module and both
 //! transport hooks are absent from all launcher builds.
 use super::*;
+mod parallel;
 use lm_io::Limits;
 use std::{
     sync::atomic::AtomicU64,
@@ -21,6 +22,24 @@ struct Replies {
     delay: Duration,
 }
 tokio::task_local! {static FIXTURE:Replies;}
+
+pub(super) async fn with_responses<T>(
+    bytes: HashMap<String, Arc<Vec<u8>>>,
+    operation: impl Future<Output = T>,
+) -> (T, u64) {
+    let replies = Replies {
+        bytes,
+        n: 0.into(),
+        total: 0.into(),
+        delay: Duration::ZERO,
+    };
+    FIXTURE
+        .scope(replies, async {
+            let value = operation.await;
+            (value, FIXTURE.with(|r| r.n.load(Ordering::Relaxed)))
+        })
+        .await
+}
 
 pub(super) async fn response(url: &str) -> Result<Option<Arc<Vec<u8>>>> {
     let key = url.split('?').next().unwrap_or(url);

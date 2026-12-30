@@ -12,26 +12,44 @@ fn node(m: &Value) -> ModNode {
 }
 
 fn sort(list: &mut [ModNode]) {
-    // Same locale and case-insensitive order as CatalogPack.BuildTree.
-    use windows_sys::Win32::Globalization::{CompareStringEx, NORM_IGNORECASE};
-    list.sort_by(|a, b| {
-        let left = a.name.encode_utf16().collect::<Vec<_>>();
-        let right = b.name.encode_utf16().collect::<Vec<_>>();
-        unsafe {
-            CompareStringEx(
-                std::ptr::null(),
-                NORM_IGNORECASE,
-                left.as_ptr(),
-                left.len() as i32,
-                right.as_ptr(),
-                right.len() as i32,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-            )
+    list.sort_by(|a, b| lm_packs::compare(&a.name, &b.name));
+}
+
+/// Verify the whole seed, including tied rows and names outside the viewport.
+pub(super) fn verify_order(run: &Path) {
+    let path = run.join("order.json");
+    if !path.is_file() {
+        eprintln!("No order.json from CaptureDialogs, skipping independent ICU check");
+        return;
+    }
+    let expected: std::collections::BTreeMap<String, Vec<usize>> =
+        serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Program/LibrarySeed");
+    let mut verified = 0;
+    let mut archives = 0;
+    for entry in std::fs::read_dir(seed).unwrap() {
+        let file = entry.unwrap().path();
+        if file.extension().is_none_or(|s| s != "zip") {
+            continue;
         }
-        .cmp(&2)
-    });
+        let name = file.file_name().unwrap().to_str().unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&file).unwrap()).unwrap();
+        let json: Value = serde_json::from_reader(zip.by_name("library.json").unwrap()).unwrap();
+        let mods = json["mods"].as_array().unwrap();
+        let mut row_numbers: Vec<usize> = (0..mods.len()).collect();
+        row_numbers.sort_by(|&a, &b| {
+            lm_packs::compare(
+                mods[a]["name"].as_str().unwrap(),
+                mods[b]["name"].as_str().unwrap(),
+            )
+        });
+        assert_eq!(row_numbers, expected[name], "{name}");
+        verified += row_numbers.len();
+        archives += 1;
+    }
+    assert_eq!(archives, expected.len());
+    assert!(verified > 0);
+    eprintln!("Matched .NET CurrentCultureIgnoreCase for {verified} names in {archives} archives");
 }
 fn nodes(mods: &[Value], parent: &Value) -> Vec<ModNode> {
     let mut nodes: Vec<_> = mods

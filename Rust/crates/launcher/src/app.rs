@@ -22,6 +22,8 @@ use tokio::runtime::{Builder, Handle};
 mod actions;
 mod launch;
 mod library;
+#[cfg(test)]
+mod tests;
 
 type Task = Box<dyn FnOnce(&mut Controller) -> Result<()> + Send>;
 type Answer = Box<dyn FnOnce(&mut Controller, Option<usize>) -> Result<()> + Send>;
@@ -69,7 +71,10 @@ pub(crate) struct Controller {
     pub closing: bool,
     pub generation: u64,
     pub startup: bool,
+    pub trace: crate::startup::StartupTrace,
     pub launch_cancel: Arc<AtomicBool>,
+    pub selection_cancel: Arc<AtomicBool>,
+    pub memory_profile: memory::Profile,
     pub install: bool,
     pub target_version: u32,
     pub retry_seconds: u64,
@@ -78,6 +83,7 @@ pub(crate) struct Controller {
     pub preset: bool,
     pub installed: bool,
     pub next_check: Instant,
+    scan_error: Option<String>,
     prompts: std::collections::VecDeque<Prompt>,
     sequence: u64,
 }
@@ -124,17 +130,27 @@ pub(crate) fn log(mc: &Path, text: &str) {
     }
 }
 
-pub fn run(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) -> Result<()> {
+fn load_controller(
+    root: &Path,
+    assets: &Path,
+    background: &Path,
+    running: bool,
+    pending: bool,
+    mut trace: crate::startup::StartupTrace,
+) -> Result<(Controller, mpsc::Receiver<Task>)> {
+    trace.mark("компоненты");
     let mc = safe_join(root, Path::new("Minecraft"))?;
     let personal = safe_join(&mc, Path::new("Personal"))?;
     crate::maintenance::prestart(&mc)?;
-    let mut settings = Settings::open(&mc)?;
-    let mut library = Library::new(root)?.with_assets(&prepared.assets);
+    let (mut settings, recovered) = Settings::startup(&mc)?;
+    trace.mark("настройки");
+    let mut library = Library::new(root)?.with_assets(assets);
     if let Some(catalog) = lm_runtime::cached_steam_catalog(&mc, RELEASE.parse()?) {
         library = library.with_steam_catalog(catalog);
     }
     let catalog = library.cached_catalog()?;
-    if live.is_empty() {
+    trace.mark("каталог из кеша");
+    if !running {
         lm_worlds::recover(&mc)?;
     }
     let mut member = settings.membership()?;
@@ -150,7 +166,7 @@ pub fn run(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) 
     }
     let model = Model {
         release: RELEASE.parse()?,
-        background: prepared.background.clone(),
+        background: background.into(),
         placement: safe_join(&personal, Path::new("window-placement.json"))?,
         name: settings.get("playerName").to_owned(),
         memory_gb: settings.data["maxMemoryGb"].as_u64().unwrap_or(1) as u32,
@@ -160,7 +176,7 @@ pub fn run(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) 
         selected_world: settings.get("selectedWorldRelativePath").into(),
         loading_library: true,
         steam_hint: "Подключение к Steam…".into(),
-        running: !live.is_empty(),
+        running,
         play: Progress {
             caption: "Играть".into(),
             ..Default::default()
@@ -176,18 +192,15 @@ pub fn run(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) 
         },
         ..Default::default()
     };
-    let (actions, events) = mpsc::channel();
-    let (updates, models) = mpsc::channel();
     let (sender, queue) = mpsc::channel::<Task>();
     let tx = Queue(sender);
-    let stop = Arc::<AtomicBool>::default();
     let notices = lm_steam::notices::Notices::new(&mc);
     let mut app = Controller {
         notices,
         http: Http::with_limits(lm_io::Limits::for_path(&mc))?,
         root: root.into(),
         mc,
-        model: model.clone(),
+        model,
         settings,
         library,
         catalog,
@@ -197,9 +210,9 @@ pub fn run(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) 
         network: None,
         peers: vec![],
         service: None,
-        tx: tx.clone(),
+        tx,
         workers: Handle::current(),
-        stop: stop.clone(),
+        stop: Arc::default(),
         hash: String::new(),
         game_version: String::new(),
         transfer: None,
@@ -214,28 +227,51 @@ pub fn run(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) 
         closing: false,
         generation: 0,
         startup: true,
+        trace,
         launch_cancel: Arc::default(),
-        install: false,
+        selection_cancel: Arc::default(),
+        memory_profile: memory::Profile::default(),
+        install: pending,
         target_version: 0,
         retry_seconds: 5,
-        restart: false,
+        restart: pending,
         catalog_ready: false,
         preset: false,
         installed: false,
         next_check: Instant::now(),
+        scan_error: None,
         prompts: Default::default(),
         sequence: 0,
     };
-    let bridge = thread::Builder::new().name("input".into()).spawn(move || {
-        for action in events {
-            let close = matches!(action, Action::Close);
-            tx.post(move |app| app.action(action));
-            if close {
-                return;
-            }
-        }
-        tx.post(|app| app.action(Action::Close));
-    })?;
+    if let Some(name) = recovered {
+        let message = format!(
+            "Файл настроек повреждён. Лаунчер использует начальные настройки. Исходный файл сохранён в Minecraft\\Personal\\Backups\\{name}."
+        );
+        log(&app.mc, &message);
+        app.notice("Восстановление настроек", &message);
+    }
+    Ok((app, queue))
+}
+
+fn run(
+    root: &Path,
+    prepared: Prepared,
+    live: Vec<lm_runtime::GameSession>,
+    pending: bool,
+    trace: crate::startup::StartupTrace,
+) -> Result<()> {
+    let (mut app, queue) = load_controller(
+        root,
+        &prepared.assets,
+        &prepared.background,
+        !live.is_empty(),
+        pending,
+        trace,
+    )?;
+    let (updates, models) = mpsc::channel();
+    let tx = app.tx.clone();
+    let model = app.model.clone();
+    let personal = safe_join(&app.mc, Path::new("Personal"))?;
     let worker = thread::Builder::new()
         .name("launcher".into())
         .spawn(move || -> Result<()> {
@@ -248,6 +284,7 @@ pub fn run(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) 
                 app.model.steam_hint = e.to_string();
                 log(&app.mc, &format!("{e:#}"))
             }
+            app.trace.mark("сервисы");
             if let Err(e) = app.start_library() {
                 app.failure(e)
             }
@@ -261,6 +298,12 @@ pub fn run(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) 
                     let _ = updates.send(app.model.clone());
                     break;
                 }
+                // A stream of download or network messages can prevent a
+                // receive timeout for minutes. Service timers independently.
+                if !app.closing && app.next_check <= Instant::now() {
+                    app.tick();
+                    app.next_check = Instant::now() + Duration::from_secs(2);
+                }
                 if app.changed && (last.elapsed() >= Duration::from_millis(30) || app.model.close) {
                     app.refresh();
                     if updates.send(app.model.clone()).is_err() && !app.closing {
@@ -272,6 +315,8 @@ pub fn run(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) 
                 }
                 let delay = if app.changed {
                     Duration::from_millis(30).saturating_sub(last.elapsed())
+                } else if app.closing {
+                    Duration::from_secs(2)
                 } else {
                     app.next_check.saturating_duration_since(Instant::now())
                 };
@@ -282,14 +327,7 @@ pub fn run(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) 
                         }
                         app.changed = true;
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if app.next_check <= Instant::now() {
-                            app.next_check = Instant::now() + Duration::from_secs(2);
-                            if !app.closing {
-                                app.tick()
-                            }
-                        }
-                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => break,
                 }
             }
@@ -300,15 +338,28 @@ pub fn run(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) 
             drop(prepared);
             Ok(())
         })?;
-    let result = lm_desktop::run(model, actions, models).map_err(anyhow::Error::msg);
-    let _ = bridge.join();
+    let input = tx.clone();
+    let result = lm_desktop::run_with(
+        model,
+        move |action| input.post(move |app| app.action(action)),
+        models,
+    )
+    .map_err(anyhow::Error::msg);
+    // Closing is idempotent. A failed window creation can skip WM_CLOSE.
+    tx.post(|app| app.action(Action::Close));
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("Ошибка рабочего потока"))??;
     result
 }
 
-pub fn desktop(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSession>) -> Result<()> {
+pub fn desktop(
+    root: &Path,
+    prepared: Prepared,
+    live: Vec<lm_runtime::GameSession>,
+    pending: bool,
+    trace: crate::startup::StartupTrace,
+) -> Result<()> {
     let count = std::thread::available_parallelism()
         .map_or(2, usize::from)
         .clamp(2, 4);
@@ -320,7 +371,7 @@ pub fn desktop(root: &Path, prepared: Prepared, live: Vec<lm_runtime::GameSessio
         .enable_all()
         .build()?;
     let _guard = rt.enter();
-    let result = run(root, prepared, live);
+    let result = run(root, prepared, live, pending, trace);
     drop(_guard);
     rt.shutdown_timeout(Duration::from_secs(4));
     result
@@ -332,6 +383,7 @@ impl Controller {
         self.model.close = true;
         self.stop.store(true, Ordering::Release);
         self.launch_cancel.store(true, Ordering::Release);
+        self.selection_cancel.store(true, Ordering::Release);
         if let Some(service) = &self.service {
             service.shutdown();
         }
@@ -402,34 +454,55 @@ impl Controller {
             self.refresh_times();
             self.sync_waypoints()
         }
-        if !self.model.running && !self.model.preparing && !self.sending {
-            let before = self.preset;
-            self.preset_status();
-            self.changed |= before != self.preset;
+        if self.catalog_ready && !self.model.preparing && !self.model.busy && !self.sending {
+            let error = self.refresh_disk().err().map(|e| format!("{e:#}"));
+            if error != self.scan_error {
+                if let Some(e) = &error {
+                    log(&self.mc, &format!("Списки сборок и миров: {e}"));
+                }
+                self.scan_error = error;
+            }
         }
     }
     fn refresh(&mut self) {
-        let valid_name = lm_steam::valid_saved_nickname(&self.nickname());
         let m = &mut self.model;
         m.message = self.prompts.front().map(|prompt| prompt.message.clone());
         if m.message.as_ref().is_some_and(|p| p.toast) {
             self.prompts.pop_front();
         }
+        self.refresh_permissions();
+    }
+    // Model snapshots are rate limited. Commands queued between two frames
+    // must still observe the latest game and transfer state.
+    fn refresh_permissions(&mut self) {
+        let m = &mut self.model;
         let available = !m.busy && !m.preparing && !m.running && !self.sending && !self.closing;
         let online = self.account.is_some() && self.network.is_some();
-        m.can_play =
-            available && online && self.catalog_ready && !m.selected_pack.is_empty() && valid_name;
+        m.can_play = available && online && self.catalog_ready && !m.selected_pack.is_empty();
+        if !m.preparing && !m.running {
+            m.play.caption = if !self.catalog_ready && !m.selected_pack.is_empty() {
+                if self.startup {
+                    "Проверка сборки"
+                } else {
+                    "Сборка недоступна"
+                }
+            } else {
+                "Играть"
+            }
+            .into();
+        }
         m.can_change_library = available && self.catalog_ready;
-        m.can_remove_pack = available && self.installed;
+        m.selected_pack_installed = self.installed;
+        m.can_remove_pack = m.can_change_library && self.installed;
         m.can_send_pack = available && online && !m.personal.is_empty() && !m.peers.is_empty();
         m.can_send_world = available && online && !m.worlds.is_empty() && !m.peers.is_empty();
         m.can_send_report = !self.reporting && online && !m.diagnostic_peers.is_empty();
         m.can_update = self.install && !self.restart;
-        m.can_preset = self.preset && !m.running;
+        m.can_preset = self.preset && available;
     }
     pub fn presence(&self) -> Presence {
         Presence {
-            player_name: self.nickname(),
+            player_name: self.model.name.clone(),
             pack_hash: self.hash.clone(),
             pack_name: self.model.selected_pack.clone(),
             world_id: self.world_status.0.clone(),
@@ -460,7 +533,7 @@ impl Controller {
             pack_hash: self.hash.clone(),
             minecraft_version: self.game_version.clone(),
             steam_id: self.account.as_ref()?.id,
-            identity_name: self.nickname(),
+            identity_name: self.model.name.clone(),
         })
     }
 }

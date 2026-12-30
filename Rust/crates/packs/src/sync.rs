@@ -22,7 +22,7 @@ pub(super) async fn fetch(source: &Source, http: &Http, cancel: &AtomicBool) -> 
 
 // The lease and staging directory outlive every writer. Cancellation is
 // mirrored into running blocking jobs, which are awaited to completion.
-async fn work<T: Send + 'static>(
+pub(super) async fn work<T: Send + 'static>(
     http: &Http,
     cancel: &AtomicBool,
     body: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static,
@@ -377,6 +377,35 @@ impl Job<'_> {
     ) -> Result<(Receipt, Option<String>, Option<ai::Plan>)> {
         let manifest = fetch(self.source, self.http, self.cancel).await?;
         let diff = Diff::compare(root, &manifest, old, self.http, self.cancel).await?;
+        // ComputeDiff just read every listed file, including same-size files
+        // with unchanged mtimes. A verified, unchanged inventory has no write
+        // plan to recheck, no payload to stage and no receipt to replace.
+        if diff.changed.is_empty()
+            && diff.extras.is_empty()
+            && old.has_complete_launcher_paths
+            && old.revision == manifest.revision
+            && old.required_launcher_features == manifest.required_launcher_features
+            && old.retired_files == diff.retired
+            && old.files.len() == manifest.files.len()
+            && old.files.contains_key(DESCRIPTOR)
+            && manifest.files.iter().all(|f| {
+                old.files
+                    .get(&f.path)
+                    .is_some_and(|s| s.size_bytes == f.size_bytes && eq(&f.sha256, &s.sha256))
+            })
+            && !under(root, PENDING)?.try_exists()?
+            && load::<Source>(&under(root, MARKER)?, 65536).is_ok_and(|s| s == *self.source)
+            && ai::Plan::read(library, &manifest.files, root, None)?.is_none()
+        {
+            check(self.cancel)?;
+            instance::ensure_structure(root)?;
+            (self.progress)(Progress {
+                message: "Сборка актуальна".into(),
+                fraction: Some(1.),
+                ..Default::default()
+            });
+            return Ok((old.clone(), None, None));
+        }
         let mut total = 0u64;
         let (small, big): (Vec<_>, Vec<_>) = diff.assets(&manifest).into_iter().partition(|a| {
             a.size_bytes <= LIMIT && a.covers.iter().any(|p| p.starts_with("launcher/"))

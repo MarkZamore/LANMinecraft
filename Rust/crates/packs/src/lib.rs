@@ -50,6 +50,7 @@ pub struct Library {
     steam: Arc<Value>,
     previews: Arc<Mutex<HashMap<String, Option<Preset>>>>,
     hashes: Arc<Mutex<hashes::Memo>>,
+    startup: catalog::launch::Requests,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +86,7 @@ impl Library {
             steam: Arc::new(Value::Null),
             previews: Default::default(),
             hashes: Default::default(),
+            startup: Default::default(),
         })
     }
     pub fn with_assets(mut self, assets: impl AsRef<Path>) -> Self {

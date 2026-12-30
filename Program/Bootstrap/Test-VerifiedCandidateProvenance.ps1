@@ -23,11 +23,12 @@ function New-CiJob([string]$Name, [string]$Conclusion, [string[]]$SuccessfulStep
 }
 
 function New-ParallelJobs {
-    New-CiJob verify success @('Run Release tests')
+    New-CiJob verify success @('Run Release tests', 'Test publication recovery without GitHub access')
     New-CiJob build success @('Build portable EXE', 'Create update manifest', 'Verify release contents', 'Upload release assets')
-    $publish = New-CiJob publish failure @('Scan portable host', 'Prepare exact candidate', 'Upload exact candidate')
+    $publish = New-CiJob publish failure @('Scan portable host', 'Prepare exact candidate', 'Upload exact candidate', 'Validate the staged PE and preserve the last managed release')
     $publish.steps += [pscustomobject]@{ name = 'Publish latest release'; conclusion = 'failure' }
     $publish
+    New-CiJob 'rust-check / windows' success @('Lint all targets', 'Test workspace with updater enabled', 'Test local updater handoff', 'Build and inspect without executing the launcher')
 }
 
 $legacy = New-CiJob release failure @('Test and publish', 'Create update manifest', 'Verify release contents', 'Prepare exact candidate', 'Upload exact candidate')
@@ -48,6 +49,11 @@ $cases = @(
     @{ Name = 'fallback was not produced'; Change = { param($jobs) $jobs[2].steps[2].conclusion = 'skipped'; $jobs } }
     @{ Name = 'legacy workflow layout'; Change = { param($jobs) $legacy } }
     @{ Name = 'mixed workflow layouts'; Change = { param($jobs) $jobs + $legacy } }
+    @{ Name = 'missing Rust workflow'; Change = { param($jobs) $jobs[0..2] } }
+    @{ Name = 'failed Rust tests'; Change = { param($jobs) $jobs[3].steps[1].conclusion = 'failure'; $jobs } }
+    @{ Name = 'duplicate Rust workflow'; Change = { param($jobs) $jobs + $jobs[3] } }
+    @{ Name = 'missing recovery archive'; Change = { param($jobs) $jobs[2].steps[3].conclusion = 'skipped'; $jobs } }
+    @{ Name = 'skipped pair test'; Change = { param($jobs) $jobs[0].steps[1].conclusion = 'skipped'; $jobs } }
 )
 foreach ($case in $cases) {
     $jobs = @(New-ParallelJobs)

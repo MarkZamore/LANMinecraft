@@ -137,6 +137,9 @@ impl Settings {
     pub fn open(mc: &Path) -> Result<Self> {
         let path = safe_join(mc, Path::new("Personal/settings.json"))?;
         let source = read(&path)?;
+        Self::from_bytes(mc, path, source)
+    }
+    fn from_bytes(mc: &Path, path: PathBuf, source: Option<Vec<u8>>) -> Result<Self> {
         let mut data = if let Some(bytes) = source.as_deref() {
             serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
                 .context("Не удалось прочитать settings.json. Исходный файл сохранён.")?
@@ -146,9 +149,96 @@ impl Settings {
         normalize(mc, &mut data)?;
         Ok(Self { path, data, source })
     }
+    /// Recovery is confined to startup. A changed file during the session
+    /// is a conflict, and a newer valid schema must never be downgraded.
+    #[cfg(feature = "desktop")]
+    pub fn startup(mc: &Path) -> Result<(Self, Option<String>)> {
+        let path = safe_join(mc, Path::new("Personal/settings.json"))?;
+        let source = read(&path)?;
+        let Some(bytes) = source.as_deref() else {
+            return Ok((Self::from_bytes(mc, path, source)?, None));
+        };
+        let raw = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        if serde_json::from_slice::<Value>(raw).is_ok() {
+            return Ok((Self::from_bytes(mc, path, source)?, None));
+        }
+        let name = format!(
+            "settings-corrupt-{}-{}.json",
+            chrono::Utc::now().timestamp_micros(),
+            std::process::id()
+        );
+        let backup = safe_join(mc, &Path::new("Personal/Backups").join(&name))?;
+        ensure!(
+            !backup.try_exists()?,
+            "Резервная копия настроек уже существует"
+        );
+        write_atomic(&backup, bytes)?;
+        ensure!(
+            read(&backup)? == source,
+            "Не удалось проверить резервную копию настроек"
+        );
+        let mut defaults = Self::from_bytes(mc, path.clone(), None)?;
+        let replacement = serde_json::to_vec_pretty(&defaults.data)?;
+        ensure!(
+            read(&path)? == source,
+            "Настройки изменились во время восстановления"
+        );
+        write_atomic(&path, &replacement)?;
+        defaults.source = Some(replacement);
+        Ok((defaults, Some(name)))
+    }
     #[cfg(feature = "desktop")]
     pub fn get(&self, name: &str) -> &str {
         string(&self.data, name)
+    }
+    #[cfg(feature = "desktop")]
+    pub fn skin_source(&self, mc: &Path) -> PathBuf {
+        let source = Path::new(self.get("skinPath"));
+        let relative = Path::new(self.get("skinRelativePath"));
+        // Older versions keep the absolute path. Only rebase a file known
+        // to have been selected inside this portable data tree.
+        if !relative.as_os_str().is_empty()
+            && source.is_absolute()
+            && source.ends_with(Path::new("Minecraft").join(relative))
+            && let Ok(path) = safe_join(mc, relative)
+        {
+            return path;
+        }
+        source.into()
+    }
+    #[cfg(feature = "desktop")]
+    pub fn set_skin_source(&mut self, mc: &Path, path: &Path) -> Result<()> {
+        let previous = self.data.clone();
+        self.data["skinPath"] = path.to_str().context("Некорректный путь к скину")?.into();
+        if let Ok(relative) = path.strip_prefix(mc)
+            && safe_join(mc, relative).is_ok()
+        {
+            self.data["skinRelativePath"] = relative.to_string_lossy().into_owned().into();
+        } else if let Some(object) = self.data.as_object_mut() {
+            object.shift_remove("skinRelativePath");
+        }
+        if let Err(error) = self.save() {
+            self.data = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+    #[cfg(feature = "desktop")]
+    pub fn commit_name(&mut self, name: &str) -> Result<bool> {
+        let previous = self.get("playerName");
+        if name == previous {
+            return Ok(false);
+        }
+        let snapshot = self.data.clone();
+        if !previous.is_empty() {
+            self.data["previousPlayerName"] = previous.into();
+        }
+        self.data["playerName"] = name.into();
+        if let Err(e) = self.save() {
+            self.data = snapshot;
+            return Err(e);
+        }
+        Ok(true)
     }
     pub fn save(&mut self) -> Result<()> {
         let previous = read(&self.path)?;
@@ -221,9 +311,26 @@ mod tests {
             .join(format!("settings-{}", std::process::id()));
         let mut s = Settings::open(&dir)?;
         s.save()?;
+        #[cfg(feature = "desktop")]
+        {
+            s.data["previousPlayerName"] = "Older".into();
+            assert!(s.commit_name("FirstSteamName")?);
+            assert_eq!(Settings::open(&dir)?.get("previousPlayerName"), "Older");
+            assert!(!s.commit_name("FirstSteamName")?);
+            assert!(s.commit_name("Second")?);
+            assert_eq!(
+                Settings::open(&dir)?.get("previousPlayerName"),
+                "FirstSteamName"
+            );
+        }
         for sample in [b"broken".as_slice(), br#"{"schemaVersion":13}"#.as_slice()] {
             fs::write(&s.path, sample)?;
             assert!(s.save().is_err());
+            #[cfg(feature = "desktop")]
+            {
+                assert!(s.commit_name("Lost").is_err());
+                assert_eq!(s.get("playerName"), "Second");
+            }
             assert!(Settings::open(&dir).is_err());
             assert_eq!(fs::read(&s.path)?, sample);
         }

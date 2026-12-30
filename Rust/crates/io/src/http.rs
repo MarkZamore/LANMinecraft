@@ -1,4 +1,9 @@
 use crate::{Limits, files::Stage};
+#[cfg(test)]
+#[path = "parallel.rs"]
+mod parallel;
+#[path = "resume.rs"]
+mod resume;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url, redirect::Policy};
 use sha1::Sha1;
@@ -227,12 +232,19 @@ impl Http {
         *guard = Some((Instant::now(), data));
         Ok(id)
     }
-    async fn response(&self, url: Url) -> Result<(Response, Option<Identity>)> {
-        let Some(t) = target(&url) else {
-            return Ok((self.request(url).send().await?, None));
+    async fn response(&self, url: Url, offset: u64) -> Result<(Response, Option<Identity>)> {
+        let request = |url: Url| {
+            let req = self.request(url);
+            if offset == 0 {
+                req
+            } else {
+                req.header(reqwest::header::RANGE, format!("bytes={offset}-"))
+            }
         };
-        if let Ok(Ok(r)) =
-            tokio::time::timeout(Duration::from_secs(8), self.request(url).send()).await
+        let Some(t) = target(&url) else {
+            return Ok((request(url).send().await?, None));
+        };
+        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(8), request(url).send()).await
             && !(r.status().is_server_error()
                 || matches!(r.status().as_u16(), 404 | 410 | 408 | 429))
         {
@@ -244,8 +256,7 @@ impl Http {
             t.api.split_once("/tags/").context("Нет тега")?.0,
             id.id
         ))?;
-        let r = self
-            .request(url)
+        let r = request(url)
             .header("Accept", "application/octet-stream")
             .send()
             .await?;
@@ -296,6 +307,14 @@ impl Http {
     ) -> Result<Vec<u8>> {
         let u = Url::parse(url)?;
         ensure!(https(&u), "Ожидался защищённый источник");
+        self.transfer_from(u, options, cancel).await
+    }
+    async fn transfer_from(
+        &self,
+        u: Url,
+        options: Request<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>> {
         let mut proof = Proof::new(options.hash)?;
         let host = self
             .hosts
@@ -305,10 +324,10 @@ impl Http {
             .or_insert_with(|| Arc::new(Semaphore::new(8)))
             .clone();
         let (_permit, mut slot) = interruptible(cancel, async {
-            Ok((host.acquire().await?, self.limits.network().await))
+            Ok((host.acquire().await?, self.limits.network(cancel).await))
         })
         .await?;
-        let result = interruptible(cancel, self.response(u)).await;
+        let result = interruptible(cancel, self.response(u, 0)).await;
         if result.is_err() {
             slot.congested = true;
         }

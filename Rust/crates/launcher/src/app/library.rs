@@ -128,15 +128,33 @@ impl Controller {
             self.tx.clone(),
             self.mc.clone(),
         );
-        self.workers.spawn(async move{
-            let Ok(path)=safe_join(&mc,Path::new("Launcher/Changelog.md"))else{return};
-            let cached=if path.metadata().is_ok_and(|m|m.len()<=2<<20){fs::read(&path).unwrap_or_default()}else{vec![]};
-            if let Ok(history)=parse_history(&cached){tx.post(move|app|{app.model.changelog=history;Ok(())})}
-            let url=format!("https://raw.githubusercontent.com/MarkZamore/LANMinecraft/main/Program/Changelog.md?fresh={}",chrono::Utc::now().timestamp_micros());
-            if let Ok(Ok(bytes))=tokio::time::timeout(Duration::from_secs(15),http.get(&url,2<<20,&stop)).await
-                && cached!=bytes && let Ok(history)=parse_history(&bytes){
-                let _=write_atomic(&path,&bytes);
-                tx.post(move|app|{app.model.changelog=history;Ok(())})
+        self.workers.spawn(async move {
+            const MAX_HISTORY: u64 = 2 << 20;
+            let Ok(path) = safe_join(&mc, Path::new("Launcher/Changelog.md")) else {
+                return;
+            };
+            let cached = if tokio::fs::metadata(&path).await.is_ok_and(|m|m.len()<=MAX_HISTORY) {
+                tokio::fs::read(&path).await.unwrap_or_default()
+            } else {
+                vec![]
+            };
+            let publish = |history| tx.post(move |app| {
+                app.model.changelog=history;
+                Ok(())
+            });
+            if let Ok(history) = parse_history(&cached) {
+                publish(history);
+            }
+            let stamp=chrono::Utc::now().timestamp_micros();
+            let url=format!("https://raw.githubusercontent.com/MarkZamore/LANMinecraft/main/Program/Changelog.md?fresh={stamp}");
+            let fetch=http.get(&url,2<<20,&stop);
+            if let Ok(Ok(bytes))=tokio::time::timeout(Duration::from_secs(15),fetch).await
+                && !stop.load(Ordering::Acquire)
+                && cached!=bytes
+                && let Ok(history)=parse_history(&bytes)
+            {
+                publish(history);
+                let _ = tokio::task::spawn_blocking(move || write_atomic(&path,&bytes)).await;
             }
         });
     }
@@ -222,6 +240,13 @@ impl Controller {
                 merge_cards(&order, &mut app.model.library, cards);
                 app.model.worlds = world_labels(&app.worlds, &app.model.library);
                 app.model.loading_library = false;
+                log(
+                    &app.mc,
+                    &format!(
+                        "Список сборок готов: {} мс от запуска процесса.",
+                        app.trace.elapsed()
+                    ),
+                );
                 app.refresh_times();
                 Ok(())
             });
@@ -237,8 +262,27 @@ impl Controller {
             self.model.selected_world = self.settings.get("selectedWorldRelativePath").into();
         }
         self.catalog_ready = true;
-        self.reload()?;
+        self.reload_builds()?;
+        self.preset_status();
+        self.refresh_times();
+        if let Err(error) = self.reload_worlds() {
+            self.worlds.clear();
+            self.model.worlds.clear();
+            self.model.selected_world.clear();
+            self.scan_error = Some(format!("{error:#}"));
+            log(
+                &self.mc,
+                &format!("Не удалось прочитать список миров: {error:#}"),
+            );
+        }
         self.startup = false;
+        log(
+            &self.mc,
+            &format!(
+                "Индекс проверен: {} мс от запуска процесса.",
+                self.trace.elapsed()
+            ),
+        );
         self.select_current();
         if !self.model.running {
             let (stop, lib, catalog, mc, tx) = (
@@ -293,48 +337,107 @@ impl Controller {
         }
         Ok(())
     }
+    // This runs on the controller thread, never on the HWND thread. Keep the
+    // current model and open dropdowns intact if the scan finds no changes.
+    pub(super) fn refresh_disk(&mut self) -> Result<()> {
+        if !self.model.running {
+            let previous = (self.model.selected_pack.clone(), self.installed);
+            self.reload_builds()?;
+            if previous.0 != self.model.selected_pack || previous.1 != self.installed {
+                self.changed = true;
+                self.select_current();
+            }
+            let hint = self.model.preset_hint.clone();
+            self.preset_status();
+            self.changed |= hint != self.model.preset_hint;
+        }
+        self.reload_worlds()
+    }
     pub(crate) fn reload(&mut self) -> Result<()> {
+        self.reload_builds()?;
+        self.reload_worlds()?;
+        self.preset_status();
+        self.refresh_times();
+        Ok(())
+    }
+    fn reload_builds(&mut self) -> Result<()> {
         let rows = self.library.builds(&self.catalog, &self.member)?;
         let choice_for = |b: &lm_packs::Build| choice(&b.relative_path, &b.name);
-        self.model.packs = rows.iter().map(choice_for).collect();
-        self.model.personal = rows
+        let packs = rows.iter().map(choice_for).collect::<Vec<_>>();
+        // Hiding removes the Play entry only. 558 still offers a hidden
+        // personal installation for transfer and physical removal.
+        let all;
+        let installed = if self.member.hidden_pack_relative_paths.is_empty() {
+            &rows
+        } else {
+            all = self.library.builds(&self.catalog, &Membership::default())?;
+            &all
+        };
+        let personal = installed
             .iter()
             .filter(|b| b.personal && b.installed)
             .map(choice_for)
-            .collect();
-        let selected = rows
-            .iter()
-            .find(|b| {
-                b.relative_path.to_lowercase() == self.member.client_relative_path.to_lowercase()
-            })
+            .collect::<Vec<_>>();
+        let same = |a: &[Choice], b: &[Choice]| {
+            a.iter()
+                .map(|v| (&v.id, &v.label))
+                .eq(b.iter().map(|v| (&v.id, &v.label)))
+        };
+        if !same(&packs, &self.model.packs) || !same(&personal, &self.model.personal) {
+            self.model.packs = packs;
+            self.model.personal = personal;
+            self.changed = true;
+        }
+        let find = |id: &str| {
+            let key = id.to_lowercase();
+            rows.iter().find(|b| b.relative_path.to_lowercase() == key)
+        };
+        let selected = find(&self.member.client_relative_path)
+            .or_else(|| find(&self.model.selected_pack))
+            .or_else(|| rows.iter().find(|b| b.installed))
             .or_else(|| rows.first());
+        if self.catalog_ready
+            && let Some(b) = selected
+            && self.member.client_relative_path.to_lowercase() != b.relative_path.to_lowercase()
+        {
+            let mut member = self.member.clone();
+            member.client_relative_path.clone_from(&b.relative_path);
+            self.settings.set_membership(&member)?;
+            self.member = member;
+        }
         self.model.selected_pack = selected
             .map(|b| b.relative_path.clone())
             .unwrap_or_default();
         self.installed = selected.is_some_and(|b| b.installed);
-        if self.catalog_ready && self.member.client_relative_path != self.model.selected_pack {
-            self.member
-                .client_relative_path
-                .clone_from(&self.model.selected_pack);
-            self.settings.set_membership(&self.member)?;
+        Ok(())
+    }
+    fn reload_worlds(&mut self) -> Result<()> {
+        let worlds = lm_worlds::list_worlds(&self.mc, self.context().as_ref())?;
+        if worlds != self.worlds {
+            self.worlds = worlds;
+            self.model.worlds = world_labels(&self.worlds, &self.model.library);
+            self.changed = true;
         }
-        self.worlds = lm_worlds::list_worlds(&self.mc, self.context().as_ref())?;
-        self.model.worlds = world_labels(&self.worlds, &self.model.library);
-        if !self
-            .model
-            .worlds
-            .iter()
-            .any(|w| w.id == self.model.selected_world)
+        let ids = &self.model.worlds;
+        let find = |id: &str| {
+            let key = id.to_lowercase();
+            ids.iter().find(|w| w.id.to_lowercase() == key)
+        };
+        let saved = self.settings.get("selectedWorldRelativePath");
+        let selected = find(saved)
+            .or_else(|| find(&self.model.selected_world))
+            .or_else(|| ids.first())
+            .map(|w| w.id.clone())
+            .unwrap_or_default();
+        if self.catalog_ready
+            && !selected.is_empty()
+            && selected.to_lowercase() != saved.to_lowercase()
         {
-            self.model.selected_world = self
-                .model
-                .worlds
-                .first()
-                .map(|w| w.id.clone())
-                .unwrap_or_default();
+            self.settings.data["selectedWorldRelativePath"] = selected.clone().into();
+            self.settings.save()?;
         }
-        self.preset_status();
-        self.refresh_times();
+        self.changed |= self.model.selected_world != selected;
+        self.model.selected_world = selected;
         Ok(())
     }
     pub(crate) fn refresh_times(&mut self) {
@@ -388,6 +491,14 @@ impl Controller {
     }
     pub(crate) fn select_current(&mut self) {
         self.generation += 1;
+        self.selection_cancel.store(true, Ordering::Release);
+        self.selection_cancel = Arc::new(AtomicBool::new(self.closing));
+        if self.closing {
+            return;
+        }
+        self.memory_profile = memory::Profile::default();
+        self.model.memory_hint.clear();
+        self.model.recommended_gb = None;
         self.hash.clear();
         self.game_version.clear();
         self.model.skin_hint = skin_hint("").into();
@@ -401,53 +512,92 @@ impl Controller {
             m.selected_pack.clone(),
             self.generation,
             self.tx.clone(),
-            self.stop.clone(),
+            self.selection_cancel.clone(),
         );
-        let (library, catalog, mc, http) = (
-            self.library.clone(),
-            self.catalog.clone(),
-            self.mc.clone(),
-            self.http.clone(),
-        );
+        let library = self.library.clone();
+        let installed = self.installed;
+        if installed {
+            let (preview, entries, pack, cancel, progress, http, mc) = (
+                library.clone(),
+                self.catalog.clone(),
+                name.clone(),
+                stop.clone(),
+                tx.clone(),
+                self.http.clone(),
+                self.mc.clone(),
+            );
+            let runtime = self.workers.clone();
+            self.workers.spawn_blocking(move || {
+                // A controls preview is only for an existing installation
+                // with a descriptor. Selecting a starred card creates no pack.
+                if safe_join(&mc, Path::new(&format!("Packs/{pack}/portable-pack.json")))
+                    .is_ok_and(|file| file.is_file())
+                    && runtime
+                        .block_on(preview.refresh_preset(&entries, &pack, &http, &cancel))
+                        .is_ok()
+                    && !cancel.load(Ordering::Acquire)
+                {
+                    progress.post(move |app| {
+                        if app.generation == generation {
+                            app.preset_status()
+                        }
+                        Ok(())
+                    });
+                }
+            });
+        } else {
+            // Never advertise the previous selection while waiting for the index.
+            self.publish();
+        }
         let runtime = self.workers.clone();
+        let mc = self.mc.clone();
+        let source = (!installed).then(|| (self.catalog.clone(), self.http.clone()));
         self.workers.spawn_blocking(move || {
-            let local = library.clone();
-            let (copy, s) = (name.clone(), stop.clone());
-            let (profile, hash, game) = {
-                let profile = memory::Profile::read(&mc, &copy);
-                let hash = local.pack_hash(&copy, &s).unwrap_or_default();
-                let game = safe_join(&mc, Path::new(&format!("Packs/{copy}")))
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let mut profile = memory::Profile::for_selection(&mc, &name, installed);
+            let game = if let Some((catalog, http)) = source {
+                runtime
+                    .block_on(library.preview_memory(&catalog, &name, &http, &stop))
+                    .ok()
+                    .flatten()
+                    .map(|preview| profile.apply_preview(preview))
+                    .unwrap_or_default()
+            } else {
+                safe_join(&mc, Path::new(&format!("Packs/{name}")))
                     .ok()
                     .and_then(|root| lm_packs::Descriptor::from_dir(&root).ok())
                     .map(|d| d.minecraft_version)
-                    .unwrap_or_default();
-                (profile, hash, game)
+                    .unwrap_or_default()
             };
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
             tx.post(move |app| {
                 if app.generation == generation {
                     let (recommended, hint) = profile.describe(app.model.memory_gb);
+                    app.memory_profile = profile;
                     app.model.recommended_gb = Some(recommended);
                     app.model.memory_hint = hint;
                     if !app.model.preparing && !app.model.running {
-                        app.hash = hash;
                         app.game_version = game;
                         app.model.skin_hint = skin_hint(&app.game_version).into();
                     }
+                }
+                Ok(())
+            });
+            let hash = library.pack_hash(&name, &stop).unwrap_or_default();
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            tx.post(move |app| {
+                if app.generation == generation && !app.model.preparing && !app.model.running {
+                    app.hash = hash;
                     app.publish();
                 }
                 Ok(())
             });
-            if runtime
-                .block_on(library.refresh_preset(&catalog, &name, &http, &stop))
-                .is_ok()
-            {
-                tx.post(move |app| {
-                    if app.generation == generation {
-                        app.preset_status()
-                    }
-                    Ok(())
-                });
-            }
         });
     }
 }

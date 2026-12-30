@@ -139,6 +139,76 @@ async fn personal_launch_merges_defaults_and_keeps_user_choices() -> Result<()> 
 }
 
 #[test]
+fn compatibility_cache_is_558_generation_two_and_never_authorizes_changed_files() -> Result<()> {
+    let library = Sandbox::new()?;
+    let root = library.pack(PERSONAL)?;
+    put(&root, "mods/Тест.JAR", b"abc")?;
+    put(&root, "config/local/secret", b"one")?;
+    put(&root, "config/normal.lock", b"locked")?;
+    let cancel = AtomicBool::new(false);
+    let path = library.dir("Personal/pack-hashes.json")?;
+    let hash = library.pack_hash(PERSONAL, &cancel)?;
+    let folder_key = PERSONAL.to_lowercase();
+    let file_key = sha("mods/тест.jar".as_bytes());
+    assert_eq!(
+        hash,
+        sha(format!("mods/тест.jar|{}", sha(b"abc")).as_bytes())
+    );
+    let mut cache: Value = load(&path, LIMIT)?;
+    assert_eq!(cache["schemaVersion"], 2);
+    assert_eq!(cache["packs"][&folder_key]["hash"], hash);
+    assert_eq!(
+        cache["packs"][&folder_key]["files"][&file_key]["sha256"],
+        sha(b"abc")
+    );
+    let modified = path.metadata()?.modified()?;
+    put(&root, "config/local/secret", b"two")?;
+    assert_eq!(library.pack_hash(PERSONAL, &cancel)?, hash);
+    assert_eq!(path.metadata()?.modified()?, modified);
+    cache["packs"][&folder_key]["files"][&file_key]["sha256"] = json!(sha(b"lie"));
+    save(&path, &cache)?;
+    assert_eq!(library.pack_hash(PERSONAL, &cancel)?, hash);
+    let jar = root.join("mods/Тест.JAR");
+    let stamp = jar.metadata()?.modified()?;
+    fs::write(&jar, b"def")?;
+    File::options()
+        .write(true)
+        .open(&jar)?
+        .set_modified(stamp)?;
+    let after = library.pack_hash(PERSONAL, &cancel)?;
+    assert_ne!(after, hash);
+    let before = fs::read(&path)?;
+    put(&root, PENDING, b"{}")?;
+    assert!(library.pack_hash(PERSONAL, &cancel).is_err());
+    assert_eq!(fs::read(&path)?, before);
+    fs::remove_file(root.join(PENDING))?;
+    put(&root, RECEIPT, b"{")?;
+    assert!(library.pack_hash(PERSONAL, &cancel).is_err());
+    assert_eq!(fs::read(&path)?, before);
+    fs::remove_file(root.join(RECEIPT))?;
+    let catalog = Catalog::seed()?;
+    let entry = &catalog.packs[0];
+    managed(&library, entry)?;
+    let name = &entry.relative_path;
+    let managed = library.pack_hash(name, &cancel)?;
+    let file = library.pack(name)?.join("mods/main.jar");
+    let stamp = file.metadata()?.modified()?;
+    fs::write(&file, b"BAD")?;
+    File::options()
+        .write(true)
+        .open(&file)?
+        .set_modified(stamp)?;
+    assert_ne!(library.pack_hash(name, &cancel)?, managed);
+    fs::remove_file(file)?;
+    assert!(library.pack_hash(name, &cancel).is_err());
+    library.forget_hashes(std::slice::from_ref(name))?;
+    let final_cache: Value = load(&path, LIMIT)?;
+    assert!(final_cache["packs"].get(name.to_lowercase()).is_none());
+    assert_eq!(final_cache["packs"][&folder_key]["hash"], after);
+    Ok(())
+}
+
+#[test]
 fn conflict_retention_only_prunes_timestamped_backups_of_verified_packs() -> Result<()> {
     let library = Sandbox::new()?;
     let catalog = Catalog::seed()?;
@@ -246,6 +316,51 @@ fn files_owned_by_pack_and_local_edits_are_reconciled() -> Result<()> {
         fs::read(snapshot.join("mods-local/not-active.jar"))?,
         b"unknown mod"
     );
+    Ok(())
+}
+
+#[test]
+fn batch_removal_uses_each_world_once_and_preserves_unrelated_data() -> Result<()> {
+    let library = Sandbox::new()?;
+    let names = [
+        "TerraFirma Rebirth".to_owned(),
+        "TerraFirma Rebirth 2".to_owned(),
+    ];
+    let cancel = AtomicBool::new(false);
+    for name in names.iter().map(String::as_str).chain([PERSONAL]) {
+        put(&library.pack(name)?, DESCRIPTOR, VANILLA)?;
+        library.pack_hash(name, &cancel)?;
+        for folder in [
+            "Personal/Instances",
+            "Launcher/Runtimes",
+            "Launcher/PackRuntimes",
+            "Personal/PackConflicts",
+            "Personal/WaypointConflicts",
+            "Personal/Temp/Java",
+            "Personal/Temp/RuntimeDownloads",
+        ] {
+            put(&library.dir(&format!("{folder}/{name}"))?, "data", b"test")?;
+        }
+    }
+    let world = lm_worlds::for_build(&library.minecraft, &names[0])?;
+    put(&world, "Saved/level.dat", b"saved")?;
+    let personal = lm_worlds::for_build(&library.minecraft, PERSONAL)?;
+    put(&personal, "Saved/level.dat", b"private")?;
+    let plan = RemovalPlan::new(&library, &names, true)?;
+    assert_eq!(plan.worlds(), 1);
+    let lease = library.lease(&names[0])?;
+    assert!(plan.remove(&library).is_err());
+    assert!(world.join("Saved/level.dat").is_file());
+    drop(lease);
+    assert!(plan.remove(&library)?.is_empty());
+    assert_eq!(plan.directories().len(), 16);
+    assert!(plan.directories().iter().all(|p| !p.exists()));
+    assert!(!world.join("Saved/level.dat").exists());
+    assert!(library.pack(PERSONAL)?.is_dir());
+    assert_eq!(fs::read(personal.join("Saved/level.dat"))?, b"private");
+    let cache: Value = load(&library.dir("Personal/pack-hashes.json")?, LIMIT)?;
+    assert_eq!(cache["packs"].as_object().unwrap().len(), 1);
+    assert!(cache["packs"].get(PERSONAL.to_lowercase()).is_some());
     Ok(())
 }
 

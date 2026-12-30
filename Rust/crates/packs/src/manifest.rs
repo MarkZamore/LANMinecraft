@@ -155,6 +155,7 @@ pub(crate) struct Bundle {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Manifest {
     pub schema_version: u32,
+    pub minecraft_version: Option<String>,
     #[serde(default)]
     pub required_launcher_features: Option<Vec<String>>,
     #[serde(default)]

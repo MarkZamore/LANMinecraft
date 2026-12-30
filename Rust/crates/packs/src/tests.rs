@@ -92,6 +92,33 @@ mod reference {
         Catalog::parse(&read(&root.join("catalog.json"), LIMIT)?)
     }
     #[test]
+    fn source_history_survives_seed_cache_replay_without_duplicates() -> Result<()> {
+        let dir = qa()?;
+        let remote = read(&dir.join("catalog.json"), LIMIT)?;
+        let seed = Catalog::seed()?;
+        let current = Catalog::parse(&remote)?;
+        assert_eq!(current.source_history.len(), 2);
+        assert!(
+            current
+                .source_history
+                .iter()
+                .any(|e| e.source.repo == "All-The-Mods-10")
+        );
+        let stable = serde_json::to_vec(&current)?;
+        let mut old = current.clone();
+        for _ in 0..8 {
+            old.source_history.extend(current.source_history.clone());
+        }
+        let mut cache = serde_json::to_vec(&old)?;
+        for _ in 0..20 {
+            let previous = Catalog::decode(&cache, Some(&seed), true)?;
+            let active = Catalog::decode(&remote, Some(&previous), false)?;
+            cache = serde_json::to_vec(&active)?;
+            assert_eq!(cache, stable);
+        }
+        Ok(())
+    }
+    #[test]
     fn pinned_ai_metadata_and_budget() -> Result<()> {
         let dir = qa()?;
         let manifest = Manifest::decode(&read(&dir.join("2.json"), LIMIT)?)?;
@@ -142,6 +169,9 @@ mod reference {
         let dir = qa()?;
         let legacy = Library::new(dir.join("Эталон 558"))?;
         let rows: Vec<Value> = load(&dir.join("sync-baseline.json"), LIMIT)?;
+        let path = legacy.dir("Personal/pack-hashes.json")?;
+        let before = fs::read(&path)?;
+        let modified = path.metadata()?.modified()?;
         for row in rows {
             let path = row["name"].as_str().unwrap();
             let hash = legacy.pack_hash(path, &AtomicBool::new(false))?;
@@ -149,6 +179,12 @@ mod reference {
             let descriptor = Descriptor::from_dir(&legacy.pack(path)?)?;
             assert_eq!(row["descriptor"], descriptor.hash());
         }
+        assert_eq!(
+            before,
+            fs::read(&path)?,
+            "unchanged 558 cache must remain byte identical"
+        );
+        assert_eq!(modified, path.metadata()?.modified()?);
         Ok(())
     }
     #[tokio::test]
@@ -272,11 +308,21 @@ mod reference {
                 b"player bytes"
             );
             drop(repaired);
+            let current = AtomicBool::new(false);
+            let unchanged = |p: Progress| {
+                if p.message == "Сборка актуальна" && p.fraction == Some(1.) {
+                    current.store(true, Ordering::Relaxed);
+                }
+            };
+            let state = under(&root, RECEIPT)?;
+            let timestamp = state.metadata()?.modified()?;
             let again = library
-                .prepare(&catalog, path, &http, &|_| {}, &cancel)
+                .prepare(&catalog, path, &http, &unchanged, &cancel)
                 .await?;
             assert!(again.warning.is_none());
             assert_eq!(row["hash"], again.hash);
+            assert!(current.load(Ordering::Relaxed));
+            assert_eq!(state.metadata()?.modified()?, timestamp);
         }
         Ok(())
     }

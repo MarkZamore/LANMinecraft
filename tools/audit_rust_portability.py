@@ -89,10 +89,11 @@ def classify(root, relative):
 
 class Watch(threading.Thread):
     """One bounded synchronous reader per directory, equivalent to FileSystemWatcher."""
-    def __init__(self, label, root):
+    def __init__(self, label, root, product_only=False):
         super().__init__(daemon=True)
         self.label = label
         self.root = root
+        self.product_only = product_only
         self.counts = Counter()
         self.stopped = threading.Event()
         self.handle = create(str(root), 1, 7, None, 3, 0x02000000, None)
@@ -120,7 +121,8 @@ class Watch(threading.Thread):
             while True:
                 offset, _, length = struct.unpack_from("<III", data, start)
                 name = data[start + 12:start + 12 + length].decode("utf-16le", "replace")
-                category = classify(self.label, name)
+                category = (classify(self.label, name) if not self.product_only
+                            or name.partition("\\")[0].casefold() == "lanminecraft" else None)
                 if category:
                     self.counts[category] += 1
                 events += 1
