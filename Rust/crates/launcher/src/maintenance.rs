@@ -143,7 +143,8 @@ fn remove(mc: &Path, file: &Path, meta: &fs::Metadata) -> Result<()> {
         "Защищённый путь"
     );
     let _guards = parents(mc, file)?;
-    let owned = exclusive(&safe_join(mc, rel)?, meta.is_dir())?;
+    let owned = exclusive(&safe_join(mc, rel)?, meta.is_dir())
+        .with_context(|| rel.display().to_string())?;
     ensure!(
         stamp(&owned.metadata()?) == stamp(meta),
         "Файл изменился после проверки"
@@ -167,7 +168,7 @@ fn current(mc: &Path) -> Result<bool> {
     if !file.try_exists()? {
         return Ok(false);
     }
-    let version = read_json(&mut File::open(file)?, 4096)?;
+    let version = read_json(&mut File::open(file).context(SCHEMA)?, 4096)?;
     ensure!(
         version["schemaVersion"].as_u64() == Some(1),
         "Неизвестная версия структуры данных"
@@ -336,7 +337,9 @@ pub fn prestart(mc: &Path) -> Result<()> {
     }
     // Failed migrations and busy logs must not block a portable launch.
     let _ = rotate(mc);
-    let _ = reconcile(mc);
+    if let Err(e) = reconcile(mc) {
+        crate::app::log(mc, &format!("Подготовка {SCHEMA}: {e:#}"));
+    }
     Ok(())
 }
 
@@ -799,6 +802,32 @@ impl Progress {
     }
 }
 
+/// Count pack checks and service work separately. Reserve 100 for a clean
+/// finish of both passes, including deletion of the recovery checkpoint.
+pub fn cleanup(
+    mc: &Path,
+    library: &lm_packs::Library,
+    catalog: &lm_packs::Catalog,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u8),
+) -> Result<Vec<String>> {
+    let mut last = 0;
+    let mut report = |value| {
+        if value > last {
+            last = value;
+            progress(value);
+        }
+    };
+    let mut warnings = library.maintain_with_progress(catalog, cancel, |p| report(p / 2))?;
+    warnings.extend(maintain_with_progress(mc, cancel, |p| {
+        report(50 + p.min(99) / 2)
+    })?);
+    if warnings.is_empty() {
+        report(100);
+    }
+    Ok(warnings)
+}
+
 #[cfg(test)]
 pub fn maintain(mc: &Path, cancel: &AtomicBool) -> Result<Vec<String>> {
     maintain_with_progress(mc, cancel, |_| {})
@@ -821,7 +850,7 @@ pub fn maintain_with_progress(
         ]);
     }
     let checkpoint = under(mc, CHECKPOINT)?;
-    let mut state = Progress::read(&checkpoint)?;
+    let mut state = Progress::read(&checkpoint).context(CHECKPOINT)?;
     let library = lm_packs::Library::new(mc.parent().context("Нет каталога программы")?)?;
     let catalog = library.cached_catalog()?;
     let mut work = vec![
@@ -861,7 +890,9 @@ pub fn maintain_with_progress(
                 }
             })();
             task.check()?;
-            state.finish(&checkpoint, key, result.is_ok())?;
+            state
+                .finish(&checkpoint, key, result.is_ok())
+                .with_context(|| format!("Запись {CHECKPOINT} после {key}"))?;
             if let Err(e) = result {
                 warnings.push(format!("Обслуживание {key} отложено. {e:#}"));
             }
@@ -870,7 +901,12 @@ pub fn maintain_with_progress(
     }
     if warnings.is_empty() {
         if checkpoint.try_exists()? {
-            remove(mc, &checkpoint, &fs::symlink_metadata(&checkpoint)?)?;
+            remove(
+                mc,
+                &checkpoint,
+                &fs::symlink_metadata(&checkpoint).context(CHECKPOINT)?,
+            )
+            .context(CHECKPOINT)?;
         }
         progress(100);
     }
@@ -1118,6 +1154,51 @@ mod tests {
         let kept = fs::read_to_string(dir.join("logs/e4steam-previous.log")).unwrap();
         assert!(kept.contains("connected") && kept.contains("stack"));
         assert!(!kept.contains("in list") && !kept.contains("ignored"));
+    }
+    #[test]
+    fn both_passes_advance_and_only_success_reaches_100() -> Result<()> {
+        let s = Stand::new();
+        prestart(&s.mc)?;
+        let lib = lm_packs::Library::new(s.mc.parent().unwrap())?;
+        let catalog = lib.cached_catalog()?;
+        let stale = s.put("Launcher/standalone-jvmargs.txt", b"legacy");
+        let lock = File::options().read(true).share_mode(0).open(&stale)?;
+        let mut steps = vec![];
+        let warnings = cleanup(&s.mc, &lib, &catalog, &s.stop, |p| steps.push(p))?;
+        assert!(!warnings.is_empty() && !steps.contains(&100));
+        assert!(stale.exists() && s.mc.join(CHECKPOINT).exists());
+        drop(lock);
+        steps.clear();
+        assert!(cleanup(&s.mc, &lib, &catalog, &s.stop, |p| steps.push(p))?.is_empty());
+        assert!(steps.windows(2).all(|w| w[0] < w[1]));
+        assert!(steps.iter().any(|&p| p > 0 && p < 50));
+        assert!(steps.iter().any(|&p| p > 50 && p < 100));
+        assert_eq!(steps.last(), Some(&100));
+        assert!(!stale.exists() && !s.mc.join(CHECKPOINT).exists());
+        Ok(())
+    }
+    #[test]
+    fn blocked_checkpoint_reports_path_and_retries() -> Result<()> {
+        let s = Stand::new();
+        let launcher = s.mc.join("Launcher");
+        fs::create_dir_all(&launcher)?;
+        let pin = OpenOptions::new()
+            .access_mode(1)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(TEMP_FLAGS)
+            .open(&launcher)?;
+        assert!(mark_current(&s.mc).is_err());
+        drop(pin);
+        mark_current(&s.mc)?;
+        let checkpoint = s.put(CHECKPOINT, b"{}");
+        let lock = File::options().read(true).share_mode(0).open(&checkpoint)?;
+        let err = maintain(&s.mc, &s.stop).unwrap_err();
+        assert!(format!("{err:#}").contains(CHECKPOINT));
+        drop(lock);
+        fs::remove_file(&checkpoint)?;
+        assert!(maintain(&s.mc, &s.stop)?.is_empty());
+        assert!(!checkpoint.exists());
+        Ok(())
     }
     #[test]
     fn unknown_instance_files_and_personal_data_survive() {

@@ -84,6 +84,7 @@ pub(crate) struct Controller {
     pub preset: bool,
     pub installed: bool,
     pub next_check: Instant,
+    hide_maintenance: Option<Instant>,
     scan_error: Option<String>,
     prompts: std::collections::VecDeque<Prompt>,
     sequence: u64,
@@ -246,6 +247,7 @@ fn load_controller(
         preset: false,
         installed: false,
         next_check: Instant::now(),
+        hide_maintenance: None,
         scan_error: None,
         prompts: Default::default(),
         sequence: 0,
@@ -311,6 +313,14 @@ fn run(
                     app.tick();
                     app.next_check = Instant::now() + Duration::from_secs(2);
                 }
+                if app
+                    .hide_maintenance
+                    .is_some_and(|until| Instant::now() >= until)
+                {
+                    app.model.maintenance.clear();
+                    app.hide_maintenance = None;
+                    app.changed = true;
+                }
                 if app.changed && (last.elapsed() >= Duration::from_millis(30) || app.model.close) {
                     app.refresh();
                     if updates.send(app.model.clone()).is_err() && !app.closing {
@@ -327,6 +337,9 @@ fn run(
                 } else {
                     app.next_check.saturating_duration_since(Instant::now())
                 };
+                let delay = app.hide_maintenance.map_or(delay, |until| {
+                    delay.min(until.saturating_duration_since(Instant::now()))
+                });
                 match queue.recv_timeout(delay) {
                     Ok(work) => {
                         if let Err(error) = work(&mut app) {

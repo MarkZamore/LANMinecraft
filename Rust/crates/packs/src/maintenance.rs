@@ -262,6 +262,21 @@ impl Library {
     }
 
     pub fn maintain(&self, catalog: &Catalog, cancel: &AtomicBool) -> Result<Vec<String>> {
+        self.maintain_with_progress(catalog, cancel, |_| {})
+    }
+    pub fn maintain_with_progress(
+        &self,
+        catalog: &Catalog,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(u8),
+    ) -> Result<Vec<String>> {
+        let roots = ["Launcher", "Personal/Temp"];
+        let total = catalog.packs.len() + roots.len();
+        let mut done = 0;
+        let mut advance = || {
+            done += 1;
+            progress((done * 100 / total) as u8);
+        };
         let mut warnings = vec![];
         for entry in &catalog.packs {
             check(cancel)?;
@@ -270,12 +285,14 @@ impl Library {
                 check(cancel)?;
                 warnings.push(format!("{path}: {err:#}"));
             }
+            advance();
         }
-        for root in ["Launcher", "Personal/Temp"] {
+        for root in roots {
             check(cancel)?;
             if let Err(err) = abandoned(&self.dir(root)?, root == "Launcher", cancel) {
-                warnings.push(err.to_string());
+                warnings.push(format!("{root}: {err:#}"));
             }
+            advance();
         }
         check(cancel)?;
         Ok(warnings)

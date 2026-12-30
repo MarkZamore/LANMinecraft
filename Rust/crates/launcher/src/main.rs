@@ -33,6 +33,8 @@ fn spike_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<Vec<
 fn start() -> Result<()> {
     #[cfg(feature = "desktop")]
     let mut trace = startup::StartupTrace::begin();
+    #[cfg(feature = "desktop")]
+    native::prepare_ui_imports()?;
     let exe = env::current_exe()?;
     let root = exe.parent().context("Недоступен каталог лаунчера")?;
     #[cfg(feature = "desktop")]

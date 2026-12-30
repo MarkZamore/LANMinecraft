@@ -67,8 +67,8 @@ try {
     $header = $reader.PEHeaders.PEHeader
     if ($reader.PEHeaders.CoffHeader.Machine -ne 'Amd64' -or $header.Magic -ne 'PE32Plus' -or
         $header.Subsystem -ne 'WindowsGui' -or $header.CorHeaderTableDirectory.Size -or
-        $header.DelayImportTableDirectory.Size -or !$header.ImportTableDirectory.Size) {
-        throw 'Expected x64 native Windows GUI, no CLR header or delayed imports'
+        !$header.ImportTableDirectory.Size) {
+        throw 'Expected x64 native Windows GUI without a CLR header'
     }
     $imports = $reader.GetSectionData($header.ImportTableDirectory.RelativeVirtualAddress).GetReader().ReadBytes($header.ImportTableDirectory.Size)
     $dlls = @(for ($pos = 12; $pos -lt $imports.Length; $pos += 20) {
@@ -83,8 +83,32 @@ try {
         }
         $name
     })
-    foreach ($name in 'kernel32.dll','user32.dll','d2d1.dll','dwrite.dll','winhttp.dll') {
+    foreach ($name in 'kernel32.dll','user32.dll','winhttp.dll') {
         if ($name -notin $dlls) { throw "Missing Windows dependency $name" }
+    }
+    # Only these desktop dependencies may be deferred. A delay descriptor
+    # consists of eight DWORDs, with the name RVA in the second DWORD.
+    $expected = @('d2d1.dll','dwrite.dll','dxgi.dll','uiautomationcore.dll','shell32.dll','dwmapi.dll')
+    $table = $header.DelayImportTableDirectory
+    if ($table.Size -ne 32 * ($expected.Count + 1) -or !$table.RelativeVirtualAddress) {
+        throw 'Unexpected delay import directory'
+    }
+    $bytes = $reader.GetSectionData($table.RelativeVirtualAddress).GetReader().ReadBytes($table.Size)
+    $delayed = @(for ($pos = 0; $pos -lt $bytes.Length - 32; $pos += 32) {
+        $address = [BitConverter]::ToInt32($bytes, $pos + 4)
+        if ([BitConverter]::ToInt32($bytes, $pos) -ne 1 -or $address -le 0) {
+            throw 'Invalid delay import descriptor'
+        }
+        $entry = $reader.GetSectionData($address).GetReader()
+        $name = $entry.ReadUTF8([Math]::Min(260,$entry.RemainingBytes)).Split([char]0)[0].ToLowerInvariant()
+        if ($name -cnotin $expected -or $name -in $dlls -or
+            !(Test-Path -LiteralPath (Join-Path ([Environment]::SystemDirectory) $name) -PathType Leaf)) {
+            throw "Unexpected delay import $name"
+        }
+        $name
+    })
+    if (($bytes[-32..-1] -ne 0) -or (Compare-Object $expected $delayed)) {
+        throw 'Missing or duplicate desktop dependency or invalid terminator'
     }
 
     $resources = $reader.GetSectionData($header.ResourceTableDirectory.RelativeVirtualAddress).GetReader().ReadBytes($header.ResourceTableDirectory.Size)
@@ -141,6 +165,7 @@ try {
         Sha256 = $hash
         SelfUpdate = $ExpectUpdater.IsPresent
         Imports = @($dlls | Sort-Object -Unique)
+        DelayedImports = $delayed
     }
 } finally {
     if ($reader) { $reader.Dispose() }

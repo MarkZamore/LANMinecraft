@@ -2,6 +2,20 @@
 mod release;
 use std::{env, process::Command};
 fn main() {
+    // Keep the observer and updater independent of the desktop DLLs.
+    if env::var_os("CARGO_FEATURE_DESKTOP").is_some() {
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        for dll in [
+            "d2d1",
+            "dwrite",
+            "dxgi",
+            "uiautomationcore",
+            "shell32",
+            "dwmapi",
+        ] {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
+        }
+    }
     let icon = "../../../Program/Assets/icon.ico";
     let manifest = "../../../Program/app.manifest";
     for path in [icon, manifest, "../../../.git/HEAD"] {

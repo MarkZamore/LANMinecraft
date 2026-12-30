@@ -209,7 +209,27 @@ impl Dir {
     }
 
     pub fn directory(self: &Arc<Self>, name: &str, mode: u32) -> Result<Option<Arc<Self>>> {
-        let Some(file) = self.relative(name, FILE_LIST_DIRECTORY, self.sharing, mode, true)? else {
+        self.directory_with_sharing(name, mode, self.sharing)
+    }
+
+    // Atomic replacement of siblings of Bootstrap needs FILE_ADD_FILE on
+    // Launcher. Keep denying delete/rename and retain strict child sharing.
+    pub fn launcher_directory(self: &Arc<Self>) -> Result<Arc<Self>> {
+        self.directory_with_sharing(
+            "Launcher",
+            nt::FILE_OPEN_IF,
+            self.sharing | FILE_SHARE_WRITE,
+        )?
+        .context("Не создан каталог Launcher")
+    }
+
+    fn directory_with_sharing(
+        self: &Arc<Self>,
+        name: &str,
+        mode: u32,
+        sharing: u32,
+    ) -> Result<Option<Arc<Self>>> {
+        let Some(file) = self.relative(name, FILE_LIST_DIRECTORY, sharing, mode, true)? else {
             return Ok(None);
         };
         let path = final_path(&file)?;

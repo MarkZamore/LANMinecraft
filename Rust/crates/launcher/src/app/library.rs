@@ -298,34 +298,39 @@ impl Controller {
                 self.mc.clone(),
                 self.tx.clone(),
             );
+            self.hide_maintenance = None;
             self.model.maintenance = "0%".into();
             self.tasks += 1;
             self.workers.spawn_blocking(move || {
-                match lib.maintain(&catalog, &stop) {
-                    Ok(warnings) => {
-                        for line in warnings {
-                            log(&mc, &line)
-                        }
-                    }
-                    Err(e) => log(&mc, &format!("Обслуживание: {e:#}")),
-                }
-                let status = tx.clone();
-                match crate::maintenance::maintain_with_progress(&mc, &stop, move |percent| {
-                    status.post(move |app| {
+                let result = crate::maintenance::cleanup(&mc, &lib, &catalog, &stop, |percent| {
+                    tx.post(move |app| {
                         app.model.maintenance = format!("{percent}%");
                         Ok(())
                     });
-                }) {
-                    Ok(warnings) => {
-                        for warning in warnings {
-                            log(&mc, &warning)
-                        }
+                });
+                let complete = match result {
+                    Ok(warnings) if warnings.is_empty() => {
+                        log(&mc, "Уборка завершена: 100%.");
+                        true
                     }
-                    Err(e) => log(&mc, &format!("Обслуживание: {e:#}")),
-                }
-                tx.post(|app| {
+                    Ok(warnings) => {
+                        for line in warnings {
+                            log(&mc, &format!("Уборка не завершена: {line}"));
+                        }
+                        false
+                    }
+                    Err(e) => {
+                        log(&mc, &format!("Уборка не завершена: {e:#}"));
+                        false
+                    }
+                };
+                tx.post(move |app| {
                     app.tasks -= 1;
-                    app.model.maintenance.clear();
+                    if complete {
+                        app.hide_maintenance = Some(Instant::now() + Duration::from_millis(500));
+                    } else {
+                        app.model.maintenance.clear();
+                    }
                     Ok(())
                 });
             });

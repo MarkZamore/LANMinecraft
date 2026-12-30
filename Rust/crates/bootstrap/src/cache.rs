@@ -51,7 +51,7 @@ pub(super) fn cancel_partial(root: &Path, stage: &str) -> Result<()> {
     ))?;
     if let Some(_guard) = mutex.lock(0)? {
         root.child("Minecraft")?
-            .child("Launcher")?
+            .launcher_directory()?
             .child("Bootstrap")?
             .child(kind)?
             .remove(&format!("{}.part", pin.sha256))?;
@@ -93,7 +93,7 @@ fn prepare_with(root: &Path, progress: &mut Notify<'_>, fetch: &mut Fetch<'_>) -
     let root = Dir::root(root)?;
     let bootstrap = root
         .child("Minecraft")?
-        .child("Launcher")?
+        .launcher_directory()?
         .child("Bootstrap")?;
     let pins: [Pin; 2] = serde_json::from_slice(PINS)?;
     for pin in &pins {
@@ -313,6 +313,25 @@ fn acquire(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "self-update")]
+    #[test]
+    fn pinned_bootstrap_allows_launcher_checkpoints_only_outside_resources() -> Result<()> {
+        use std::fs;
+        let root = crate::playtime::fixture::Fixture::new();
+        let launcher = Dir::root(&root.0)?
+            .child("Minecraft")?
+            .launcher_directory()?;
+        let resources = launcher.child("Bootstrap")?;
+        let path = launcher.path.join(".launcher-maintenance.utc");
+        lm_io::write_atomic(&path, b"one")?;
+        lm_io::write_atomic(&path, b"two")?;
+        assert_eq!(fs::read(&path)?, b"two");
+        fs::remove_file(path)?;
+        assert!(fs::rename(&launcher.path, root.0.join("moved")).is_err());
+        assert!(lm_io::write_atomic(&resources.path.join("unexpected"), b"x").is_err());
+        Ok(())
+    }
 
     #[test]
     fn production_pins_are_ordered_and_need_no_managed_runtime() -> Result<()> {

@@ -22,6 +22,50 @@ pub fn error(text: &str) {
     message(text, MB_OK | MB_ICONERROR);
 }
 
+/// Resolve the delayed imports from System32 before starting any UI code.
+/// Keep the loader references for the lifetime of this process.
+#[cfg(feature = "desktop")]
+pub fn prepare_ui_imports() -> Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    let imports: &[(&str, &[&std::ffi::CStr])] = &[
+        ("d2d1.dll", &[c"D2D1CreateFactory"]),
+        ("dwrite.dll", &[c"DWriteCreateFactory"]),
+        ("dxgi.dll", &[c"CreateDXGIFactory1"]),
+        ("shell32.dll", &[c"ShellExecuteW"]),
+        (
+            "dwmapi.dll",
+            &[c"DwmSetWindowAttribute", c"DwmExtendFrameIntoClientArea"],
+        ),
+        (
+            "uiautomationcore.dll",
+            &[
+                c"UiaClientsAreListening",
+                c"UiaRaiseAutomationEvent",
+                c"UiaHostProviderFromHwnd",
+                c"UiaDisconnectProvider",
+                c"UiaReturnRawElementProvider",
+                c"UiaRaiseStructureChangedEvent",
+            ],
+        ),
+    ];
+    for &(dll, functions) in imports {
+        // SAFETY: only fixed system names, terminated strings, no unloaded handles.
+        let module =
+            unsafe { LoadLibraryExW(wide(dll).as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        ensure!(!module.is_null(), "{dll}: {}", io::Error::last_os_error());
+        for function in functions {
+            // SAFETY: the module is retained and function is a static C string.
+            ensure!(
+                unsafe { GetProcAddress(module, function.as_ptr().cast()) }.is_some(),
+                "{dll}: {function:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 struct Handle(HANDLE);
 impl Handle {
     fn new(raw: HANDLE) -> Result<Self> {
