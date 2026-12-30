@@ -198,6 +198,9 @@ impl Controller {
                 };
                 let mut card = loaded?;
                 let existing = &mut Arc::make_mut(&mut app.model.library)[pos];
+                if card.preview == existing.preview {
+                    card.preview = preview;
+                }
                 card.group.clone_from(&existing.group);
                 card.added = existing.added;
                 card.playtime.clone_from(&existing.playtime);

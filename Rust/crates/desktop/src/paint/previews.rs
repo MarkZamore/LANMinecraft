@@ -20,7 +20,7 @@ use windows::Win32::{
 const MAX_PIXELS: u64 = 16_777_216;
 const SLICE: Duration = Duration::from_millis(4);
 
-struct Pixels {
+pub(super) struct Pixels {
     data: Vec<u8>,
     width: u32,
     height: u32,
@@ -59,8 +59,25 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8]) -> Result<Pixels> {
         })
     }
 }
+pub(super) fn background(path: &Path) -> Option<Pixels> {
+    let bytes = std::fs::read(path).ok()?;
+    // SAFETY: this short-lived worker owns the apartment. Only pixel bytes
+    // leave it, after the decoder and WIC factory have been released.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+        let result = CoCreateInstance::<_, IWICImagingFactory>(
+            &CLSID_WICImagingFactory,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .and_then(|factory| decode(&factory, &bytes))
+        .ok();
+        CoUninitialize();
+        result
+    }
+}
 impl Pixels {
-    fn upload(&self, target: &ID2D1RenderTarget) -> Result<ID2D1Bitmap> {
+    pub(super) fn upload(&self, target: &ID2D1RenderTarget) -> Result<ID2D1Bitmap> {
         unsafe {
             target.CreateBitmap(
                 D2D_SIZE_U {
@@ -102,7 +119,7 @@ struct Worker {
     thread: Option<JoinHandle<()>>,
 }
 impl Worker {
-    fn start() -> std::io::Result<Self> {
+    fn start(notify: Option<isize>) -> std::io::Result<Self> {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let control = queue.clone();
         let (tx, ready) = mpsc::sync_channel(1);
@@ -138,6 +155,20 @@ impl Worker {
                         if tx.send((job, pixels)).is_err() {
                             break;
                         }
+                        // No pointers cross the window boundary. A stale wake
+                        // can only poll the current generation's bounded inbox.
+                        if let Some(raw) = notify {
+                            use windows::Win32::{
+                                Foundation::{LPARAM, WPARAM},
+                                UI::WindowsAndMessaging::PostMessageW,
+                            };
+                            let _ = PostMessageW(
+                                Some(HWND(raw as *mut _)),
+                                crate::host::PREVIEW_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
                     }
                 }
                 CoUninitialize();
@@ -172,9 +203,10 @@ pub(super) struct Previews {
     outstanding: RefCell<HashMap<String, Arc<[u8]>>>,
     tick: Cell<u64>,
     pixels: u64,
+    waiting: Cell<bool>,
 }
 impl Previews {
-    fn prime(&mut self, cards: &[Card]) {
+    fn prime(&mut self, cards: &[Card], count: usize, notify: Option<isize>) {
         let revisions: HashMap<_, _> = cards.iter().map(|c| (c.id.as_str(), &c.preview)).collect();
         let matches = |id: &String, bytes: &Arc<[u8]>| {
             revisions
@@ -196,7 +228,7 @@ impl Previews {
             return;
         }
         if self.worker.is_none() {
-            self.worker = Worker::start().ok();
+            self.worker = Worker::start(notify).ok();
         }
         let Some(worker) = &self.worker else { return };
         let (state, wake) = &*worker.queue;
@@ -207,7 +239,7 @@ impl Previews {
                 .get(&job.id)
                 .is_some_and(|bytes| Arc::ptr_eq(bytes, &job.bytes))
         });
-        for card in cards {
+        for card in cards.iter().take(count) {
             if !self.entries.contains_key(&card.id)
                 && !self.outstanding.get_mut().contains_key(&card.id)
             {
@@ -223,12 +255,31 @@ impl Previews {
         drop(queue);
         wake.notify_one();
     }
+    fn prefetch(&self, card: &Card) {
+        if self.entries.contains_key(&card.id) || self.outstanding.borrow().contains_key(&card.id) {
+            return;
+        }
+        let Some(worker) = &self.worker else { return };
+        let (state, wake) = &*worker.queue;
+        if let Ok(mut queue) = state.lock() {
+            self.outstanding
+                .borrow_mut()
+                .insert(card.id.clone(), card.preview.clone());
+            queue.pending.push_back(Job {
+                id: card.id.clone(),
+                bytes: card.preview.clone(),
+            });
+            drop(queue);
+            wake.notify_one();
+        }
+    }
     pub(super) fn get(&self, id: &str, bytes: &Arc<[u8]>) -> Option<&ID2D1Bitmap> {
         if let Some(entry) = self.entries.get(id) {
             self.tick.set(self.tick.get().wrapping_add(1));
             entry.used.set(self.tick.get());
             return entry.bitmap.as_ref();
         }
+        self.waiting.set(true);
         let worker = self.worker.as_ref()?;
         let (state, wake) = &*worker.queue;
         if let Ok(mut queue) = state.lock() {
@@ -308,8 +359,27 @@ impl Previews {
     }
 }
 impl Canvas {
+    #[cfg(test)]
     pub fn prime(&mut self, cards: &[Card]) {
-        self.previews.prime(cards);
+        self.previews.prime(cards, cards.len(), None);
+    }
+    pub fn prime_window(&mut self, cards: &[Card], width: f32, height: f32) {
+        let columns = crate::scene::library_columns(width);
+        let rows = ((height - 150.) / 410.).ceil().max(1.) as usize;
+        let notify = self
+            .hwnd_target
+            .as_ref()
+            .map(|target| unsafe { target.GetHwnd().0 as isize });
+        self.previews.prime(cards, columns * rows, notify);
+    }
+    pub fn anticipate(&self, card: &Card) {
+        self.previews.prefetch(card);
+    }
+    pub fn waiting_for_visible(&self) -> bool {
+        self.previews.waiting.get()
+    }
+    pub fn reset_waiting(&self) {
+        self.previews.waiting.set(false);
     }
     pub fn publishing(&self) -> bool {
         !self.previews.outstanding.borrow().is_empty()
@@ -484,6 +554,49 @@ mod tests {
             assert!(canvas.previews.worker.is_none());
             assert_eq!(canvas.previews.pixels, 0);
             assert!(!canvas.publishing());
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn initial_previews_are_bounded_and_visible_misses_are_prioritised() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        {
+            let bytes = data();
+            let mut cards = (0..23)
+                .map(|i| Card {
+                    id: i.to_string(),
+                    preview: bytes.clone(),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>();
+            let mut canvas = frame();
+            canvas.prime_window(&cards, 820., 560.);
+            canvas.settle();
+            assert_eq!(canvas.previews.entries.len(), 3);
+            assert!(canvas.previews.entries.contains_key("0"));
+            assert!(!canvas.previews.entries.contains_key("22"));
+            canvas.anticipate(&cards[5]);
+            canvas.anticipate(&cards[5]);
+            assert_eq!(canvas.previews.outstanding.borrow().len(), 1);
+            assert!(canvas.previews.get("22", &bytes).is_none());
+            assert!(canvas.waiting_for_visible());
+            canvas.settle();
+            canvas.reset_waiting();
+            assert!(canvas.previews.get("22", &bytes).is_some());
+            assert!(!canvas.waiting_for_visible());
+            cards[22].preview = Arc::from([0; 4]);
+            cards.remove(5);
+            canvas.prime_window(&cards, 820., 560.);
+            assert!(!canvas.previews.entries.contains_key("22"));
+            assert!(!canvas.previews.entries.contains_key("5"));
+            canvas.prime_window(&[], 820., 560.);
+            assert_eq!(canvas.previews.pixels, 0);
+            assert!(canvas.previews.worker.is_none());
         }
         unsafe {
             CoUninitialize();

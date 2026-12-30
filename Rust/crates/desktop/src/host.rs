@@ -29,11 +29,13 @@ const CLASS: PCWSTR = w!("LANMinecraft.Rust.MainWindow");
 const SECONDARY: PCWSTR = w!("LANMinecraft.Rust.Notification");
 const FINISH: u32 = WM_APP + 13;
 const PICK: u32 = WM_APP + 14;
+pub(crate) const PREVIEW_READY: u32 = WM_APP + 16;
 mod accessibility;
 mod popup;
 mod secondary;
 use secondary::{Child, Role};
 struct Host {
+    background: Option<crate::paint::Background>,
     popup: Option<popup::Popup>,
     accessibility: Option<accessibility::Session>,
     ui: Ui,
@@ -106,6 +108,7 @@ fn register(instance: HINSTANCE, main_class: PCWSTR) -> WinResult<()> {
 }
 fn window(initial: Model, tx: crate::Actions, rx: Receiver<Model>) -> WinResult<()> {
     let host = RefCell::new(Host {
+        background: crate::paint::Background::start(&initial.background),
         popup: None,
         accessibility: None,
         ui: Ui::new(initial, tx),
@@ -158,6 +161,8 @@ fn window(initial: Model, tx: crate::Actions, rx: Receiver<Model>) -> WinResult<
         );
         // Present the first invalid region before queued network and timer work.
         let _ = UpdateWindow(hwnd);
+        // Deliver models already queued during window creation immediately.
+        let _ = PostMessageW(Some(hwnd), WM_TIMER, WPARAM(1), LPARAM(0));
         let mut msg = MSG::default();
         loop {
             let status = GetMessageW(&mut msg, None, 0, 0).0;
@@ -436,21 +441,23 @@ impl Host {
         if let Some(canvas) = &mut self.canvas {
             canvas.resize(w, h, scale)?;
         } else {
-            self.canvas = Some(Canvas::window(
+            self.canvas = Some(Canvas::main_window(
                 hwnd,
                 w,
                 h,
                 scale,
                 &self.ui.model.background,
+                self.background.take(),
             )?);
             self.ui.reset_previews = true;
         }
         if let Some(canvas) = &mut self.canvas {
             if self.role == Role::Main && self.ui.reset_previews {
-                canvas.prime(&self.ui.model.library);
+                canvas.prime_window(&self.ui.model.library, w as f32 / scale, h as f32 / scale);
                 self.ui.reset_previews = false;
             }
             if self.role == Role::Main {
+                canvas.reset_waiting();
                 self.ui.draw(canvas, w as f32 / scale, h as f32 / scale);
             } else {
                 self.ui
@@ -591,6 +598,21 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 let _ = EndPaint(hwnd, &ps);
                 redraw = false;
             }
+            PREVIEW_READY => {
+                redraw = false;
+                if let Some(canvas) = &mut app.canvas {
+                    match canvas.publish() {
+                        Ok(changed) => {
+                            redraw =
+                                changed && canvas.waiting_for_visible() && app.ui.catalog_visible()
+                        }
+                        Err(_) => {
+                            app.canvas = None;
+                            redraw = true;
+                        }
+                    }
+                }
+            }
             WM_TIMER => {
                 redraw = !IsIconic(hwnd).as_bool() && app.ui.tick();
                 // WM_TIMER has lower priority than input. Import at most a
@@ -601,7 +623,8 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 {
                     match canvas.publish() {
                         Ok(changed) => {
-                            redraw |= changed && app.ui.catalog_visible();
+                            redraw |=
+                                changed && canvas.waiting_for_visible() && app.ui.catalog_visible();
                         }
                         Err(_) => {
                             app.canvas = None;
@@ -610,8 +633,10 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     }
                     pending = app.canvas.as_ref().is_some_and(Canvas::publishing);
                 }
-                let fast =
-                    pending || redraw || app.role == Role::Toast && app.ui.toast_phase().0 < 1.;
+                let fast = pending
+                    || redraw
+                    || app.ui.awaiting_initial_cards()
+                    || app.role == Role::Toast && app.ui.toast_phase().0 < 1.;
                 if fast != app.fast {
                     app.fast = fast;
                     SetTimer(Some(hwnd), 1, if fast { 16 } else { 100 }, None);
@@ -638,6 +663,7 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         }
                     };
                     if app.ui.model.background != next.background {
+                        app.background = None;
                         app.canvas = None;
                     }
                     app.ui.update(next);

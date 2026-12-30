@@ -88,7 +88,7 @@ impl Ui {
             .map(|s| 158. + s.iter().sum::<f32>())
             .fold(0f32, f32::max);
         let mut previous = "";
-        let columns = ((width + 16.) / 256.).floor().max(1.) as usize;
+        let columns = crate::scene::library_columns(w);
         let mut col = 0;
         for (index, card) in cards.iter().enumerate() {
             if previous != card.group {
@@ -150,6 +150,9 @@ impl Ui {
                     Wrap,
                 );
                 self.hit(key, r, true, level);
+            } else if r.bottom() >= view.y - row && r.y < view.bottom() + 2. * (row + 16.) {
+                // Prioritise visible images. Speculative jobs go to the back.
+                c.anticipate(card);
             }
             col += 1;
             if col >= columns {

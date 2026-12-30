@@ -6,6 +6,7 @@ fn real_hidden_hwnds_ready_once_modal_escape_and_toast_stack() -> WinResult<()> 
     let (updates, rx) = channel();
     let (tx, actions) = channel();
     let host = RefCell::new(Host {
+        background: None,
         popup: None,
         accessibility: None,
         ui: Ui::new(Model::default(), tx),

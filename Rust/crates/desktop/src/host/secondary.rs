@@ -57,6 +57,7 @@ impl Child {
         ui.motion = owner.ui.motion;
         ui.accent = owner.ui.accent;
         let mut state = Host {
+            background: None,
             popup: None,
             accessibility: None,
             ui,

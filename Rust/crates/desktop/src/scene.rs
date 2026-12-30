@@ -526,6 +526,9 @@ impl Ui {
     pub fn hover_link(&self) -> bool {
         matches!(self.hover, Key::Link { .. } | Key::Card(_))
     }
+    pub fn awaiting_initial_cards(&self) -> bool {
+        self.model.loading_library && self.model.library.is_empty() && self.time < 0.25
+    }
     pub fn catalog_visible(&self) -> bool {
         self.catalog
     }
@@ -892,4 +895,8 @@ impl Ui {
             _ => {}
         }
     }
+}
+
+pub(crate) fn library_columns(window_width: f32) -> usize {
+    ((window_width - 48. + 16.) / 256.).floor().max(1.) as usize
 }

@@ -17,6 +17,23 @@ mod previews;
 mod textbox;
 pub(crate) use textbox::Textbox;
 
+/// Start WIC before Win32 creates the main window. A failed preload leaves
+/// the normal synchronous path, including its error reporting, intact.
+pub(crate) struct Background(std::thread::JoinHandle<Option<previews::Pixels>>);
+impl Background {
+    pub fn start(path: &Path) -> Option<Self> {
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        let path = path.to_owned();
+        std::thread::Builder::new()
+            .name("launcher-background".into())
+            .spawn(move || previews::background(&path))
+            .ok()
+            .map(Self)
+    }
+}
+
 pub type Color = u32;
 pub const TEXT: Color = 0xffff_ffff;
 pub const MUTED: Color = 0xc5ff_ffff;
@@ -243,6 +260,34 @@ impl Canvas {
             Ok(canvas)
         }
     }
+    pub fn main_window(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        scale: f32,
+        path: &Path,
+        warm: Option<Background>,
+    ) -> Result<Self> {
+        let mut canvas = Self::window(hwnd, width, height, scale, Path::new(""))?;
+        if !path.as_os_str().is_empty() {
+            canvas.background = Some(
+                match warm
+                    .and_then(|job| job.0.join().ok().flatten())
+                    .and_then(|pixels| pixels.upload(&canvas.target).ok())
+                {
+                    Some(bitmap) => bitmap,
+                    None => canvas.read_background(path)?,
+                },
+            );
+        }
+        Ok(canvas)
+    }
+    fn read_background(&self, path: &Path) -> Result<ID2D1Bitmap> {
+        let data = std::fs::read(path).map_err(|err| {
+            windows::core::Error::new(windows::Win32::Foundation::E_FAIL, err.to_string())
+        })?;
+        self.decode(&data)
+    }
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<()> {
         unsafe {
             if let Some(target) = &self.hwnd_target
@@ -316,10 +361,7 @@ impl Canvas {
                 scale,
             };
             if !path.as_os_str().is_empty() {
-                let data = std::fs::read(path).map_err(|err| {
-                    windows::core::Error::new(windows::Win32::Foundation::E_FAIL, err.to_string())
-                })?;
-                result.background = Some(result.decode(&data)?);
+                result.background = Some(result.read_background(path)?);
             }
             Ok(result)
         }
