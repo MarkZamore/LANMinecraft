@@ -78,7 +78,7 @@ pub fn confirm(_: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const RELEASE:&[u8]=br#"{"schemaVersion":2,"commitSha":"372cbd9d089d06115a3a694cadefa9b008fc080b","releaseNumber":558,"version":"558","publishedAtUtc":"2026-12-29T20:55:48.6330945Z","assetName":"LANMinecraft.exe","sha256":"169a48dc12274c3fcb29dd6d9d9e89c6feb6d7ccba11826979e9d9913e95b1c4","sizeBytes":9476096}"#;
+    pub(super) const RELEASE:&[u8]=br#"{"schemaVersion":2,"commitSha":"372cbd9d089d06115a3a694cadefa9b008fc080b","releaseNumber":558,"version":"558","publishedAtUtc":"2026-12-29T20:55:48.6330945Z","assetName":"LANMinecraft.exe","sha256":"169a48dc12274c3fcb29dd6d9d9e89c6feb6d7ccba11826979e9d9913e95b1c4","sizeBytes":9476096}"#;
     #[test]
     fn compatible_with_release_558_and_legacy_delta_properties() {
         let mut json: serde_json::Value = serde_json::from_slice(RELEASE).unwrap();

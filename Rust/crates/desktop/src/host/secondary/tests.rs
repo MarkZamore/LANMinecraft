@@ -46,7 +46,7 @@ fn real_hidden_hwnds_ready_once_modal_escape_and_toast_stack() -> WinResult<()> 
         let send = |hwnd, msg, key| SendMessageW(hwnd, msg, Some(WPARAM(key)), Some(LPARAM(0)));
         let _ = send(parent, WM_PAINT, 0);
         assert!(matches!(actions.try_recv(), Ok(Action::Ready)));
-        frame::verify(parent, &host)?;
+        frame::verify(parent, &host, &updates)?;
         let scale = GetDpiForWindow(parent) as f32 / 96.;
         SetWindowPos(
             parent,
@@ -61,6 +61,7 @@ fn real_hidden_hwnds_ready_once_modal_escape_and_toast_stack() -> WinResult<()> 
         assert!(host.borrow().error.is_none());
         assert!(actions.try_recv().is_err());
         host.borrow_mut().ui.update(Model {
+            selected_pack: "22".into(),
             packs: (0..24)
                 .map(|i| crate::Choice {
                     id: i.to_string(),
@@ -80,6 +81,8 @@ fn real_hidden_hwnds_ready_once_modal_escape_and_toast_stack() -> WinResult<()> 
         assert!(host.borrow().ui.list_open());
         let _ = send(parent, WM_PAINT, 0);
         assert!(host.borrow().popup.is_some());
+        frame::monitor_roundtrip(parent, &host)?;
+        assert!(actions.try_recv().is_err());
         for key in [13, 27, 115] {
             let _ = send(parent, WM_KEYDOWN, key);
             assert!(!host.borrow().ui.list_open());
@@ -90,7 +93,7 @@ fn real_hidden_hwnds_ready_once_modal_escape_and_toast_stack() -> WinResult<()> 
             assert!(host.borrow().popup.is_some());
         }
         let _ = send(parent, WM_KEYDOWN, 40);
-        assert!(matches!(actions.try_recv(),Ok(Action::SelectPack(id)) if id=="1"));
+        assert!(matches!(actions.try_recv(),Ok(Action::SelectPack(id)) if id=="23"));
         assert!(host.borrow().popup.is_none());
         for sequence in 1..=5 {
             let message = Message {

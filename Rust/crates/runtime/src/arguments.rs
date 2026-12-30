@@ -624,6 +624,41 @@ mod tests {
         );
     }
     #[test]
+    fn windows_rejects_oversized_argv_and_java_accepts_the_retry() -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        let exe = std::env::current_exe()?;
+        let temp = OwnedPath::directory(exe.parent().unwrap(), "windows 206")?;
+        let java = std::env::var_os("LM_RUNTIME_TEST_JAVA");
+        let mut cmd = Command::new(java.as_deref().unwrap_or(exe.as_os_str()));
+        cmd.current_dir(&temp.0).creation_flags(0x08000000);
+        if java.is_none() {
+            cmd.arg("--list");
+        }
+        for i in 0..48 {
+            cmd.arg(format!("-Dlauncher.qa.{i}={}", "a".repeat(800)));
+        }
+        cmd.arg("-XX:-UsePerfData")
+            .arg("-XshowSettings:properties")
+            .arg("-version");
+        let err = cmd
+            .output()
+            .expect_err("CreateProcessW accepted > 32767 UTF-16 units");
+        assert_eq!(err.raw_os_error(), Some(206));
+        if java.is_some() {
+            let (mut retry, args) = retry_command(&cmd, &temp.0, 17, "-version")?;
+            let output = retry.output()?;
+            assert!(output.status.success());
+            let properties = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                properties.contains("launcher.qa.0 = ") && properties.contains("launcher.qa.47 = ")
+            );
+            let path = args.0.clone();
+            drop(args);
+            assert!(!path.exists());
+        }
+        Ok(())
+    }
+    #[test]
     fn retry_for_file_name_exceeded_keeps_game_tokens_outside_argfile() -> Result<()> {
         let exe = std::env::current_exe()?;
         let temp = OwnedPath::directory(exe.parent().unwrap(), "retry-206")?;

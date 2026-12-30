@@ -1,7 +1,12 @@
 use serde_json::Value;
 use std::{env, error::Error, fs, path::PathBuf};
+#[path = "../../build/release.rs"]
+mod release;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if env::var_os("CARGO_FEATURE_SELF_UPDATE").is_some() {
+        release::number();
+    }
     let source = "../../../tools/desktop-components.lock.json";
     println!("cargo:rerun-if-changed={source}");
     let lock: Value = serde_json::from_slice(&fs::read(source)?)?;

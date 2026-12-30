@@ -3,6 +3,14 @@ use super::*;
 use std::{sync::Arc, time::Duration};
 
 impl Ui {
+    pub(crate) fn visible_selection(&self) -> Option<&str> {
+        let combo = self.popup?;
+        let selected = self.selected_index(combo);
+        self.hit
+            .iter()
+            .find(|h| h.id == Key::Choice(selected) && (h.area.h - 36.).abs() < 0.01)
+            .map(|_| self.selected[combo].as_str())
+    }
     pub(crate) fn history_viewport(&self) -> (Rect, f32, usize) {
         (
             self.scroll[1].clip,
@@ -125,7 +133,9 @@ fn mod_links_are_distinct_from_arrows_and_from_other_rows_with_the_same_url() {
             name: "Сборка".into(),
             description: "Описание".into(),
             groups: vec![(String::new(), vec![parent, node("Недоступно", None)])],
-            libraries: vec![node("API", Some(link))],
+            libraries: std::iter::once(node("API", Some(link)))
+                .chain((1..=72).map(|i| node(&format!("Library {i}"), None)))
+                .collect(),
             ..Default::default()
         };
         let (tx, rx) = channel();
@@ -168,6 +178,9 @@ fn mod_links_are_distinct_from_arrows_and_from_other_rows_with_the_same_url() {
         ui.activate(Key::Libraries);
         ui.tick();
         draw(&mut ui, c, 900.);
+        ui.wheel(120., 550., -1.);
+        draw(&mut ui, c, 900.);
+        let title = hit(&ui, |key| *key == title.id);
         let library = hit(&ui, |key| matches!(key,Key::Link {name,..} if name=="API"));
         assert_ne!(library.id, title.id);
         ui.mouse(title.area.x + 1., title.area.y + 1., true);
@@ -175,6 +188,22 @@ fn mod_links_are_distinct_from_arrows_and_from_other_rows_with_the_same_url() {
         assert!(rx.try_recv().is_err());
         click(&mut ui, library.area);
         assert!(matches!(rx.try_recv(), Ok(Action::OpenLink(url)) if url==link));
+        // The receiving end represents the system browser. Return focus and
+        // replace the catalog snapshot while preserving the current pack ID.
+        let open = ui.open.clone();
+        let offset = ui.scroll[3].offset;
+        assert_eq!(offset, 36.);
+        ui.deactivate();
+        ui.update(Model {
+            library: ui.model.library.to_vec().into(),
+            ..ui.model.clone()
+        });
+        draw(&mut ui, c, 900.);
+        assert_eq!(ui.open, open);
+        assert!(ui.libraries && ui.catalog);
+        assert_eq!(ui.scroll[3].offset, offset);
+        assert!(ui.hit.iter().any(|h| h.id == child.id));
+        assert!(ui.hit.iter().any(|h| h.id == library.id));
         assert!(rx.try_recv().is_err());
         assert_eq!(ui.open.len(), 1);
         assert_eq!(ui.selected[0], "a");

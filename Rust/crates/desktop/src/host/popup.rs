@@ -10,6 +10,13 @@ pub(super) struct Popup {
     bounds: RECT,
 }
 
+#[cfg(test)]
+impl Popup {
+    pub(super) fn test_geometry(&self) -> (HWND, RECT, f32) {
+        (self.hwnd, self.bounds, self.canvas.as_ref().unwrap().scale)
+    }
+}
+
 impl Drop for Popup {
     fn drop(&mut self) {
         self.canvas.take();

@@ -224,6 +224,67 @@ fn cached(path: &Path) -> Result<Value> {
     );
     Ok(entry)
 }
+fn parsed(raw: &str, release: u32) -> Result<Value> {
+    let doc: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+    validate(&doc, release)?;
+    Ok(doc)
+}
+fn selection_at(path: &Path, release: u32) -> Result<(Value, Value)> {
+    let entry = cached(path)?;
+    segment(text(&entry, "packRelativePath")?)?;
+    verify_hex(text(&entry, "descriptorHash")?, 64)?;
+    let doc = parsed(
+        entry["catalogJson"].as_str().context("Нет каталога")?,
+        release,
+    )?;
+    let artifacts = doc["artifacts"].as_array().context("Нет компонентов")?;
+    let known: BTreeSet<_> = artifacts
+        .iter()
+        .filter_map(|a| a["sha256"].as_str())
+        .collect();
+    ensure!(
+        entry["componentHashes"]
+            .as_array()
+            .is_some_and(|hashes| hashes
+                .iter()
+                .all(|h| h.as_str().is_some_and(|s| known.contains(s)))),
+        "Неверный список установленных компонентов"
+    );
+    Ok((entry, doc))
+}
+// 558 also recovers a lost global catalog from the newest surviving installed
+// pack. Do not broaden the sources used to authorize removal of Java.
+fn installed_index(mc: &Path, release: u32) -> Option<(String, Value)> {
+    let root = safe_join(mc, Path::new("Launcher/Components/packs")).ok()?;
+    let mut files = vec![];
+    for child in fs::read_dir(root).ok()?.flatten() {
+        let name = child.file_name();
+        if !name.to_str().is_some_and(|s| verify_hex(s, 64).is_ok()) {
+            continue;
+        }
+        let Ok(path) = safe_join(
+            mc,
+            &Path::new("Launcher/Components/packs")
+                .join(name)
+                .join("selection.json"),
+        ) else {
+            continue;
+        };
+        if let Ok(time) = path.metadata().and_then(|m| m.modified()) {
+            files.push((time, path));
+        }
+    }
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    files.into_iter().find_map(|(_, file)| {
+        let (entry, doc) = selection_at(&file, release).ok()?;
+        let name = entry["packRelativePath"].as_str()?;
+        let dir = safe_join(mc, &Path::new("Packs").join(name)).ok()?;
+        if !dir.is_dir() {
+            return None;
+        }
+        Some((entry["catalogJson"].as_str()?.to_owned(), doc))
+    })
+}
 /// The loader chooser and runtime resolve exactly the same verified transport table.
 pub(super) fn verified_cache(mc: &Path, release: u32) -> Option<Value> {
     let entry = cached(&safe_join(mc, Path::new("Launcher/Components/catalog.json")).ok()?).ok()?;
@@ -237,7 +298,9 @@ pub(super) fn verified_cache(mc: &Path, release: u32) -> Option<Value> {
     Some(doc)
 }
 pub fn cached_steam_catalog(mc: &Path, release: u32) -> Option<Value> {
-    Some(verified_cache(mc, release)?["steamCatalog"].take())
+    let mut doc =
+        verified_cache(mc, release).or_else(|| installed_index(mc, release).map(|(_, doc)| doc))?;
+    Some(doc["steamCatalog"].take())
 }
 pub async fn prepare(ctx: &Preparation<'_>) -> Result<Components> {
     let name = ctx.request.name()?;
@@ -249,63 +312,62 @@ pub async fn prepare(ctx: &Preparation<'_>) -> Result<Components> {
             .join(sha256(name.to_uppercase().as_bytes()))
             .join("selection.json"),
     )?;
-    let mut candidates = Vec::new();
+    let release = ctx.request.release;
+    let mut network_error = None;
     if !ctx.request.offline {
         let remote = format!("{INDEX}?cache={}", nonce());
         if let Ok(Ok(bytes)) =
             tokio::time::timeout(Duration::from_secs(8), ctx.get(&remote, 8 << 20)).await
             && let Ok(raw) = String::from_utf8(bytes)
+            && let Ok(doc) = parsed(&raw, release)
         {
-            candidates.push((raw, true));
-        }
-    }
-    ctx.request.check()?;
-    if let Ok(entry) = cached(&selected)
-        && entry["descriptorHash"] == ctx.desc.hash
-        && entry["packRelativePath"] == name
-        && let Some(raw) = entry["catalogJson"].as_str()
-    {
-        candidates.push((raw.to_owned(), false));
-    }
-    if let Ok(entry) = cached(&cache)
-        && let Some(raw) = entry["catalogJson"].as_str()
-    {
-        candidates.push((raw.to_owned(), false));
-    }
-    let mut last = None;
-    let mut seen = BTreeSet::new();
-    for (raw, online) in candidates {
-        let digest = sha256(raw.as_bytes());
-        if !seen.insert(digest.clone()) {
-            continue;
-        }
-        match materialize(ctx, &raw, &digest, &selected).await {
-            Ok(c) => {
-                if online {
+            ctx.request.check()?;
+            let digest = sha256(raw.as_bytes());
+            match materialize(ctx, &raw, doc, &selected, true).await {
+                Ok(c) => {
                     write_json(
                         &cache,
                         &json!({"schemaVersion":1,"catalogJson":raw,"catalogSha256":digest}),
                     )?;
+                    return Ok(c);
                 }
-                return Ok(c);
-            }
-            Err(e) => {
-                ctx.request.check()?;
-                last = Some(e);
+                Err(error) => network_error = Some(error),
             }
         }
     }
-    Err(last
-        .unwrap_or_else(|| anyhow::anyhow!("Для первой загрузки компонентов требуется интернет")))
+    ctx.request.check()?;
+    if selected.try_exists()? {
+        let (entry, doc) = selection_at(&selected, release)?;
+        if entry["descriptorHash"] == ctx.desc.hash
+            && text(&entry, "packRelativePath")?.to_uppercase() == name.to_uppercase()
+        {
+            // A verified previous selection is an indivisible offline set.
+            // Never silently mix in newer pins from another installed pack.
+            let raw = entry["catalogJson"].as_str().context("Нет каталога")?;
+            return materialize(ctx, raw, doc, &selected, false).await;
+        }
+    }
+    if let Some(error) = network_error {
+        return Err(error);
+    }
+    let (raw, doc) = cached(&cache)
+        .ok()
+        .and_then(|entry| {
+            let raw = entry["catalogJson"].as_str()?;
+            parsed(raw, release).ok().map(|doc| (raw.to_owned(), doc))
+        })
+        .or_else(|| installed_index(&ctx.request.minecraft, release))
+        .context("Для первой загрузки компонентов требуется интернет")?;
+    materialize(ctx, &raw, doc, &selected, !ctx.request.offline).await
 }
 async fn materialize(
     ctx: &Preparation<'_>,
     raw: &str,
-    digest: &str,
+    doc: Value,
     selection: &Path,
+    allow_component_download: bool,
 ) -> Result<Components> {
-    let doc: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
-    validate(&doc, ctx.request.release)?;
+    let digest = sha256(raw.as_bytes());
     let d = &ctx.desc;
     let game = version(&d.game).context("Неизвестная версия Minecraft")?;
     let java = &doc["javaCatalog"];
@@ -364,7 +426,11 @@ async fn materialize(
             a["sizeBytes"].as_u64().context("Неизвестен размер")?,
             hash,
         )?;
-        spec.ensure(ctx, "Компоненты").await?;
+        if allow_component_download {
+            spec.ensure(ctx, "Компоненты").await?;
+        } else {
+            ctx.request.check()?;
+        }
         let lease = File::options().read(true).share_mode(1).open(&dest)?;
         ensure!(spec.valid(), "Файл компонента изменён");
         let marker = dest.with_file_name("artifact.json");
@@ -394,7 +460,7 @@ async fn materialize(
         java: pin.clone(),
         installer_uses_game_java,
         files,
-        catalog_sha: digest.to_owned(),
+        catalog_sha: digest,
         revision: text(&doc, "revision")?.into(),
         transport_fingerprint: fingerprint,
         transport_version,
@@ -491,6 +557,98 @@ async fn install_transport(ctx: &Preparation<'_>, steam: &Value, sharing: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn preserve_installed_selection_and_recover_lost_cache() -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let root = OwnedPath::directory(exe.parent().unwrap(), "component-recovery")?;
+        let mc = root.0.join("Minecraft");
+        let pack = mc.join("Packs/Pack");
+        fs::create_dir_all(&pack)?;
+        let mut req = crate::LaunchRequest::new(
+            &mc,
+            &pack,
+            mc.join("Personal/Instances/Pack"),
+            "QA",
+            "QA",
+            1,
+            2,
+        );
+        req.offline = true;
+        let launcher = mc.join("Launcher");
+        let dir = launcher.join("Components");
+        let ctx = Preparation {
+            request: &req,
+            http: lm_io::Http::new()?,
+            progress: &|_| {},
+            desc: Descriptor::parse(
+                &json!({"schemaVersion":1, "minecraftVersion":"1.20.1","loader":{"type":"vanilla"}}),
+            )?,
+            runtime: launcher.join("Runtimes/Pack"),
+            shared: launcher.join("Shared"),
+            launcher,
+        };
+        let cache = dir.join("catalog.json");
+        let selected = dir
+            .join("packs")
+            .join(sha256(b"PACK"))
+            .join("selection.json");
+        let fixture = |rev: &str, bytes: &[u8]| -> Result<(Value, PathBuf)> {
+            let hash = sha256(bytes);
+            let path = dir.join("objects").join(&hash).join("core.jar");
+            write_atomic(&path, bytes)?;
+            let doc = json!({
+                "schemaVersion":1,"componentApiVersion":1,"minimumLauncherRelease":558,
+                "sourceCommit":"e".repeat(40),"revision":rev,
+                "artifacts":[{"id":"core","fileName":"core.jar","sizeBytes":bytes.len(),
+                  "sha256":hash,"url":format!("https://github.com/MarkZamore/LANMinecraft-Components/releases/download/{rev}/core.jar")}],
+                "componentRules":[{"runtimeKind":"java","componentIds":["core"]}],
+                "javaCatalog":{"schemaVersion":1,"rules":[],"defaultMajorVersion":17,"releases":[{"majorVersion":17,"runtimeId":"jre-17"}]},
+                "steamCatalog":{"schemaVersion":2,"publisher":"MarkZamore","componentId":"e4steam","builds":[],
+                "capabilities":["native-lan-settings-ui-hidden-or-absent","modern-configured-online-mode-at-native-publish","author-steam-authentication-retained"]}
+            });
+            let raw = format!("{doc}\r\n");
+            Ok((
+                json!({"schemaVersion":1,"catalogJson":raw,"catalogSha256":sha256(raw.as_bytes())}),
+                path,
+            ))
+        };
+        let (old, path) = fixture("old", b"first")?;
+        let (new, _) = fixture("new", b"other")?;
+        write_json(&cache, &old)?;
+        let first = prepare(&ctx).await?;
+        assert!(!selected.exists());
+        first.commit()?;
+        drop(first);
+        let saved = fs::read(&selected)?;
+        write_json(&cache, &new)?;
+        let reopened = prepare(&ctx).await?;
+        assert_eq!(reopened.revision, "old");
+        assert_eq!(reopened.catalog_sha, old["catalogSha256"]);
+        assert!(fs::write(&path, b"wrong").is_err());
+        drop(reopened);
+        fs::write(&path, b"wrong")?;
+        assert!(prepare(&ctx).await.is_err());
+        assert_eq!(fs::read(&selected)?, saved);
+        fs::write(&path, b"first")?;
+        let mut entry: Value = serde_json::from_slice(&saved)?;
+        entry["componentHashes"] = json!(["f".repeat(64)]);
+        write_json(&selected, &entry)?;
+        assert!(prepare(&ctx).await.is_err());
+        write_atomic(&selected, &saved)?;
+        write_atomic(&cache, b"broken")?;
+        assert!(verified_cache(&mc, 559).is_none());
+        assert!(cached_steam_catalog(&mc, 559).is_some());
+        assert!(cached_steam_catalog(&mc, 557).is_none());
+        assert_eq!(prepare(&ctx).await?.revision, "old");
+        fs::remove_dir(&pack)?;
+        assert!(cached_steam_catalog(&mc, 559).is_none());
+        fs::create_dir(&pack)?;
+        entry["catalogSha256"] = json!("0".repeat(64));
+        write_json(&selected, &entry)?;
+        assert!(cached_steam_catalog(&mc, 559).is_none());
+        assert!(prepare(&ctx).await.is_err());
+        Ok(())
+    }
     #[test]
     fn steam_selection_has_exclusive_upper_bound() {
         let index = json!({"builds":[{"loaders":["Forge"],"minimumMinecraftVersion":[1,19],"exclusiveMaximumMinecraftVersion":[1,20]}]});

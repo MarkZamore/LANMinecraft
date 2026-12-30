@@ -4,7 +4,8 @@ use serde_json::json;
 
 fn fixture() -> (Fixture, Store) {
     let root = Fixture::new();
-    let store = Store::open(&root.0, EXE).unwrap();
+    let mut store = Store::open(&root.0, EXE).unwrap();
+    store.release_floor = 558;
     store.root.write_atomic(EXE, b"installed version").unwrap();
     (root, store)
 }
@@ -32,6 +33,10 @@ fn publish(dir: &Dir, n: u32, payload: &[u8]) -> Manifest {
 
 fn transaction(store: &Store) -> Transaction {
     let target = publish(&store.updates.child("Ready").unwrap(), 560, b"new version");
+    transaction_for(store, target)
+}
+
+fn transaction_for(store: &Store, target: Manifest) -> Transaction {
     let mut tx = Transaction {
         phase: Phase::Trying,
         name: EXE.into(),
@@ -255,13 +260,20 @@ fn r04_legacy_backup_survives_apply_and_rollback_even_if_blocked_cannot_be_writt
 
 struct Channel<'a> {
     store: &'a Store,
+    pointer: Manifest,
+    delivery: Delivery<'a>,
     payload: &'static [u8],
     stall: bool,
     concurrent_version: Option<u32>,
 }
+enum Delivery<'a> {
+    Normal,
+    Forbid,
+    Interrupt(Option<&'a AtomicBool>),
+}
 impl Source for Channel<'_> {
     async fn manifest(&self, _: &AtomicBool) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec(&release(560, b"new bytes"))?)
+        Ok(serde_json::to_vec(&self.pointer)?)
     }
     async fn download(
         &self,
@@ -270,9 +282,19 @@ impl Source for Channel<'_> {
         _: &AtomicBool,
         progress: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<()> {
-        assert_eq!(*manifest, release(560, b"new bytes"));
+        assert_eq!(*manifest, self.pointer);
+        assert!(
+            !matches!(self.delivery, Delivery::Forbid),
+            "unexpected download"
+        );
         fs::write(destination, self.payload)?;
         progress(self.payload.len() as u64);
+        if let Delivery::Interrupt(closing) = self.delivery {
+            if let Some(stop) = closing {
+                stop.store(true, Ordering::Release);
+            }
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
         if self.stall {
             std::future::pending::<()>().await;
         }
@@ -289,6 +311,8 @@ impl Source for Channel<'_> {
 fn channel(store: &Store) -> Channel<'_> {
     Channel {
         store,
+        pointer: release(560, b"new bytes"),
+        delivery: Delivery::Normal,
         payload: b"new bytes",
         stall: false,
         concurrent_version: None,
@@ -301,6 +325,206 @@ fn assert_no_staging(store: &Store) {
             .to_string_lossy()
             .starts_with(".ready-")
     }));
+}
+
+fn without_download(store: &Store, current: &str, pointer: Manifest) -> Option<Manifest> {
+    check_with(
+        store,
+        current,
+        |_| true,
+        || {
+            Ok(Channel {
+                pointer,
+                delivery: Delivery::Forbid,
+                ..channel(store)
+            })
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn r04_public_558_to_559_then_stale_latest_and_identical_exe_never_cycle() {
+    let (_root, mut store) = fixture();
+    let legacy = Manifest::parse(crate::update::tests::RELEASE).unwrap();
+    assert_eq!(legacy.release_number, 558);
+    assert_eq!(legacy.schema_version, 2);
+    assert!(without_download(&store, &legacy.commit_sha, legacy.clone()).is_none());
+    let next = release(559, b"new bytes");
+    let downloaded = check_with(
+        &store,
+        &legacy.commit_sha,
+        |_| true,
+        || {
+            Ok(Channel {
+                pointer: next.clone(),
+                ..channel(&store)
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(downloaded.as_ref(), Some(&next));
+    let tx = transaction_for(&store, next.clone());
+    apply(&store, &tx).unwrap();
+    store.save(&tx).unwrap();
+    confirm_store(&store).unwrap();
+    store.release_floor = 559;
+    assert!(without_download(&store, &next.commit_sha, legacy).is_none());
+    assert!(without_download(&store, &next.commit_sha, next.clone()).is_none());
+    let ready = store.updates.child("Ready").unwrap();
+    // Keep an older EXE locked by a read-only handle, then retry cleanup.
+    publish(&ready, 558, b"installed version");
+    let lock = ready.read(EXE).unwrap().unwrap();
+    assert_eq!(
+        prestart_store(&store, &next.commit_sha, false).unwrap(),
+        Startup::Continue
+    );
+    drop(lock);
+    assert_eq!(
+        prestart_store(&store, &next.commit_sha, false).unwrap(),
+        Startup::Continue
+    );
+    assert!(pair(&ready).unwrap().is_none());
+    let identical = publish(&ready, 560, b"new bytes");
+    assert_eq!(
+        prestart_store(&store, &next.commit_sha, false).unwrap(),
+        Startup::Continue
+    );
+    assert!(without_download(&store, &next.commit_sha, identical).is_none());
+    assert!(store.transaction().unwrap().is_none());
+    assert!(matches_hash(&store.root, EXE, &next.sha256).unwrap());
+    // Local QA also exercises two different builds of the same release.
+    let mut other = release(559, b"alternate");
+    other.commit_sha = "c".repeat(40);
+    let selected = check_with(
+        &store,
+        &next.commit_sha,
+        |_| true,
+        || {
+            Ok(Channel {
+                pointer: other.clone(),
+                payload: b"alternate",
+                ..channel(&store)
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(selected, Some(other));
+}
+
+#[test]
+fn r04_disconnect_then_new_manifest_retries_with_no_partial_or_mixed_pair() {
+    let (_root, store) = fixture();
+    let failed = check_with(
+        &store,
+        "current",
+        |_| true,
+        || {
+            Ok(Channel {
+                delivery: Delivery::Interrupt(None),
+                payload: b"new",
+                ..channel(&store)
+            })
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        failed.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_no_staging(&store);
+    assert!(store.ready("current").unwrap().is_none());
+    let changed = release(561, b"newer bytes");
+    let second = check_with(
+        &store,
+        "current",
+        |_| true,
+        || {
+            Ok(Channel {
+                pointer: changed.clone(),
+                payload: b"newer bytes",
+                ..channel(&store)
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(second, Some(changed));
+    assert_eq!(store.ready("current").unwrap(), second);
+    assert_no_staging(&store);
+}
+
+#[test]
+fn r04_close_and_disconnect_together_cannot_turn_into_install_on_exit() {
+    let (_root, store) = fixture();
+    let ready = store.updates.child("Ready").unwrap();
+    let cached = publish(&ready, 559, b"verified");
+    let stop = AtomicBool::new(false);
+    let run = || {
+        check_with(
+            &store,
+            "current",
+            |_| !stop.load(Ordering::Acquire),
+            || {
+                Ok(Channel {
+                    delivery: Delivery::Interrupt(Some(&stop)),
+                    payload: b"new",
+                    ..channel(&store)
+                })
+            },
+        )
+    };
+    assert!(run().unwrap_err().is::<Cancelled>());
+    assert!(stop.load(Ordering::Acquire));
+    assert!(run().unwrap_err().is::<Cancelled>());
+    assert_eq!(pair(&ready).unwrap(), Some(cached));
+    assert!(store.transaction().unwrap().is_none());
+    assert_no_staging(&store);
+}
+
+#[test]
+fn r04_rollback_blocks_only_the_failed_digest_then_accepts_repaired_release() {
+    let (_root, mut store) = fixture();
+    store.release_floor = 559;
+    let tx = transaction(&store);
+    apply(&store, &tx).unwrap();
+    store.save(&tx).unwrap();
+    store.fail(&tx).unwrap();
+    assert!(matches_hash(&store.root, EXE, &tx.previous).unwrap());
+    for _ in 0..2 {
+        assert!(without_download(&store, "current", tx.target.clone()).is_none());
+        assert_eq!(
+            prestart_store(&store, "current", false).unwrap(),
+            Startup::Continue
+        );
+    }
+    let fixed = check_with(&store, "current", |_| true, || Ok(channel(&store)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixed.commit_sha, tx.target.commit_sha);
+    assert_ne!(fixed.sha256, tx.target.sha256);
+}
+
+#[test]
+fn r04_damaged_rust_journal_allows_ui_preserves_evidence_and_stops_install() {
+    let (_root, store) = fixture();
+    let tx = transaction(&store);
+    let bad = br#"{"phase":"Trying","#;
+    store.updates.write_atomic(TRANSITION, bad).unwrap();
+    assert_eq!(
+        prestart_store(&store, "current", false).unwrap(),
+        Startup::Continue
+    );
+    assert!(confirm_store(&store).is_err());
+    assert!(check_with(&store, "current", |_| true, || Ok(channel(&store))).is_err());
+    assert_eq!(
+        store.updates.bytes(TRANSITION, 65536).unwrap().unwrap(),
+        bad
+    );
+    assert!(matches_hash(&store.root, EXE, &tx.previous).unwrap());
+    assert_eq!(
+        pair(&store.updates.child("Ready").unwrap()).unwrap(),
+        Some(tx.target)
+    );
 }
 
 #[test]

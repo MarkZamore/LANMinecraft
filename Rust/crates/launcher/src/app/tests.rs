@@ -423,6 +423,12 @@ async fn waiting_jvm(profile: &Profile, java: &Path, active: &str, hash: &str) -
         }"#,
     )?;
     let mut command = Command::new(java);
+    let continuous = std::env::var("LM_RESUME_MEMORY").as_deref() == Ok("1");
+    if continuous {
+        command.args(["-Xms1g", "-Xmx1g", "-XX:+AlwaysPreTouch"]);
+    } else {
+        command.args(["-Xms8m", "-Xmx64m"]);
+    }
     for key in [
         "JDK_JAVA_OPTIONS",
         "JAVA_TOOL_OPTIONS",
@@ -438,8 +444,6 @@ async fn waiting_jvm(profile: &Profile, java: &Path, active: &str, hash: &str) -
         command
             .current_dir(&dir)
             .args([
-                "-Xms8m",
-                "-Xmx64m",
                 "-XX:ActiveProcessorCount=2",
                 "-XX:-UsePerfData",
                 "-Djava.awt.headless=true",
@@ -497,6 +501,35 @@ async fn waiting_jvm(profile: &Profile, java: &Path, active: &str, hash: &str) -
             assert_eq!(app.wire_presence().pack_hash, hash);
             assert_eq!(app.wire_presence().pack_name, active);
             assert_eq!(app.game_version, "1.7.10");
+            if continuous {
+                let mut samples = memory::Session::default();
+                let start = Instant::now();
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    ensure!(
+                        lm_runtime::live_sessions(&mc)?
+                            .iter()
+                            .any(|s| s.process_id == pid)
+                    );
+                    samples.sample(pid);
+                }
+                let minutes = (start.elapsed().as_secs() / 60) as u32;
+                samples.finish(&mc, active, 1, minutes);
+                let record: Value = serde_json::from_slice(&fs::read(
+                    mc.join("Personal/memory-measurements.json"),
+                )?)?;
+                let entries = record.as_object().unwrap();
+                assert_eq!(entries.len(), 1);
+                let (key, row) = entries.iter().next().unwrap();
+                assert!(key.starts_with(&active.to_lowercase()));
+                assert_eq!(row.as_array().unwrap().len(), 1);
+                assert_eq!(row[0]["minutes"], minutes);
+                assert_eq!(row[0]["heapMb"], 1024);
+                eprintln!(
+                    "memory session from 20 samples in {:?} = {row}",
+                    start.elapsed()
+                );
+            }
             // Close our only Windows process handle before the exit poll.
             drop(child.take());
         } else {

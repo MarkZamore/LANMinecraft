@@ -900,6 +900,7 @@ pub fn maintain_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod mixed;
     #[test]
     fn distinct_names_within_a_clock_tick() {
         let values: std::collections::HashSet<_> = (0..4096).map(|_| fresh()).collect();
@@ -945,8 +946,8 @@ mod tests {
     }
     impl Drop for Stand {
         fn drop(&mut self) {
-            // Tests create only ordinary files in a private sibling of the
-            // test executable. Do not traverse any changed or redirected path.
+            // Only test-owned stands. Never follow the saves junction or any
+            // changed or redirected path during cleanup.
             fn cleanup(root: &Path, p: &Path) {
                 if !p.starts_with(root) {
                     return;
@@ -967,8 +968,10 @@ mod tests {
                 }
             }
             if let Some(root) = self.mc.parent()
-                && label(root).is_some_and(|s| s.strip_prefix("lm-storage-").is_some_and(nonce))
-                && root.parent() == std::env::current_exe().unwrap().parent()
+                && (root == mixed::qa_root()
+                    || (label(root)
+                        .is_some_and(|s| s.strip_prefix("lm-storage-").is_some_and(nonce))
+                        && root.parent() == std::env::current_exe().unwrap().parent()))
             {
                 cleanup(root, root);
             }

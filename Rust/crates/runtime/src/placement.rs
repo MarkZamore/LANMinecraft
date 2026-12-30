@@ -63,7 +63,10 @@ fn area(saved: Option<Saved>) -> Option<(RECT, RECT, u32)> {
             dpi = 96;
         }
     }
-    let a = info.rcWork;
+    let bounds = fit(info.rcWork, saved)?;
+    Some((info.rcWork, bounds, dpi))
+}
+fn fit(a: RECT, saved: Option<Saved>) -> Option<RECT> {
     if !valid(a) {
         return None;
     }
@@ -74,16 +77,15 @@ fn area(saved: Option<Saved>) -> Option<(RECT, RECT, u32)> {
     r.top = r.top.clamp(a.top, a.bottom - h);
     r.right = r.left + w;
     r.bottom = r.top + h;
-    Some((a, r, dpi))
+    Some(r)
 }
 pub fn startup(root: &Path) -> Option<(u32, u32)> {
     let saved = load(root);
     let (work, normal, dpi) = area(saved)?;
-    let bounds = if saved.is_some_and(|s| s.maximized) {
-        work
-    } else {
-        normal
-    };
+    startup_client(work, normal, dpi, saved.is_some_and(|s| s.maximized))
+}
+fn startup_client(work: RECT, normal: RECT, dpi: u32, maximized: bool) -> Option<(u32, u32)> {
+    let bounds = if maximized { work } else { normal };
     let mut frame = RECT::default();
     // SAFETY: Win32 receives a live writable RECT.
     unsafe {
@@ -232,5 +234,83 @@ impl Tracker {
 impl Drop for Tracker {
     fn drop(&mut self) {
         self.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(left: i32, top: i32, width: i32, height: i32) -> Saved {
+        Saved {
+            cache_generation: 1,
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+            maximized: false,
+        }
+    }
+    fn position(rect: RECT) -> (i32, i32, i32, i32) {
+        (rect.left, rect.top, rect.right, rect.bottom)
+    }
+    fn dimensions(rect: RECT) -> (i32, i32) {
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+    #[test]
+    fn missing_display_and_relocated_taskbar_fit_the_nearest_work_area() {
+        let game = saved(2800, -450, 800, 600);
+        let left = saved(-1880, 36, 1880, 1044).rect();
+        assert_eq!(position(fit(left, Some(game)).unwrap()), (-800, 36, 0, 636));
+        let smaller = saved(48, 0, 720, 540).rect();
+        assert_eq!(
+            position(fit(smaller, Some(game)).unwrap()),
+            position(smaller)
+        );
+        assert!(fit(saved(0, 0, 319, 200).rect(), Some(game)).is_none());
+        // Resolve a saved position beyond the entire current virtual desktop
+        // through MonitorFromRect, without disconnecting a physical display.
+        let far = saved(-100_000, -100_000, 800, 600);
+        let (work, normal, _) = area(Some(far)).unwrap();
+        assert_eq!((normal.left, normal.top), (work.left, work.top));
+        assert_eq!(
+            dimensions(normal),
+            (
+                800.min(work.right - work.left),
+                600.min(work.bottom - work.top)
+            )
+        );
+    }
+    #[test]
+    fn startup_client_excludes_the_system_frame_and_preserves_normal_bounds() {
+        let work = saved(-1920, 40, 1920, 1040).rect();
+        let normal = fit(work, Some(saved(-1100, 90, 800, 600))).unwrap();
+        let first = fit(work, None).unwrap();
+        for dpi in [96, 120, 144, 192] {
+            for (rect, maximized, expected) in [
+                (first, false, (1920, 1040)),
+                (normal, false, (800, 600)),
+                (normal, true, (1920, 1040)),
+            ] {
+                let (w, h) = startup_client(work, rect, dpi, maximized).unwrap();
+                let mut expanded = RECT {
+                    right: w as i32,
+                    bottom: h as i32,
+                    ..Default::default()
+                };
+                // SAFETY: Apply the decorated game style to a writable local client rectangle.
+                let ok = unsafe {
+                    AdjustWindowRectExForDpi(
+                        &mut expanded,
+                        WS_OVERLAPPEDWINDOW,
+                        0,
+                        WS_EX_APPWINDOW,
+                        dpi,
+                    )
+                };
+                assert_ne!(ok, 0);
+                assert_eq!(dimensions(expanded), expected);
+            }
+        }
     }
 }

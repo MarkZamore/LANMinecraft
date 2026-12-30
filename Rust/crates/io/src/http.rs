@@ -2,6 +2,9 @@ use crate::{Limits, files::Stage};
 #[cfg(test)]
 #[path = "parallel.rs"]
 mod parallel;
+#[cfg(test)]
+#[path = "release_tests.rs"]
+mod release_tests;
 #[path = "resume.rs"]
 mod resume;
 use anyhow::{Context, Result, bail, ensure};
@@ -233,18 +236,23 @@ impl Http {
         Ok(id)
     }
     async fn response(&self, url: Url, offset: u64) -> Result<(Response, Option<Identity>)> {
-        let request = |url: Url| {
-            let req = self.request(url);
-            if offset == 0 {
-                req
-            } else {
-                req.header(reqwest::header::RANGE, format!("bytes={offset}-"))
-            }
+        let release = target(&url);
+        self.response_for(url, offset, release).await
+    }
+    async fn response_for(
+        &self,
+        url: Url,
+        offset: u64,
+        release: Option<Target>,
+    ) -> Result<(Response, Option<Identity>)> {
+        let mut direct = self.request(url);
+        if offset > 0 {
+            direct = direct.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        let Some(t) = release else {
+            return Ok((direct.send().await?, None));
         };
-        let Some(t) = target(&url) else {
-            return Ok((request(url).send().await?, None));
-        };
-        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(8), request(url).send()).await
+        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(8), direct.send()).await
             && !(r.status().is_server_error()
                 || matches!(r.status().as_u16(), 404 | 410 | 408 | 429))
         {
@@ -256,10 +264,17 @@ impl Http {
             t.api.split_once("/tags/").context("Нет тега")?.0,
             id.id
         ))?;
-        let r = request(url)
+        // Never splice a direct download and an API asset. A complete 200
+        // response makes the resumable writer reset its previous prefix.
+        let r = self
+            .request(url)
             .header("Accept", "application/octet-stream")
             .send()
             .await?;
+        ensure!(
+            r.status() == 200 && r.content_length().is_none_or(|n| n == id.size),
+            "GitHub API не вернуло полный файл указанной длины"
+        );
         Ok((r, Some(id)))
     }
     pub async fn get(&self, url: &str, max_bytes: u64, cancel: &AtomicBool) -> Result<Vec<u8>> {
@@ -315,6 +330,16 @@ impl Http {
         options: Request<'_>,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>> {
+        let release = target(&u);
+        self.transfer_route(u, release, options, cancel).await
+    }
+    async fn transfer_route(
+        &self,
+        u: Url,
+        release: Option<Target>,
+        options: Request<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>> {
         let mut proof = Proof::new(options.hash)?;
         let host = self
             .hosts
@@ -327,7 +352,7 @@ impl Http {
             Ok((host.acquire().await?, self.limits.network(cancel).await))
         })
         .await?;
-        let result = interruptible(cancel, self.response(u, 0)).await;
+        let result = interruptible(cancel, self.response_for(u, 0, release)).await;
         if result.is_err() {
             slot.congested = true;
         }

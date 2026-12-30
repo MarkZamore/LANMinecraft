@@ -43,8 +43,13 @@ unsafe extern "system" fn collect(
     true.into()
 }
 
-fn monitor_roundtrip(hwnd: HWND, host: &RefCell<Host>) -> WinResult<()> {
+pub(super) fn monitor_roundtrip(hwnd: HWND, host: &RefCell<Host>) -> WinResult<()> {
     unsafe {
+        let initial_popup = host
+            .borrow()
+            .popup
+            .as_ref()
+            .map(|list| list.test_geometry().0);
         let mut screens = Vec::<HMONITOR>::new();
         EnumDisplayMonitors(
             None,
@@ -71,25 +76,57 @@ fn monitor_roundtrip(hwnd: HWND, host: &RefCell<Host>) -> WinResult<()> {
             let work = info.rcWork;
             let width = (820 * dx as i32 / 96).min(work.right - work.left);
             let height = (560 * dy as i32 / 96).min(work.bottom - work.top);
-            let x = work.left + (work.right - work.left - width) / 2;
             let y = work.top + (work.bottom - work.top - height) / 2;
-            SetWindowPos(
-                hwnd,
-                None,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )?;
-            assert_eq!(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), monitor);
-            assert!(!IsWindowVisible(hwnd).as_bool());
-            assert_eq!(GetDpiForWindow(hwnd), dx);
-            SendMessageW(hwnd, WM_PAINT, None, None);
-            assert_eq!(
-                host.borrow().canvas.as_ref().unwrap().scale,
-                dx as f32 / 96.
-            );
+            let center = work.left + (work.right - work.left - width) / 2;
+            let mut anchor_offset = None;
+            for x in [center, work.left, work.right - width] {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+                assert_eq!(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), monitor);
+                assert!(!IsWindowVisible(hwnd).as_bool());
+                assert_eq!(GetDpiForWindow(hwnd), dx);
+                SendMessageW(hwnd, WM_PAINT, None, None);
+                let state = host.borrow();
+                assert_eq!(state.canvas.as_ref().unwrap().scale, dx as f32 / 96.);
+                if let Some(initial_popup) = initial_popup {
+                    let (list, expected, scale) = state.popup.as_ref().unwrap().test_geometry();
+                    assert_eq!(initial_popup, list);
+                    assert_eq!(GetWindow(list, GW_OWNER)?, hwnd);
+                    assert!(!IsWindowVisible(list).as_bool());
+                    assert_eq!(MonitorFromWindow(list, MONITOR_DEFAULTTONEAREST), monitor);
+                    let actual = frame(list)?;
+                    assert_eq!(actual, expected);
+                    // Translation along an unclipped edge must follow the
+                    // owner, even when only one monitor is present on CI.
+                    let mut origin = POINT::default();
+                    ClientToScreen(hwnd, &mut origin).ok()?;
+                    if actual.left > work.left && actual.right < work.right {
+                        let mut client = RECT::default();
+                        GetClientRect(hwnd, &mut client)?;
+                        let delta = actual.left - origin.x;
+                        if let Some((previous_width, previous_offset)) = anchor_offset
+                            && previous_width == client.right
+                        {
+                            assert_eq!(previous_offset, delta);
+                        }
+                        anchor_offset = Some((client.right, delta));
+                    }
+                    assert!(actual.left >= work.left && actual.right <= work.right);
+                    assert!(actual.top >= work.top && actual.bottom <= work.bottom);
+                    assert!(actual.bottom - actual.top <= (280. * scale).ceil() as i32);
+                    assert_eq!(scale, dx as f32 / 96.);
+                    assert_eq!(state.ui.visible_selection(), Some("22"));
+                } else {
+                    break;
+                }
+            }
             dpis.push(dx);
         }
         eprintln!("Screen round trip GetDpiForWindow: {dpis:?}");
@@ -97,7 +134,7 @@ fn monitor_roundtrip(hwnd: HWND, host: &RefCell<Host>) -> WinResult<()> {
     Ok(())
 }
 
-pub(super) fn verify(hwnd: HWND, host: &RefCell<Host>) -> WinResult<()> {
+pub(super) fn verify(hwnd: HWND, host: &RefCell<Host>, updates: &Sender<Model>) -> WinResult<()> {
     unsafe {
         let send = |message: u32, w: usize, l: LPARAM| {
             SendMessageW(hwnd, message, Some(WPARAM(w)), Some(l))
@@ -267,6 +304,28 @@ pub(super) fn verify(hwnd: HWND, host: &RefCell<Host>) -> WinResult<()> {
         assert_eq!(host.borrow().ui.history_viewport().1, 18.);
         wheel(60);
         assert_eq!(host.borrow().ui.history_viewport().1, 0.);
+        for page in 2..=6 {
+            wheel(-120 * 90);
+            paint();
+            assert_eq!(host.borrow().ui.history_viewport().2, page * 50);
+        }
+        let (_, deep, shown) = host.borrow().ui.history_viewport();
+        assert!(deep > 10000.);
+        updates
+            .send(Model {
+                changelog: (1..=560)
+                    .rev()
+                    .map(|n| (format!("Версия {n}"), format!("Запись {n}.")))
+                    .collect(),
+                ..Default::default()
+            })
+            .unwrap();
+        send(WM_TIMER, 1, LPARAM(0));
+        paint();
+        let (_, restored, rows) = host.borrow().ui.history_viewport();
+        assert_eq!(host.borrow().ui.model.changelog.len(), 560);
+        assert_eq!(restored, deep);
+        assert_eq!(rows, shown);
         host.borrow_mut().ui.focus_report();
         paint();
         send(WM_IME_CHAR, 'Ж' as usize, LPARAM(1));

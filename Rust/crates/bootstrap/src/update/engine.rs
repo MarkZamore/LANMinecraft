@@ -46,6 +46,7 @@ struct Store {
     updates: Arc<Dir>,
     name: String,
     gate: Mutex,
+    release_floor: u32,
 }
 impl Store {
     fn open(root: &Path, name: &str) -> Result<Self> {
@@ -64,6 +65,7 @@ impl Store {
             updates,
             name: name.to_string(),
             gate,
+            release_floor: env!("LAUNCHER_RELEASE").parse()?,
         })
     }
     fn current(root: &Path) -> Result<Self> {
@@ -175,6 +177,24 @@ impl Store {
             }))
     }
 
+    fn eligible(&self, m: &Manifest, current: &str) -> Result<bool> {
+        // During publication different caches can briefly serve different
+        // releases. Never run a lower release from latest or a stale Ready.
+        // An explicit local rollback uses the verified backup independently.
+        if m.release_number < self.release_floor || !m.available(current) || self.rejected(m)? {
+            return Ok(false);
+        }
+        // A rebuilt pointer with another commit but the same EXE would
+        // otherwise reach schedule() on every startup and fail before UI.
+        if let Some(file) = self.root.read(&self.name)?
+            && file.metadata()?.len() == m.size_bytes
+            && file_hash(&file)?.eq_ignore_ascii_case(&m.sha256)
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn staged(&self, include_ready: bool) -> Result<Vec<(Arc<Dir>, Manifest)>> {
         let mut sources = Vec::new();
         let mut add = |dir: Arc<Dir>| -> Result<()> {
@@ -231,8 +251,10 @@ impl Store {
         }) else {
             return Ok(None);
         };
-        if !m.available(commit) || self.rejected(m)? {
-            self.discard_obsolete(m, true)?;
+        if !self.eligible(m, commit)? {
+            // Antivirus may hold an obsolete duplicate open. It is ineligible
+            // even if the file cannot be removed until a later startup.
+            let _ = self.discard_obsolete(m, true);
             return Ok(None);
         }
         if !dir.path.ends_with("Ready") {
@@ -485,7 +507,14 @@ fn prestart_store(store: &Store, current: &str, game_in_use: bool) -> Result<Sta
         store.updates.write_atomic(RESTART, b"1")?;
         return Ok(Startup::Exit);
     }
-    if let Some(mut tx) = store.transaction()? {
+    // Do not schedule, discard, or try to repair an ambiguous installation
+    // from an incomplete journal. Open the current application first.
+    // confirm_store() will surface the error after the first frame and
+    // prevent a new automatic update until the journal is understood.
+    let Ok(transaction) = store.transaction() else {
+        return Ok(Startup::Continue);
+    };
+    if let Some(mut tx) = transaction {
         let new = matches_hash(&store.root, &store.name, &tx.target.sha256)?;
         if tx.phase == Phase::Confirmed {
             ensure!(new, "Изменился подтверждённый файл приложения");
@@ -923,9 +952,11 @@ fn check_with<S: Source>(
             ),
         )
         .await??;
+        if !progress(checking) {
+            return Err(Cancelled.into());
+        }
         let m = Manifest::parse(&data)?;
-        if !m.available(current)
-            || store.rejected(&m)?
+        if !store.eligible(&m, current)?
             || cached.as_ref().is_some_and(|old| {
                 old.release_number > m.release_number
                     || (old.commit_sha.eq_ignore_ascii_case(&m.commit_sha)
@@ -992,7 +1023,21 @@ fn check_with<S: Source>(
         result
     });
     match result {
-        Err(error) if cached.is_some() && !error.is::<Cancelled>() => Ok(cached),
+        Err(error) if !error.is::<Cancelled>() => {
+            // A failed read can complete just before the periodic cancellation
+            // tick. Closing must win even if a previous Ready is available.
+            notify(&mut progress, "Проверяем обновления", 0, 0)?;
+            if cached.is_some() {
+                let _guard = store
+                    .gate
+                    .lock(5000)?
+                    .context("Установка обновления занята")?;
+                if store.transaction()?.is_none() && !store.legacy_active()? {
+                    return Ok(Some(store.ready(current)?.ok_or(error)?));
+                }
+            }
+            Err(error)
+        }
         other => other,
     }
 }
