@@ -155,7 +155,7 @@ fn grouped(card: &mut Card) {
             vec![sample("extra", "An additional mod")],
         ),
     ];
-    card.playtime = "27:05".into();
+    card.playtime = "27 часов 5 минут".into();
     card.libraries.clear();
 }
 
@@ -173,7 +173,7 @@ pub(super) fn setup(m: &mut Model, root: &Path, profile: &str) {
             let mut extra = cards[0].clone();
             extra.id = "measure-5".into();
             cards.push(extra);
-            m.total_playtime = "135:25".into();
+            m.total_playtime = "135 часов 25 минут".into();
         }
         _ => unreachable!(),
     }

@@ -97,6 +97,7 @@ impl Controller {
                     self.hide_maintenance = Some(Instant::now() + Duration::from_millis(900));
                 }
             }
+            Action::CardDetails(id) => self.load_card_details(id),
             Action::Close => self.close(),
             Action::Answer { sequence, button } => {
                 if self

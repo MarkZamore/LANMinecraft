@@ -493,7 +493,7 @@ impl Ui {
         }
         if self.motion {
             paint |= self.marquee;
-            paint |= (self.catalog && self.model.loading_library
+            paint |= (self.catalog && self.model.loading_library && self.model.library.is_empty()
                 || !self.catalog
                     && (self.model.play.dots
                         || self.model.update.dots
@@ -720,6 +720,9 @@ impl Ui {
                         offset,
                         ..Default::default()
                     };
+                    if card.deferred {
+                        self.send(Action::CardDetails(card.id.clone()));
+                    }
                     self.card = Some(card.id.clone());
                     self.focus = Key::None;
                 }

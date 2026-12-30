@@ -97,6 +97,18 @@ fn real_hidden_hwnds_ready_once_modal_escape_and_toast_stack() -> WinResult<()> 
         let _ = send(parent, WM_PAINT, 0);
         assert!(host.borrow().popup.is_some());
         frame::monitor_roundtrip(parent, &host)?;
+        let list = host.borrow().popup.as_ref().unwrap().test_geometry().0;
+        host.borrow_mut().ui.motion = true;
+        let before = host.borrow().ui.list_motion();
+        let _ = send(list, WM_MOUSEWHEEL, 120 << 16);
+        assert_eq!(
+            host.borrow().ui.list_motion(),
+            (before.0 - 36., 0., before.2)
+        );
+        let _ = send(parent, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16);
+        assert_eq!(host.borrow().ui.list_motion(), before);
+        let _ = send(list, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16);
+        assert!(host.borrow().ui.list_motion().1 < 0.);
         assert!(actions.try_recv().is_err());
         for key in [13, 27, 115] {
             let _ = send(parent, WM_KEYDOWN, key);

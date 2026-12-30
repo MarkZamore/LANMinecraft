@@ -1,7 +1,7 @@
 use super::*;
 use url::Url;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Card {
     pub name: String,
     pub version_label: String,
@@ -11,9 +11,13 @@ pub struct Card {
     pub requirements: String,
     pub display_mod_count: usize,
     pub mod_count: usize,
+    #[serde(skip)]
     pub preview: Vec<u8>,
+    #[serde(skip)]
     pub mods: Vec<ModNode>,
+    #[serde(skip)]
     pub libraries: Vec<ModNode>,
+    #[serde(skip)]
     pub groups: Vec<Group>,
 }
 #[derive(Debug, Clone)]

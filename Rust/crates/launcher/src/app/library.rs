@@ -46,6 +46,21 @@ fn convert(entry: &lm_packs::CatalogEntry, card: lm_packs::Card) -> Card {
 }
 type History = Arc<[(String, String)]>;
 
+fn apply_index(catalog: &lm_packs::Catalog, order: &[String], existing: &mut Arc<[Card]>) {
+    merge_cards(order, existing, vec![]);
+    let group = |card: &Card| {
+        catalog
+            .find(&card.id)
+            .and_then(|entry| entry.library_group.as_deref())
+            .unwrap_or_default()
+    };
+    if existing.iter().any(|card| card.group != group(card)) {
+        for card in Arc::make_mut(existing) {
+            card.group = group(card).to_owned();
+        }
+    }
+}
+
 fn merge_cards(order: &[String], existing: &mut Arc<[Card]>, batch: Vec<Card>) {
     if batch.is_empty() && existing.iter().map(|c| &c.id).eq(order) {
         return;
@@ -161,6 +176,36 @@ impl Controller {
             }
         });
     }
+    pub(super) fn load_card_details(&self, id: String) {
+        let Some(entry) = self.catalog.find(&id).cloned() else {
+            return;
+        };
+        let Some(tile) = self.model.library.iter().find(|c| c.id == id && c.deferred) else {
+            return;
+        };
+        let preview = tile.preview.clone();
+        let lib = self.library.clone();
+        let tx = self.tx.clone();
+        self.workers.spawn_blocking(move || {
+            let loaded = lib.cached_card(&entry).map(|card| convert(&entry, card));
+            tx.post(move |app| {
+                let Some(pos) =
+                    app.model.library.iter().position(|c| {
+                        c.id == id && c.deferred && Arc::ptr_eq(&c.preview, &preview)
+                    })
+                else {
+                    return Ok(());
+                };
+                let mut card = loaded?;
+                let existing = &mut Arc::make_mut(&mut app.model.library)[pos];
+                card.group.clone_from(&existing.group);
+                card.added = existing.added;
+                card.playtime.clone_from(&existing.playtime);
+                *existing = card;
+                Ok(())
+            });
+        });
+    }
     pub(super) fn start_library(&mut self) -> Result<()> {
         let (http, stop, tx, lib) = (
             self.http.clone(),
@@ -181,15 +226,16 @@ impl Controller {
                     let mut stamps = std::collections::HashMap::new();
                     for entry in &old.packs {
                         if stop.load(Ordering::Acquire) { break; }
-                        if let Ok((card,stamp)) = lib.cached_preview(entry) {
+                        if let Ok((card,stamp,deferred)) = lib.startup_card(entry) {
                             if let Some(stamp) = stamp {
                                 stamps.insert(entry.relative_path.clone(),stamp);
                             }
-                            cached.push(convert(entry,card));
+                            cached.push(Card { deferred, ..convert(entry,card) });
                         }
                     }
                     tx.post(move |app| {
                         app.model.library = cached.into();
+                        log(&app.mc, &format!("Карточки из кеша: {} мс от запуска процесса.", app.trace.elapsed()));
                         app.refresh_times();
                         Ok(())
                     });
@@ -199,7 +245,10 @@ impl Controller {
             if stop.load(Ordering::Acquire) {
                 return;
             }
-            let catalog = catalog.unwrap_or(old);
+            let catalog = match catalog {
+                Ok(data)=>data,
+                Err(err)=>{let mut data=old; data.refresh_status=format!("локальный каталог: {err:#}");data}
+            };
             let current = catalog.clone();
             let order: Arc<[String]> = catalog
                 .packs
@@ -208,7 +257,8 @@ impl Controller {
                 .collect();
             let ids = order.clone();
             tx.post(move |app| {
-                merge_cards(&ids, &mut app.model.library, vec![]);
+                apply_index(&current,&ids,&mut app.model.library);
+                log(&app.mc,&format!("Библиотека: {}",current.refresh_status));
                 let result = app.catalog_loaded(current);
                 if result.is_err() {
                     app.startup = false;
@@ -216,7 +266,11 @@ impl Controller {
                 }
                 result
             });
-            let mut stream = stream::iter(catalog.packs)
+            let pending: Vec<_> = catalog.packs.iter()
+                .filter(|e| catalog.needs_preview_request(e,shown.get(&e.relative_path)))
+                .cloned().collect();
+            let pending_count = pending.len();
+            let mut stream = stream::iter(pending)
                 .map(|e| {
                     let (lib, http, stop) = (lib.clone(), http.clone(), stop.clone());
                     let stamp = shown.remove(&e.relative_path);
@@ -262,7 +316,7 @@ impl Controller {
                 log(
                     &app.mc,
                     &format!(
-                        "Список сборок готов: {} мс от запуска процесса.",
+                        "Список сборок готов: {} мс от запуска процесса. Запрошено манифестов карточек: {pending_count}.",
                         app.trace.elapsed()
                     ),
                 );
@@ -813,6 +867,39 @@ mod tests {
             Settings::open(&app.mc)?.get("selectedWorldRelativePath"),
             r"Мой клиент\Мир"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_group_changes_are_visible_without_reloading_manifests() -> Result<()> {
+        let mut catalog = lm_packs::Catalog::seed()?;
+        catalog.packs.truncate(2);
+        let mut view: Arc<[Card]> = catalog
+            .packs
+            .iter()
+            .map(|entry| Card {
+                id: entry.relative_path.clone(),
+                group: "old".into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>()
+            .into();
+        catalog.packs.reverse();
+        catalog.packs[0].library_group = Some("New".into());
+        let ids = catalog
+            .packs
+            .iter()
+            .map(|e| e.relative_path.clone())
+            .collect::<Vec<_>>();
+        apply_index(&catalog, &ids, &mut view);
+        assert_eq!(view[0].id, ids[0]);
+        assert_eq!(view[0].group, "New");
+        catalog.packs[0].library_group = Some("Again".into());
+        apply_index(&catalog, &ids, &mut view);
+        assert_eq!(view[0].group, "Again");
+        catalog.packs.clear();
+        apply_index(&catalog, &[], &mut view);
+        assert!(view.is_empty());
         Ok(())
     }
 

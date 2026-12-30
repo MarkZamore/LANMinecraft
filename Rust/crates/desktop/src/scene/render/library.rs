@@ -198,7 +198,7 @@ impl Ui {
             let time = if card.playtime.is_empty() {
                 String::new()
             } else {
-                format!("Время на сборке: {}", card.playtime)
+                format!("Сыграно на сборке: {}", card.playtime)
             };
             let time_width = c.metrics(&time, Body, 4096.).0 + 12.;
             let text_width = width - 108. - time_width;

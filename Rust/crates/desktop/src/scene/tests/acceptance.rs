@@ -3,6 +3,10 @@ use super::*;
 use std::{sync::Arc, time::Duration};
 
 impl Ui {
+    pub(crate) fn list_motion(&self) -> (f32, f32, f32) {
+        let s = &self.scroll[4];
+        (s.target, s.bounce, self.scroll[0].target)
+    }
     pub(crate) fn visible_selection(&self) -> Option<&str> {
         let combo = self.popup?;
         let selected = Key::Choice(
@@ -657,4 +661,46 @@ fn transitions_match_wpf_clock_and_controlled_wheel_frames() {
     ui.tick_at(start + Duration::from_millis(530));
     assert_eq!(ui.scroll[0].shown(), offset);
     assert!((ui.scroll[4].offset - offset).abs() < 0.001);
+}
+
+#[test]
+fn cached_tile_requests_details_only_when_opened() {
+    let (tx, rx) = channel();
+    let mut ui = Ui::new(
+        Model {
+            library: vec![Card {
+                id: "tile".into(),
+                deferred: true,
+                ..Default::default()
+            }]
+            .into(),
+            ..model()
+        },
+        tx,
+    );
+    ui.activate(Key::Library);
+    assert!(rx.try_recv().is_err());
+    ui.activate(Key::Card(0));
+    assert!(matches!(rx.try_recv(),Ok(Action::CardDetails(id)) if id=="tile"));
+}
+
+#[test]
+fn expanding_a_section_does_not_move_controls_above_it() {
+    on_surface(|canvas| {
+        let (tx, _rx) = channel();
+        let mut ui = Ui::new(model(), tx);
+        for i in 0..3 {
+            let coordinates = |ui: &Ui| {
+                [Key::Combo(0), Key::Suggest, Key::Section(i)]
+                    .map(|key| hit(ui, |k| *k == key).area.y)
+            };
+            draw(&mut ui, canvas, 820.);
+            let before = coordinates(&ui);
+            for amount in [0.05, 0.5, 1., 0.5, 0.] {
+                ui.reveal[i].value = amount;
+                draw(&mut ui, canvas, 820.);
+                assert_eq!(coordinates(&ui), before);
+            }
+        }
+    });
 }

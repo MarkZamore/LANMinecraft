@@ -482,6 +482,16 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Host>;
         if ptr.is_null() {
+            // The non-activating dropdown owns no Host. Windows may send
+            // wheel input to the hovered HWND despite mouse capture.
+            if msg == WM_MOUSEWHEEL
+                && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0
+                && let Ok(owner) = GetWindow(hwnd, GW_OWNER)
+                && GetWindowLongPtrW(owner, GWLP_USERDATA) != 0
+            {
+                // WM_MOUSEWHEEL already carries screen coordinates.
+                return SendMessageW(owner, msg, Some(w), Some(l));
+            }
             return DefWindowProcW(hwnd, msg, w, l);
         }
         if msg == WM_DESTROY {

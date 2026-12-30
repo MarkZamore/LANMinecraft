@@ -108,8 +108,21 @@ pub fn read(root: &Path) -> Result<Snapshot> {
 }
 
 pub fn format(ms: u64) -> String {
-    let minutes = ms / 60000;
-    format!("{}:{:02}", minutes / 60, minutes % 60)
+    fn unit(n: u64, forms: [&'static str; 3]) -> &'static str {
+        match (n % 100, n % 10) {
+            (11..=14, _) => forms[2],
+            (_, 1) => forms[0],
+            (_, 2..=4) => forms[1],
+            _ => forms[2],
+        }
+    }
+    let hours = ms / 3_600_000;
+    let minutes = ms / 60_000 % 60;
+    format!(
+        "{hours} {} {minutes} {}",
+        unit(hours, ["час", "часа", "часов"]),
+        unit(minutes, ["минута", "минуты", "минут"])
+    )
 }
 
 pub fn timestamp() -> Result<u64> {
@@ -396,9 +409,12 @@ mod tests {
     fn keeps_utf8_bom_and_escaped_ascii_key_compatibility() {
         let s = Snapshot::parse(b"\xef\xbb\xbf{\"Repo-\\u0041\":97500000}").unwrap();
         assert_eq!(s.get("repo-a"), 97_500_000);
-        assert_eq!(format(s.total), "27:05");
-        assert_eq!(format(59_999), "0:00");
-        assert_eq!(format(60_000), "0:01");
+        assert_eq!(format(s.total), "27 часов 5 минут");
+        assert_eq!(format(59_999), "0 часов 0 минут");
+        assert_eq!(format(60_000), "0 часов 1 минута");
+        assert_eq!(format((21 * 60 + 22) * 60_000), "21 час 22 минуты");
+        assert_eq!(format((112 * 60 + 11) * 60_000), "112 часов 11 минут");
+        assert_eq!(format((24 * 60 + 51) * 60_000), "24 часа 51 минута");
     }
     #[test]
     fn refuses_ambiguous_keys_bad_numbers_and_total_overflow() {

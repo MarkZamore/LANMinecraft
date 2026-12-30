@@ -35,6 +35,7 @@ pub struct Card {
     pub preview: Arc<[u8]>,
     pub added: bool,
     pub playtime: String,
+    pub deferred: bool,
     pub mods_title: String,
     /// Use one unnamed group for a flat list.
     pub groups: Vec<(String, Vec<ModNode>)>,
@@ -148,6 +149,7 @@ pub enum Action {
     /// Emitted once, after the first successful Direct2D EndDraw.
     Ready,
     MaintenancePresented,
+    CardDetails(String),
     Play {
         editing_name: bool,
     },

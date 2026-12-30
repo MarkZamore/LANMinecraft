@@ -1,0 +1,29 @@
+name: Refresh library preview hashes
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: catalog-preview-hashes
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.repository == 'MarkZamore/LANMinecraft'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - name: Update preview hashes without changing the pack list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python3 -B tools/catalog_previews.py --publish

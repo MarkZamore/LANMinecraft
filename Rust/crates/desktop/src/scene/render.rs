@@ -475,12 +475,8 @@ impl Ui {
             },
             editable,
         );
-        // WPF's unscrolled Auto grid reserves a DIP between its leading rows.
-        let gap = if self.reveal[..3].iter().all(|v| v.value == 0.) {
-            1.
-        } else {
-            0.
-        };
+        // Preserve the collapsed layout throughout section animations.
+        let gap = 1.;
         let y = y + gap;
         c.text(
             rect(24., y + 64., label_width, 20.),

@@ -4,6 +4,7 @@ mod card;
 mod collate;
 pub(crate) mod launch;
 mod memory;
+mod tiles;
 pub use card::*;
 pub use memory::MemoryPreview;
 
@@ -66,6 +67,15 @@ pub struct CatalogEntry {
     pub legacy_sources: Vec<Source>,
 }
 impl CatalogEntry {
+    // Group headings and order are applied directly from the live catalog.
+    fn same_card(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        let mut copy = self.clone();
+        copy.library_group.clone_from(&other.library_group);
+        copy == *other
+    }
     pub fn storage_id(&self) -> &str {
         self.legacy_id.as_deref().unwrap_or(&self.id)
     }
@@ -173,12 +183,36 @@ pub struct Catalog {
     pub packs: Vec<CatalogEntry>,
     #[serde(skip)]
     pub online: bool,
+    #[serde(skip)]
+    pub refresh_status: String,
+    #[serde(skip)]
+    transport_offline: bool,
+    #[serde(default, skip_serializing)]
+    preview_hashes: Value,
     #[serde(default)]
     pub known_relative_paths: Vec<String>,
     #[serde(default)]
     pub source_history: Vec<CatalogEntry>,
     #[serde(default)]
     pub effective_sources: Vec<CatalogEntry>,
+}
+
+fn contents(raw: &[u8]) -> Result<Vec<u8>> {
+    #[derive(Deserialize)]
+    struct Response {
+        encoding: String,
+        content: String,
+        size: u64,
+    }
+    let mut r: Response = serde_json::from_slice(raw)?;
+    ensure!(
+        r.encoding == "base64" && r.size <= INDEX_LIMIT,
+        "Неизвестный формат ответа"
+    );
+    r.content.retain(|c| c != '\n' && c != '\r');
+    let bytes = STANDARD.decode(r.content)?;
+    ensure!(bytes.len() as u64 == r.size, "Неполный каталог");
+    Ok(bytes)
 }
 
 impl Catalog {
@@ -341,6 +375,7 @@ struct Cache {
 
 /// A decoded, checksum-verified card already submitted to the window.
 /// Never used as authority for an installation or a game launch.
+#[derive(Serialize, Deserialize)]
 pub struct PreviewStamp {
     entry: CatalogEntry,
     manifest_digest: String,
@@ -348,7 +383,7 @@ pub struct PreviewStamp {
 
 impl PreviewStamp {
     fn matches(&self, entry: &CatalogEntry, raw: &str) -> bool {
-        &self.entry == entry && self.manifest_digest == sha(raw.as_bytes())
+        self.entry.same_card(entry) && self.manifest_digest == sha(raw.as_bytes())
     }
 }
 
@@ -390,19 +425,78 @@ impl Library {
         http: &Http,
         cancel: &AtomicBool,
     ) -> Result<Catalog> {
-        let fetched = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            http.get(&fresh(INDEX), INDEX_LIMIT, cancel),
-        )
-        .await;
-        check(cancel)?;
-        if let Ok(Ok(bytes)) = fetched
-            && let Ok(mut data) = Catalog::decode(&bytes, Some(&previous), false)
-        {
-            data.online = true;
-            save(&self.library("catalog.json")?, &data)?;
-            return Ok(data);
+        let mut previous = previous;
+        let mut failures = Vec::new();
+        let mut transport_offline = true;
+        // Query the branch through Contents first. Raw CDN responses can lag
+        // behind a branch update. Keep raw access for API quotas and outages.
+        let api = format!(
+            "https://api.github.com/repos/MarkZamore/LANMinecraft/contents/catalog.json?ref=pack-catalog&cache={}",
+            Uuid::new_v4().simple()
+        );
+        for (name, url, seconds) in [("GitHub API", api, 5), ("GitHub Raw", fresh(INDEX), 10)] {
+            check(cancel)?;
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(seconds),
+                http.get(&url, INDEX_LIMIT * 2, cancel),
+            )
+            .await;
+            check(cancel)?;
+            let result = response
+                .context("тайм-аут")
+                .and_then(|r| r)
+                .and_then(|raw| {
+                    let bytes = if name == "GitHub API" {
+                        contents(&raw)?
+                    } else {
+                        raw
+                    };
+                    let data = Catalog::decode(&bytes, Some(&previous), false)?;
+                    Ok((data, sha(&bytes)))
+                });
+            match result {
+                Ok((mut data, digest)) => {
+                    data.online = true;
+                    let state = if previous.packs == data.packs {
+                        "состав и порядок не изменились"
+                    } else {
+                        "каталог обновлён"
+                    };
+                    data.refresh_status = format!(
+                        "{name}, {state}, сборок {}, SHA256 {digest}",
+                        data.packs.len()
+                    );
+                    if let Err(err) = self
+                        .library("catalog.json")
+                        .and_then(|path| save(&path, &data))
+                    {
+                        data.refresh_status
+                            .push_str(&format!(", ошибка сохранения кеша: {err:#}"));
+                    }
+                    if !failures.is_empty() {
+                        data.refresh_status
+                            .push_str(&format!(", основной источник: {}", failures.join(", ")));
+                    }
+                    return Ok(data);
+                }
+                Err(err) => {
+                    transport_offline &= matches!(
+                        lm_io::HttpFailure::classify(&err),
+                        Some(lm_io::HttpFailure::Transport)
+                    ) || err.is::<tokio::time::error::Elapsed>();
+                    failures.push(format!(
+                        "{name}: {}",
+                        format!("{err:#}").split('?').next().unwrap_or_default()
+                    ));
+                }
+            }
         }
+        previous.online = false;
+        previous.transport_offline = transport_offline;
+        previous.refresh_status = format!(
+            "локальный кеш или встроенный каталог, {}",
+            failures.join(", ")
+        );
         Ok(previous)
     }
     fn cache(&self, source: &Source) -> Result<PathBuf> {
@@ -455,7 +549,7 @@ impl Library {
             .as_u64()
             .and_then(|n| usize::try_from(n).ok());
         let card = Card::decode(entry, &bytes, Some(rev), count, self.seed_path(entry).ok())?;
-        let stamp = (cache.entry == *entry).then(|| PreviewStamp {
+        let stamp = cache.entry.same_card(entry).then(|| PreviewStamp {
             entry: cache.entry,
             manifest_digest: sha(cache.manifest.as_bytes()),
         });
@@ -630,9 +724,37 @@ fn preview_reuse_requires_identical_source_metadata_and_manifest() -> Result<()>
     assert!(proof.matches(&entry, "first"));
     assert!(!proof.matches(&entry, "changed"));
     entry.library_group = Some("Другая группа".into());
+    // The launcher applies group changes directly even without a new bundle.
+    assert!(proof.matches(&entry, "first"));
+    entry.requirements_level = Some(
+        if entry.requirements_level.as_deref() == Some("low") {
+            "high"
+        } else {
+            "low"
+        }
+        .into(),
+    );
     assert!(!proof.matches(&entry, "first"));
     entry = proof.entry.clone();
     entry.source.repo.push_str("-new");
     assert!(!proof.matches(&entry, "first"));
+    Ok(())
+}
+
+#[test]
+fn contents_checks_encoding_length_and_replaces_offline_catalog() -> Result<()> {
+    let old = Catalog::seed()?;
+    let empty = br#"{"schemaVersion":1,"packs":[]}"#;
+    let raw = STANDARD.encode(empty);
+    let response = |size: usize| {
+        serde_json::to_vec(&json!({"size":size,"encoding":"base64","content":format!("{raw}\n")}))
+            .unwrap()
+    };
+    assert!(contents(&response(0)).is_err());
+    assert!(contents(b"{}").is_err());
+    let next = Catalog::decode(&contents(&response(empty.len()))?, Some(&old), false)?;
+    assert!(next.packs.is_empty() && next.effective_sources.is_empty());
+    let recovered = Catalog::decode(SEED, Some(&next), false)?;
+    assert_eq!(recovered.packs, old.packs);
     Ok(())
 }
