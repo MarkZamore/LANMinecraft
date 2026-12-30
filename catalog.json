@@ -14,9 +14,32 @@
       "requirementsLevel": "high"
     },
     {
+      "id": "minecraft-23",
+      "relativePath": "Fear Nightfall",
+      "libraryGroup": "Глобальные сборки",
+      "source": {
+        "owner": "MarkZamore",
+        "repo": "Fear-Nightfall",
+        "tag": "pack-latest"
+      },
+      "requirementsLevel": "high"
+    },
+    {
+      "id": "terrafirma-rebirth",
+      "numberedId": "minecraft-2",
+      "relativePath": "TerraFirma Rebirth 2",
+      "libraryGroup": "Глобальные сборки",
+      "source": {
+        "owner": "MarkZamore",
+        "repo": "TerraFirma-Rebirth-2",
+        "tag": "pack-latest"
+      },
+      "requirementsLevel": "high"
+    },
+    {
       "id": "minecraft-27",
       "relativePath": "Adventure in Orbit",
-      "libraryGroup": "Приключения и кампании",
+      "libraryGroup": "Сюжетные сборки",
       "source": {
         "owner": "MarkZamore",
         "repo": "Adventure-in-Orbit",
@@ -28,7 +51,7 @@
       "id": "attack-on-titan",
       "numberedId": "minecraft-7",
       "relativePath": "Awakening Of The Titans",
-      "libraryGroup": "Приключения и кампании",
+      "libraryGroup": "Сюжетные сборки",
       "source": {
         "owner": "MarkZamore",
         "repo": "Awakening-Of-The-Titans",
@@ -40,7 +63,7 @@
       "id": "caves-and-dungeons",
       "numberedId": "minecraft-4",
       "relativePath": "Caves and Dungeons",
-      "libraryGroup": "Приключения и кампании",
+      "libraryGroup": "Сюжетные сборки",
       "source": {
         "owner": "MarkZamore",
         "repo": "Caves-and-Dungeons",
@@ -49,15 +72,15 @@
       "requirementsLevel": "low"
     },
     {
-      "id": "minecraft-23",
-      "relativePath": "Fear Nightfall",
-      "libraryGroup": "Приключения и кампании",
+      "id": "minecraft-24",
+      "relativePath": "Nuclear Tech Reborn",
+      "libraryGroup": "Сюжетные сборки",
       "source": {
         "owner": "MarkZamore",
-        "repo": "Fear-Nightfall",
+        "repo": "Nuclear-Tech-Reborn",
         "tag": "pack-latest"
       },
-      "requirementsLevel": "high"
+      "requirementsLevel": "low"
     },
     {
       "id": "minecraft-17",
@@ -151,36 +174,13 @@
       "id": "better-than-wolves",
       "numberedId": "minecraft-8",
       "relativePath": "Better Than Wolves",
-      "libraryGroup": "Хардкор и технологии",
+      "libraryGroup": "Классика и альтернативные режимы",
       "source": {
         "owner": "MarkZamore",
         "repo": "Better-Than-Wolves",
         "tag": "pack-latest"
       },
       "requirementsLevel": "low"
-    },
-    {
-      "id": "minecraft-24",
-      "relativePath": "Nuclear Tech Reborn",
-      "libraryGroup": "Хардкор и технологии",
-      "source": {
-        "owner": "MarkZamore",
-        "repo": "Nuclear-Tech-Reborn",
-        "tag": "pack-latest"
-      },
-      "requirementsLevel": "low"
-    },
-    {
-      "id": "terrafirma-rebirth",
-      "numberedId": "minecraft-2",
-      "relativePath": "TerraFirma Rebirth 2",
-      "libraryGroup": "Хардкор и технологии",
-      "source": {
-        "owner": "MarkZamore",
-        "repo": "TerraFirma-Rebirth-2",
-        "tag": "pack-latest"
-      },
-      "requirementsLevel": "high"
     },
     {
       "id": "minecraft-25",
