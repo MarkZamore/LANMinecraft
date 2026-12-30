@@ -121,6 +121,138 @@ async fn existing_558_profile_roundtrips_without_steam() -> Result<()> {
     Ok(())
 }
 
+fn synthetic_account(offset: u64, name: &str) -> Account {
+    let id = lm_steam::SteamId::new(76_561_197_960_265_728 + offset).unwrap();
+    Account::new(id, name.to_owned())
+}
+
+async fn finish_cancelled_play(app: &mut Controller, queue: &mpsc::Receiver<Task>) -> Result<()> {
+    let error = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(task) = queue.try_recv() {
+                if let Err(error) = task(app) {
+                    break error;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await?;
+    assert_eq!(error.to_string(), "Операция отменена.");
+    assert_eq!(app.tasks, 0);
+    assert!(!app.model.preparing && !app.model.running);
+    assert_eq!(app.model.play.caption, "Играть");
+    assert!(lm_runtime::live_sessions(&app.mc)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn steam_launch_lost_session_and_relogin_never_revive_cancelled_play() -> Result<()> {
+    let profile = Profile::create("Steam прерван")?;
+    let (mut app, queue) = load_controller(
+        &profile.0,
+        &profile.0,
+        &profile.0.join("background.png"),
+        false,
+        false,
+        StartupTrace::begin(),
+    )?;
+    app.catalog_ready = true;
+    app.reload()?;
+    let settings = app.mc.join("Personal/settings.json");
+    let owner = synthetic_account(1, "PlayerOne");
+    let other = synthetic_account(2, "PlayerTwo");
+    // Use the Play handler directly without a Steam transport. The real
+    // background job waits on our pack lease before any I/O to a source.
+    let _lease = lm_packs::maintenance_lease(&app.mc, &app.model.selected_pack)?;
+    app.bind_account(Some(owner.clone()));
+    app.play(false)?;
+    let first = app.launch_cancel.clone();
+    assert!(app.model.preparing && app.tasks == 1);
+    assert_eq!(
+        app.launch_parameters(owner.id, &first),
+        Some(("Игрок".into(), 2))
+    );
+    app.action(Action::SaveName("FreshName".into()))?;
+    app.action(Action::SetMemory(1))?;
+    let saved = fs::read(&settings)?;
+    assert_eq!(
+        app.launch_parameters(owner.id, &first),
+        Some(("FreshName".into(), 1))
+    );
+    app.bind_account(None);
+    assert!(first.load(Ordering::Acquire));
+    assert!(app.context().is_none());
+    assert!(app.launch_parameters(owner.id, &first).is_none());
+    app.bind_account(Some(owner.clone()));
+    assert!(app.launch_parameters(owner.id, &first).is_none());
+    finish_cancelled_play(&mut app, &queue).await?;
+    assert_eq!(fs::read(&settings)?, saved);
+
+    app.play(false)?;
+    let second = app.launch_cancel.clone();
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(app.launch_parameters(owner.id, &first).is_none());
+    assert!(app.launch_parameters(owner.id, &second).is_some());
+    app.bind_account(None);
+    app.bind_account(Some(other.clone()));
+    assert!(second.load(Ordering::Acquire));
+    assert!(app.launch_parameters(owner.id, &second).is_none());
+    assert!(app.launch_parameters(other.id, &second).is_none());
+    finish_cancelled_play(&mut app, &queue).await?;
+    app.play(false)?;
+    let third = app.launch_cancel.clone();
+    assert!(app.launch_parameters(other.id, &third).is_some());
+    app.action(Action::Close)?;
+    assert!(third.load(Ordering::Acquire));
+    assert!(app.launch_parameters(other.id, &third).is_none());
+    finish_cancelled_play(&mut app, &queue).await?;
+    assert_eq!(fs::read(&settings)?, saved);
+    assert_eq!(
+        fs::read(app.mc.join("Personal/time.json"))?,
+        br#"{"old":9001}"#
+    );
+    drop(app);
+    let app = profile.open(false)?;
+    assert_eq!(app.model.name, "FreshName");
+    assert_eq!(app.model.memory_gb, 1);
+    assert_eq!(app.settings.get("previousPlayerName"), "Игрок");
+    assert_eq!(app.settings.data["futureField"]["test"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn steam_launch_final_check_uses_id_and_does_not_stop_an_active_game() -> Result<()> {
+    let profile = Profile::create("Steam перед JVM")?;
+    let mut app = profile.open(false)?;
+    let settings = app.mc.join("Personal/settings.json");
+    let saved = fs::read(&settings)?;
+    let owner = synthetic_account(1, "PlayerOne");
+    let other = synthetic_account(2, "PlayerTwo");
+    app.bind_account(Some(owner.clone()));
+    let token = app.launch_cancel.clone();
+    app.model.preparing = true;
+    app.bind_account(Some(synthetic_account(1, "Renamed")));
+    assert_eq!(app.model.steam_name.as_deref(), Some("Renamed"));
+    assert_eq!(
+        app.launch_parameters(owner.id, &token),
+        Some(("Игрок".into(), 2))
+    );
+    // Test an ID mismatch even without the normal preceding Offline event.
+    app.bind_account(Some(other));
+    assert!(app.launch_parameters(owner.id, &token).is_none());
+    app.model.preparing = false;
+    app.model.running = true;
+    app.bind_account(None);
+    app.bind_account(Some(owner));
+    app.refresh();
+    assert!(app.model.running && !app.model.can_play);
+    assert!(!app.closing && !app.stop.load(Ordering::Acquire));
+    assert_eq!(fs::read(&settings)?, saved);
+    Ok(())
+}
+
 #[tokio::test]
 async fn commands_between_frames_recheck_permissions_without_consuming_toasts() -> Result<()> {
     let profile = Profile::create("двойное действие")?;

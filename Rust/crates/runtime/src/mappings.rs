@@ -285,6 +285,11 @@ pub async fn resolve(
     title: &str,
 ) -> Result<Properties> {
     let candidate = Candidate::base(ctx, c, profile, title).context("Определение имён классов")?;
+    identity::validate_sharing(
+        ctx,
+        &candidate.properties,
+        candidate.targets.keys().map(String::as_str),
+    )?;
     candidate.verify(ctx, java, agent).await?;
     candidate
         .save(ctx, c, agent)

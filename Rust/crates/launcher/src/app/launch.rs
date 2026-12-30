@@ -129,13 +129,14 @@ impl Job {
         let (request, reply) = oneshot::channel();
         let warning = pack.warning.clone();
         let id = self.account.id;
+        let cancel = self.cancel.clone();
         self.tx.post(move |app| {
             if let Some(info) = warning {
                 log(&app.mc, &info);
                 app.notice("Сборка", &info);
             }
-            if !app.closing && app.account.as_ref().is_some_and(|a| a.id == id) {
-                let _ = request.send((app.nickname(), app.model.memory_gb, app.model.release));
+            if let Some((nickname, heap)) = app.launch_parameters(id, &cancel) {
+                let _ = request.send((nickname, heap, app.model.release));
             }
             Ok(())
         });
@@ -182,9 +183,10 @@ impl Job {
             .await?;
             drop(priority);
             let (ready, confirmed) = oneshot::channel();
+            let cancel = self.cancel.clone();
             self.tx.post(move |app| {
-                if !app.closing && app.account.as_ref().is_some_and(|a| a.id == id) {
-                    let _ = ready.send((app.nickname(), app.model.memory_gb));
+                if let Some(parameters) = app.launch_parameters(id, &cancel) {
+                    let _ = ready.send(parameters);
                 }
                 Ok(())
             });
@@ -207,6 +209,7 @@ impl Job {
                 Ok(())
             });
         }
+        ensure!(!self.cancel.load(Ordering::Acquire), "Запуск отменён");
         let mut worlds = lm_worlds::prepare_launch(&self.mc, &pack.instance_dir, &context)?;
         for warning in worlds.model_reset_warnings() {
             log(&self.mc, warning);
@@ -237,6 +240,27 @@ impl Job {
 }
 
 impl Controller {
+    pub(crate) fn bind_account(&mut self, account: Option<Account>) {
+        self.model.steam_name = account.as_ref().map(|a| a.persona.clone());
+        if account.is_none() {
+            self.launch_cancel.store(true, Ordering::Release);
+        }
+        self.account = account;
+    }
+
+    // The account which requested Play must still own the session both
+    // after the pack is ready and after preparing the JVM.
+    pub(super) fn launch_parameters(
+        &self,
+        owner: lm_steam::SteamId,
+        cancel: &AtomicBool,
+    ) -> Option<(String, u32)> {
+        if self.closing || cancel.load(Ordering::Acquire) || self.account.as_ref()?.id != owner {
+            return None;
+        }
+        Some((self.nickname(), self.model.memory_gb))
+    }
+
     pub fn nickname(&self) -> String {
         if self.model.name.is_empty() {
             self.account

@@ -1,6 +1,6 @@
 //! A snapshot and its exact Java and Steam pins live for an entire launch.
 use crate::{Descriptor, Preparation, store::*};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use lm_io::{safe_join, write_atomic};
 use serde_json::{Value, json};
 use std::{
@@ -470,13 +470,17 @@ async fn materialize(
         _leases: leases,
     })
 }
+mod transport_files;
+
 async fn install_transport(ctx: &Preparation<'_>, steam: &Value, sharing: bool) -> Result<String> {
+    ctx.request.check()?;
     let Some(row) = transport(steam, &ctx.desc.game, &ctx.desc.loader, sharing) else {
         ensure!(!sharing, "Отсутствует транспорт Steam для Java 8");
         return Ok(sha256(b"managed-transport-v1\0none"));
     };
+    transport_files::validate_pin(row, false)?;
+    let history = transport_files::history(steam)?;
     let file = segment(text(row, "fileName")?)?;
-    let tag = segment(text(row, "deliveryTag")?)?;
     let hash = text(row, "sha256")?;
     verify_hex(hash, 64)?;
     let size = row["sizeBytes"]
@@ -484,11 +488,7 @@ async fn install_transport(ctx: &Preparation<'_>, steam: &Value, sharing: bool) 
         .context("Неизвестный размер e4steam")?;
     let source = text(row, "downloadUrl")?;
     ensure!(
-        source == format!("https://github.com/MarkZamore/e4steam/releases/download/{tag}/{file}")
-            && file.ends_with(".jar")
-            && row["profile"] == steam["profile"]
-            && row["version"] == row["authorVersion"]
-            && size <= 256 << 20,
+        row["profile"] == steam["profile"] && row["version"] == row["authorVersion"],
         "Недостоверное происхождение e4steam"
     );
     let id = row["cacheFileId"]
@@ -500,9 +500,16 @@ async fn install_transport(ctx: &Preparation<'_>, steam: &Value, sharing: bool) 
             .join(id.to_string())
             .join(file),
     )?;
+    ensure!(
+        safe_join(
+            &ctx.request.minecraft,
+            &Path::new("Personal/Instances").join(ctx.request.name()?)
+        )? == ctx.request.instance,
+        "Неверная папка экземпляра Steam"
+    );
     let mods = safe_join(&ctx.request.instance, Path::new("mods"))?;
-    fs::create_dir_all(&mods)?;
     let dest = safe_join(&mods, Path::new(file))?;
+    let _parents = lm_io::guard_parents(&dest)?;
     let mut old = Vec::new();
     for item in fs::read_dir(&mods)? {
         let item = item?;
@@ -514,36 +521,34 @@ async fn install_transport(ctx: &Preparation<'_>, steam: &Value, sharing: bool) 
             continue;
         }
         let path = safe_join(&mods, Path::new(&item.file_name()))?;
-        if ["builds", "history", "java8Builds"]
-            .iter()
-            .flat_map(|k| steam[*k].as_array().into_iter().flatten())
-            .any(|a| {
-                a["fileName"]
-                    .as_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&name))
-                    && a["sha256"]
-                        .as_str()
-                        .is_some_and(|h| matches(&path, a["sizeBytes"].as_u64(), Some(h)))
-            })
-        {
-            old.push(path)
-        } else {
-            bail!("В папке mods есть несовместимый файл {name}");
-        }
+        old.push(transport_files::Retired::open(&path, &name, &history)?);
     }
+    let _cache_parents = lm_io::guard_parents(&cache)?;
     let spec = FileSpec::pinned(cache.clone(), source, size, hash)?;
     if matches(&dest, Some(size), Some(hash)) {
         if !spec.valid() {
-            write_atomic(&cache, &read(&dest, size)?)?;
+            let data = read(&dest, size)?;
+            ensure!(sha256(&data) == hash, "Изменился файл Steam");
+            ctx.request.check()?;
+            write_atomic(&cache, &data)?;
         }
     } else {
         spec.ensure(ctx, "Steam").await?;
         let data = read(&cache, size)?;
         ensure!(sha256(&data) == hash, "Изменился файл Steam");
+        ctx.request.check()?;
+        transport_files::preserve(ctx, &dest, file, &history)?;
+        ctx.request.check()?;
         write_atomic(&dest, &data)?;
     }
-    for path in old {
-        fs::remove_file(path)?;
+    let _current = File::options().read(true).share_mode(1).open(&dest)?;
+    ensure!(
+        matches(&dest, Some(size), Some(hash)),
+        "Установка Steam не подтверждена"
+    );
+    for retired in old {
+        ctx.request.check()?;
+        retired.remove()?;
     }
     Ok(sha256(
         format!(
@@ -668,3 +673,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod adapter_checks;
+#[cfg(test)]
+mod transport_checks;

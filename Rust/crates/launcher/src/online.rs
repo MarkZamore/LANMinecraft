@@ -125,9 +125,8 @@ impl Controller {
                 {
                     self.cancel_transfers();
                 }
-                self.model.steam_name = Some(account.persona.clone());
                 self.model.steam_hint.clone_from(&account.persona);
-                self.account = Some(account);
+                self.bind_account(Some(account));
                 self.network = Some(network);
                 self.publish();
                 if needs_reload {
@@ -135,9 +134,8 @@ impl Controller {
                 }
             }
             OnlineEvent::Offline(message) => {
-                self.model.steam_name = None;
                 self.model.steam_hint = message;
-                self.account = None;
+                self.bind_account(None);
                 self.world_status = Default::default();
                 self.network = None;
                 self.peers.clear();
@@ -145,7 +143,6 @@ impl Controller {
                 self.model.diagnostic_peers.clear();
                 self.model.unavailable_peers.clear();
                 self.cancel_transfers();
-                self.launch_cancel.store(true, Ordering::Release);
             }
             OnlineEvent::Peers(peers) => {
                 if self.account.is_none() {

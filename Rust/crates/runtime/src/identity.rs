@@ -73,6 +73,36 @@ pub(super) fn state_path(ctx: &Preparation<'_>) -> Result<PathBuf> {
             .join("adapter-state.json"),
     )
 }
+pub(super) fn validate_sharing<'a>(
+    ctx: &Preparation<'_>,
+    properties: &BTreeMap<String, String>,
+    targets: impl Iterator<Item = &'a str> + Clone,
+) -> Result<()> {
+    if !ctx.desc.sharing {
+        return Ok(());
+    }
+    let enabled = |key: &str| properties.get(key).is_some_and(|v| v == "true");
+    let verified = |key: &str| {
+        properties.get(key).is_some_and(|aliases| {
+            aliases
+                .split(',')
+                .map(str::trim)
+                .any(|alias| !alias.is_empty() && targets.clone().any(|name| name == alias))
+        })
+    };
+    ensure!(
+        enabled("lanPreserveWorldSettingsEnabled")
+            && enabled("lanPublishEnabled")
+            && enabled("steamDiscoveryEnabled")
+            && verified("integratedServerClasses")
+            && verified("playerListClasses")
+            && (ctx.desc.game != "1.18.2"
+                || enabled("pauseLegacyReportingEnabled") && verified("pauseScreenClasses")),
+        "Не удалось подтвердить сохранение настроек мира при сетевой игре"
+    );
+    Ok(())
+}
+
 fn cached(
     ctx: &Preparation<'_>,
     c: &Components,
@@ -134,7 +164,17 @@ fn cached(
             )?;
         }
     }
-    Ok(serde_json::from_value(props.clone())?)
+    let properties = serde_json::from_value(props.clone())?;
+    validate_sharing(
+        ctx,
+        &properties,
+        state["targets"]
+            .as_array()
+            .context("Нет проверенных классов")?
+            .iter()
+            .filter_map(|item| item["className"].as_str()),
+    )?;
+    Ok(properties)
 }
 fn icons(ctx: &Preparation<'_>, profile: &Profile) -> Result<Option<PathBuf>> {
     let game = &ctx.desc.game;
@@ -229,17 +269,6 @@ pub async fn prepare(
         } else {
             crate::mappings::resolve(ctx, c, profile, java, agent, title).await?
         };
-        ensure!(
-            !ctx.desc.sharing
-                || props
-                    .get("lanPreserveWorldSettingsEnabled")
-                    .is_some_and(|s| s == "true")
-                    && props.get("lanPublishEnabled").is_some_and(|s| s == "true")
-                    && props
-                        .get("steamDiscoveryEnabled")
-                        .is_some_and(|s| s == "true"),
-            "Не удалось подтвердить сохранение настроек мира при сетевой игре"
-        );
         if !props.is_empty() {
             args.push("-Dminecraft.portable.identity.enabled=true".into());
             for (k, v) in props {
@@ -247,6 +276,11 @@ pub async fn prepare(
             }
             args.push(format!("-javaagent:{}", agent.display()));
         }
+    } else {
+        ensure!(
+            !ctx.desc.sharing,
+            "Нет адаптера для сохранения настроек мира при сетевой игре"
+        );
     }
     args.push(format!("-Dlanminecraft.window.title={title}"));
     if let Some(jar) = icons(ctx, profile)? {
