@@ -23,17 +23,19 @@ Add-Type -Path @("$PSScriptRoot/RustKernelAudit/Trace.cs","$PSScriptRoot/RustKer
 [LauncherKernelAudit]::CheckLayout()
 $fixture = [KernelAuditReader]::new(101,202,'C:\test','probe')
 $fixture.SelfTest()
-if ($SelfTest) {
-    Write-Output '{"mode":"synthetic","decoder":"PASS","traceStarted":false,"launcherStarted":false}'
-    return
-}
-
 function Assert-PlainPath([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force
     while ($null -ne $item) {
         if ($item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected reparse point' }
-        $item = if ($item.PSIsContainer) { $item.Parent } else { $item.Directory }
+        $item = if ($item -is [IO.DirectoryInfo]) { $item.Parent } else { $item.Directory }
     }
+}
+
+if ($SelfTest) {
+    Assert-PlainPath $PSCommandPath
+    Assert-PlainPath $PSScriptRoot
+    Write-Output '{"mode":"synthetic","decoder":"PASS","traceStarted":false,"launcherStarted":false}'
+    return
 }
 
 function Invoke-Control([string]$Phase) {

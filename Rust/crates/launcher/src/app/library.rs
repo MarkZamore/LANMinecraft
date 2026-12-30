@@ -283,7 +283,13 @@ impl Controller {
                 self.trace.elapsed()
             ),
         );
-        self.select_current();
+        if self.resumed.is_some() {
+            // The active session already scheduled its own measurement.
+            // Re-announce with any compatibility alias from the new index.
+            self.publish();
+        } else {
+            self.select_current();
+        }
         if !self.model.running {
             let (stop, lib, catalog, mc, tx) = (
                 self.stop.clone(),
@@ -388,6 +394,9 @@ impl Controller {
             self.model.personal = personal;
             self.changed = true;
         }
+        if self.show_resumed() {
+            return Ok(());
+        }
         let find = |id: &str| {
             let key = id.to_lowercase();
             rows.iter().find(|b| b.relative_path.to_lowercase() == key)
@@ -489,6 +498,28 @@ impl Controller {
             "Применить настройки управления сборки.".into()
         };
     }
+    pub(super) fn publish_checked_hash(
+        &mut self,
+        generation: u64,
+        name: &str,
+        observed: Option<launch::Resumed>,
+        hash: String,
+    ) {
+        if self.closing
+            || self.generation != generation
+            || self.model.preparing
+            || self.model.running != observed.is_some()
+            || self.resumed != observed
+            || self.model.selected_pack != name
+        {
+            return;
+        }
+        if observed.is_some() && !matches!(observed, Some(launch::Resumed::One { .. })) {
+            return;
+        }
+        self.hash = hash;
+        self.publish();
+    }
     pub(crate) fn select_current(&mut self) {
         self.generation += 1;
         self.selection_cancel.store(true, Ordering::Release);
@@ -516,7 +547,8 @@ impl Controller {
         );
         let library = self.library.clone();
         let installed = self.installed;
-        if installed {
+        let resuming = self.resumed.is_some();
+        if installed && !self.model.running {
             let (preview, entries, pack, cancel, progress, http, mc) = (
                 library.clone(),
                 self.catalog.clone(),
@@ -546,7 +578,7 @@ impl Controller {
                 }
             });
         } else {
-            // Never advertise the previous selection while waiting for the index.
+            // Never advertise a stale hash during a session or selection change.
             self.publish();
         }
         let runtime = self.workers.clone();
@@ -574,28 +606,39 @@ impl Controller {
             if stop.load(Ordering::Acquire) {
                 return;
             }
+            let measured_name = name.clone();
             tx.post(move |app| {
                 if app.generation == generation {
                     let (recommended, hint) = profile.describe(app.model.memory_gb);
                     app.memory_profile = profile;
                     app.model.recommended_gb = Some(recommended);
                     app.model.memory_hint = hint;
-                    if !app.model.preparing && !app.model.running {
+                    if !app.model.preparing
+                        && app.model.running == resuming
+                        && app.model.selected_pack == measured_name
+                    {
                         app.game_version = game;
                         app.model.skin_hint = skin_hint(&app.game_version).into();
                     }
                 }
                 Ok(())
             });
-            let hash = library.pack_hash(&name, &stop).unwrap_or_default();
+            let mut hash = library.pack_hash(&name, &stop).unwrap_or_default();
             if stop.load(Ordering::Acquire) {
                 return;
             }
-            tx.post(move |app| {
-                if app.generation == generation && !app.model.preparing && !app.model.running {
-                    app.hash = hash;
-                    app.publish();
+            // Hashing hundreds of mods can outlive the game. Recheck process
+            // identity after the disk walk, including the start time on PID reuse.
+            let observed = resuming.then(|| {
+                if hash == "missing" {
+                    hash.clear();
                 }
+                lm_runtime::live_sessions(&mc)
+                    .map(|games| launch::Resumed::identify(&games))
+                    .unwrap_or(launch::Resumed::Unknown)
+            });
+            tx.post(move |app| {
+                app.publish_checked_hash(generation, &name, observed, hash);
                 Ok(())
             });
         });

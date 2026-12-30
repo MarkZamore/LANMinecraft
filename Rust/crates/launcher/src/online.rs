@@ -443,12 +443,28 @@ impl Controller {
             .find(|w| w.relative_path.to_string_lossy() == id)
             .context("Мир не найден")?
             .clone();
-        let session = self.transfer_session()?;
+        let mut session = self.transfer_session()?;
+        let remote_hash = self
+            .peers
+            .iter()
+            .find(|p| p.id == peer)
+            .map(|p| p.presence.pack_hash.clone())
+            .unwrap_or_default();
+        let library = self.library.clone();
+        let stop = self.stop.clone();
         let tx = self.tx.clone();
         self.sending = true;
         self.tasks += 1;
         self.transfer = Some(session.clone());
         self.workers.spawn_blocking(move || {
+            // Local mods may have changed since selection. A missing or
+            // unreadable hash is not a mismatch and cannot block a transfer.
+            if known_hash(&remote_hash) && !session.context.build_relative_path.is_empty() {
+                session.context.pack_hash = library
+                    .pack_hash(&session.context.build_relative_path, &stop)
+                    .unwrap_or_default();
+                log_pack_difference(&session.minecraft, &session.context.pack_hash, &remote_hash);
+            }
             let result = lm_worlds::transfer::send(&network, peer, &world.path, &session);
             tx.post(move |a| a.finish_transfer(Operation::SendWorld, result.map_err(Into::into)));
         });
@@ -565,6 +581,19 @@ impl Controller {
             })
         });
         Ok(())
+    }
+}
+
+fn known_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn log_pack_difference(mc: &Path, local: &str, remote: &str) {
+    if known_hash(local) && known_hash(remote) && !local.eq_ignore_ascii_case(remote) {
+        log(
+            mc,
+            "Pack hash mismatch (другая сборка). Передача мира разрешена.",
+        );
     }
 }
 

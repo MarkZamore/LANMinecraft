@@ -131,9 +131,21 @@ pub(super) fn verify(hwnd: HWND, host: &RefCell<Host>) -> WinResult<()> {
         };
         GetMonitorInfoW(monitor, &mut info).ok()?;
         let work = info.rcWork;
-        let width = ((work.right - work.left) / 2).max(px(820.));
-        let height = (work.bottom - work.top).max(px(560.));
         let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        let work_width = work.right - work.left;
+        let work_height = work.bottom - work.top;
+        let mut width = (work_width / 2).max(limits.ptMinTrackSize.x);
+        let mut height = work_height.max(limits.ptMinTrackSize.y);
+        if width > work_width || height > work_height {
+            // A high-DPI desktop can be smaller than the minimum in DIPs.
+            // Measure the OS-enforced size before testing both edge positions.
+            SetWindowPos(hwnd, None, work.left, work.top, width, height, flags)?;
+            let actual = frame(hwnd)?;
+            width = actual.right - actual.left;
+            height = actual.bottom - actual.top;
+            assert!(width >= work_width.min(limits.ptMinTrackSize.x));
+            assert!(height >= work_height.min(limits.ptMinTrackSize.y));
+        }
         for x in [work.left, work.right - width] {
             SetWindowPos(hwnd, None, x, work.top, width, height, flags)?;
             paint();
@@ -182,25 +194,49 @@ pub(super) fn verify(hwnd: HWND, host: &RefCell<Host>) -> WinResult<()> {
         );
         assert_eq!(max, HTMAXBUTTON);
         monitor_roundtrip(hwnd, host)?;
-        // Each synthetic message carries the dimensions of the next monitor.
-        // User32 keeps reporting the real screen DPI, so independently exercise
-        // the same HWND target with the corresponding scale after each move.
-        for target in [96usize, 120, 144, 192, dpi as usize] {
-            let factor = target as f32 / 96.;
-            let mut suggested = RECT {
-                left: work.left,
-                top: work.top,
-                right: work.left + (900. * factor) as i32,
-                bottom: work.top + (640. * factor) as i32,
-            };
-            send(
-                WM_DPICHANGED,
-                target | (target << 16),
-                LPARAM(std::ptr::from_mut(&mut suggested) as isize),
-            );
-            assert_eq!(frame(hwnd)?, suggested);
-            host.borrow_mut().paint(hwnd, factor)?;
-            assert_eq!(host.borrow().canvas.as_ref().unwrap().scale, factor);
+        // A synthetic DPI change doesn't expand the virtual desktop. User32
+        // limits oversized SetWindowPos requests to the system tracking size.
+        // Exercise the small Actions desktop even when running on a big screen.
+        let compact = RECT {
+            right: work.right.min(work.left + 1024),
+            bottom: work.bottom.min(work.top + 720),
+            ..work
+        };
+        for area in [compact, work] {
+            for target in [96usize, 120, 144, 192, dpi as usize] {
+                let factor = target as f32 / 96.;
+                let suggested = RECT {
+                    right: area.right.min(area.left + (900. * factor) as i32),
+                    bottom: area.bottom.min(area.top + (640. * factor) as i32),
+                    ..area
+                };
+                // Several DPIs can fill the same work area. Ensure that an
+                // ignored message would still fail the exact bounds assertion.
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    area.left + 1,
+                    area.top + 1,
+                    0,
+                    0,
+                    flags | SWP_NOSIZE,
+                )?;
+                let mut message_rect = suggested;
+                send(
+                    WM_DPICHANGED,
+                    target | (target << 16),
+                    LPARAM(std::ptr::from_mut(&mut message_rect) as isize),
+                );
+                assert_eq!(
+                    frame(hwnd)?,
+                    suggested,
+                    "target {target} DPI, area {area:?}"
+                );
+                // GetDpiForWindow still reports the physical monitor's DPI.
+                host.borrow_mut().paint(hwnd, factor)?;
+                assert_eq!(host.borrow().canvas.as_ref().unwrap().scale, factor);
+                assert!(!IsWindowVisible(hwnd).as_bool());
+            }
         }
         host.borrow_mut().ui.motion = false;
         host.borrow_mut().ui.update(Model {

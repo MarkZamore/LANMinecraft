@@ -12,6 +12,20 @@ pub struct Preset {
     pub sha256: String,
     pub entries: Vec<(String, String)>,
 }
+/// A confirmation only authorizes the displayed pack, bindings and input.
+pub struct PresetRequest {
+    pack: String,
+    preset: Preset,
+    options: Option<String>,
+}
+
+fn options_hash(file: &Path) -> Result<Option<String>> {
+    if file.try_exists()? {
+        Ok(Some(sha(&read(file, LIMIT)?)))
+    } else {
+        Ok(None)
+    }
+}
 fn mapping(line: &str) -> Option<(&str, &str)> {
     let (key, value) = line.strip_prefix("key_")?.split_once(':')?;
     (!key.is_empty()
@@ -201,15 +215,35 @@ impl Library {
             first_difference: difference,
         })
     }
-    pub fn apply_preset(&self, path: &str) -> Result<usize> {
+    pub fn preset_request(&self, path: &str) -> Result<PresetRequest> {
+        Ok(PresetRequest {
+            pack: path.to_owned(),
+            preset: self.preset(path)?.context("Нет пресета управления")?,
+            options: options_hash(&under(&self.instance(path)?, "options.txt")?)?,
+        })
+    }
+    pub fn apply_preset(&self, request: PresetRequest) -> Result<usize> {
+        let path = &request.pack;
         let _lease = self.lease(path)?;
         self.stopped(path)?;
         let root = self.pack(path)?;
         let preset = self.preset(path)?.context("Нет пресета управления")?;
         let options = under(&self.instance(path)?, "options.txt")?;
-        let original = if options.is_file() {
-            text(&options)?
+        ensure!(
+            request.preset == preset,
+            "Пресет управления изменился. Откройте его заново."
+        );
+        let original = if options.try_exists()? {
+            let bytes = read(&options, LIMIT)?;
+            ensure!(
+                request.options == Some(sha(&bytes)),
+                "Настройки игры изменились. Подтвердите замену заново."
+            );
+            String::from_utf8(bytes)?
+                .trim_start_matches('\u{feff}')
+                .to_owned()
         } else {
+            ensure!(request.options.is_none(), "Файл настроек был удалён.");
             initial(
                 &root,
                 &Descriptor::from_dir(&root)
@@ -220,6 +254,10 @@ impl Library {
         let (next, n) = preset.merge(&original);
         if n != 0 || !options.exists() {
             fs::create_dir_all(options.parent().unwrap())?;
+            ensure!(
+                options_hash(&options)? == request.options,
+                "Файл настроек изменился до записи."
+            );
             write_atomic(&options, next.as_bytes())?;
         }
         Ok(n)

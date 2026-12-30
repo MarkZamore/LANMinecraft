@@ -81,6 +81,7 @@ impl Controller {
                     self.preset_status();
                     return Ok(());
                 }
+                let request = self.library.preset_request(&pack)?;
                 self.ask(
                     "Заменить настройки управления пресетом сборки?",
                     "",
@@ -93,7 +94,7 @@ impl Controller {
                             && !app.model.preparing
                             && app.model.selected_pack == pack
                         {
-                            if let Err(err) = app.library.apply_preset(&pack) {
+                            if let Err(err) = app.library.apply_preset(request) {
                                 log(&app.mc, &format!("Пресет управления: {err:#}"));
                                 app.notice("Пресет управления не применился", &err.to_string());
                             }

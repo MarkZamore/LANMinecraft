@@ -37,7 +37,7 @@ mod sync;
 mod tests;
 pub mod transfer;
 pub use catalog::*;
-pub use controls::{Preset, PresetStatus};
+pub use controls::{Preset, PresetRequest, PresetStatus};
 use files::*;
 pub use maintenance::{maintenance_lease, published_pack};
 pub use manifest::*;

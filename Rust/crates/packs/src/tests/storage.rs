@@ -105,7 +105,8 @@ async fn personal_launch_merges_defaults_and_keeps_user_choices() -> Result<()> 
         .prepare(&catalog, PERSONAL, &http, &|_| {}, &stop)
         .await?;
     let game = pack.instance_dir.clone();
-    assert!(library.apply_preset(PERSONAL).is_err());
+    let apply = || library.apply_preset(library.preset_request(PERSONAL)?);
+    assert!(apply().is_err());
     drop(pack);
     let initial = fs::read_to_string(game.join("options.txt"))?;
     assert!(
@@ -119,8 +120,13 @@ async fn personal_launch_merges_defaults_and_keeps_user_choices() -> Result<()> 
             && !initial.contains("key_attack:L")
     );
     assert!(!library.preset_status(PERSONAL)?.is_applied);
-    assert_eq!(library.apply_preset(PERSONAL)?, 2);
-    assert_eq!(library.apply_preset(PERSONAL)?, 0);
+    let stale = library.preset_request(PERSONAL)?;
+    put(&game, "options.txt", b"key_attack:R\n")?;
+    assert!(library.apply_preset(stale).is_err());
+    assert_eq!(fs::read(game.join("options.txt"))?, b"key_attack:R\n");
+    put(&game, "options.txt", initial.as_bytes())?;
+    assert_eq!(apply()?, 2);
+    assert_eq!(apply()?, 0);
     let custom = b"key_attack:A\nlang:de_de\nrenderDistance:41\nresourcePacks:[\"file/my.zip\"]\n";
     put(&game, "options.txt", custom)?;
     assert!(library.preset_status(PERSONAL)?.is_applied);

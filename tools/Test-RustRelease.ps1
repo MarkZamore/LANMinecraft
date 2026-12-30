@@ -118,6 +118,9 @@ try {
         throw 'Invalid privilege level or DPI policy'
     }
     $ascii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+    if ($ascii.Contains("## 558`r`n- ") -or $ascii.Contains("## 558`n- ")) {
+        throw 'The release history must be fetched on demand, not embedded'
+    }
     foreach ($marker in '--track-playtime','--prune-playtime','LMHOST01','LMDESK01') {
         if (!$ascii.Contains($marker)) { throw "Missing launcher marker $marker" }
     }

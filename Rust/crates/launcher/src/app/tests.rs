@@ -2,8 +2,8 @@ use super::*;
 use crate::startup::StartupTrace;
 use serde_json::{Value, json};
 
-/// Run the application controller against a real on-disk profile. Do not
-/// initialize the HWND, start the SDK, contact GitHub or start a JVM.
+/// Run the application controller against a real on-disk profile. No HWND,
+/// SDK or GitHub. The optional LM_RESUME_JAVA fixture starts a waiting JVM.
 struct Profile(PathBuf);
 impl Profile {
     fn create(label: &str) -> Result<Self> {
@@ -270,6 +270,223 @@ async fn active_game_defers_prepared_update_and_blocks_edits() -> Result<()> {
     assert_eq!(app.settings.data, before);
     assert!(app.prompts.is_empty());
     assert!(!app.closing);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_session_keeps_live_pack_separate_from_saved_selection() -> Result<()> {
+    use launch::Resumed;
+    let profile = Profile::create("уже запущено")?;
+    let mut app = profile.open(true)?;
+    let active = "Запущенная сборка";
+    let pack = app.mc.join("Packs").join(active);
+    let jar = pack.join("mods/example.jar");
+    write_atomic(&jar, b"version1")?;
+    write_atomic(
+        &pack.join("portable-pack.json"),
+        br#"{"schemaVersion":1,"minecraftVersion":"1.7.10","loader":{"type":"vanilla"}}"#,
+    )?;
+    let previous = app.library.pack_hash(active, &app.stop)?;
+    write_atomic(&jar, b"version2")?;
+    let current = app.library.pack_hash(active, &app.stop)?;
+    assert_ne!(previous, current);
+    app.member.remove(active);
+    app.settings.set_membership(&app.member)?;
+    let settings = app.mc.join("Personal/settings.json");
+    let before = fs::read(&settings)?;
+    let game = lm_runtime::GameSession {
+        process_id: 101,
+        started_utc: chrono::Utc::now(),
+        pack_relative_path: active.to_owned(),
+        playtime_repository: None,
+        component_hashes: vec![],
+        component_revision: None,
+    };
+    let binding = Resumed::identify(std::slice::from_ref(&game));
+    app.resumed = Some(binding.clone());
+    app.catalog_ready = true;
+    app.reload()?;
+    assert_eq!(app.model.selected_pack, active);
+    assert_eq!(app.member.client_relative_path, "Мой клиент");
+    assert!(app.model.packs.iter().any(|p| p.id == active));
+    app.generation = 4;
+    let mut reused = game.clone();
+    reused.started_utc += chrono::Duration::seconds(60);
+    let another = Resumed::identify(std::slice::from_ref(&reused));
+    let ambiguous = Resumed::identify(&[game, reused]);
+    assert_eq!(ambiguous, Resumed::Unknown);
+    for (generation, name, observed) in [
+        (3, active, Some(binding.clone())),
+        (4, "Мой клиент", Some(binding.clone())),
+        (4, active, Some(another)),
+        (4, active, Some(ambiguous.clone())),
+        (4, active, None),
+    ] {
+        app.publish_checked_hash(generation, name, observed, previous.clone());
+        assert!(app.wire_presence().pack_hash.is_empty());
+    }
+    app.publish_checked_hash(4, active, Some(binding), current.clone());
+    assert_eq!(app.wire_presence().pack_hash, current);
+    assert_eq!(app.wire_presence().pack_name, active);
+    app.resumed = Some(ambiguous);
+    app.reload()?;
+    app.select_current();
+    assert!(app.wire_presence().pack_hash.is_empty());
+    assert!(app.wire_presence().pack_name.is_empty());
+    assert!(app.model.packs.is_empty());
+    assert_eq!(before, fs::read(&settings)?);
+    drop(app);
+    if let Some(java) = std::env::var_os("LM_RESUME_JAVA") {
+        waiting_jvm(&profile, Path::new(&java), active, &current).await?;
+        assert_eq!(before, fs::read(settings)?);
+    }
+    Ok(())
+}
+
+async fn waiting_jvm(profile: &Profile, java: &Path, active: &str, hash: &str) -> Result<()> {
+    use std::process::{Child, Command, Stdio};
+    struct Waiting(Child);
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            for _ in 0..50 {
+                if self.0.try_wait().is_ok_and(|s| s.is_some()) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let target = project.join("artifacts/agent-runs/rust-migration/target");
+    ensure!(
+        profile
+            .0
+            .canonicalize()?
+            .starts_with(target.canonicalize()?)
+    );
+    ensure!(java.is_absolute() && java.ends_with("java.exe"));
+    let mc = profile.0.join("Minecraft");
+    let dir = mc.join("Personal/Temp/ResumeQA");
+    fs::create_dir_all(&dir)?;
+    write_atomic(
+        &dir.join("Wait.java"),
+        br#"class Wait {
+            public static void main(String[] args) throws Exception {
+                java.nio.file.Files.writeString(java.nio.file.Path.of("ready"), "started");
+                System.in.read();
+            }
+        }"#,
+    )?;
+    let mut command = Command::new(java);
+    for key in [
+        "JDK_JAVA_OPTIONS",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "CLASSPATH",
+    ] {
+        command.env_remove(key);
+    }
+    for key in ["TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
+        command.env(key, &dir);
+    }
+    let child = Waiting(
+        command
+            .current_dir(&dir)
+            .args([
+                "-Xms8m",
+                "-Xmx64m",
+                "-XX:ActiveProcessorCount=2",
+                "-XX:-UsePerfData",
+                "-Djava.awt.headless=true",
+                "-Duser.home=.",
+                "-Djava.io.tmpdir=.",
+                "Wait.java",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    let pid = child.0.id();
+    let session =
+        json!({"ProcessId":pid, "StartedUtc":chrono::Utc::now(),"PackRelativePath":active});
+    write_atomic(
+        &mc.join(format!("Personal/ClientSessions/{pid}.json")),
+        &serde_json::to_vec(&session)?,
+    )?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !dir.join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let mut child = Some(child);
+    let live = lm_runtime::live_sessions(&mc)?;
+    assert_eq!(live.len(), 1);
+    let (mut app, queue) = load_controller(
+        &profile.0,
+        &profile.0,
+        &profile.0.join("background.png"),
+        true,
+        false,
+        StartupTrace::begin(),
+    )?;
+    app.catalog_ready = true;
+    app.reload()?;
+    app.resume(live);
+    // A second catalog/account refresh must not replace a live selection.
+    app.reload()?;
+    for running in [true, false] {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                while let Ok(work) = queue.try_recv() {
+                    work(&mut app).unwrap();
+                }
+                if app.model.running == running && !app.hash.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        if running {
+            assert_eq!(app.wire_presence().pack_hash, hash);
+            assert_eq!(app.wire_presence().pack_name, active);
+            assert_eq!(app.game_version, "1.7.10");
+            // Close our only Windows process handle before the exit poll.
+            drop(child.take());
+        } else {
+            assert_eq!(app.model.selected_pack, "Мой клиент");
+            assert_ne!(app.wire_presence().pack_hash, hash);
+            assert!(app.resumed.is_none() && !app.model.packs.iter().any(|p| p.id == active));
+        }
+    }
+    println!("JVM resume verified, active SHA256={hash}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hash_difference_only_warns_when_both_hashes_are_known() -> Result<()> {
+    use crate::online::log_pack_difference;
+    let profile = Profile::create("отличие хешей")?;
+    let mc = profile.0.join("Minecraft");
+    let local = "a".repeat(64);
+    let remote = "b".repeat(64);
+    let path = mc.join("Personal/Logs/logs.log");
+    for value in ["", "missing", "bad", &"z".repeat(64), &local.to_uppercase()] {
+        log_pack_difference(&mc, &local, value);
+        log_pack_difference(&mc, value, &local);
+    }
+    assert!(!path.exists());
+    log_pack_difference(&mc, &local, &remote);
+    let line = fs::read_to_string(path)?;
+    assert!(line.contains("Pack hash mismatch (другая сборка)"));
+    assert!(!line.contains(&local) && !line.contains(&remote));
     Ok(())
 }
 

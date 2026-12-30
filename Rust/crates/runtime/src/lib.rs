@@ -92,16 +92,7 @@ impl LaunchRequest {
     }
 }
 fn source_release() -> u32 {
-    include_str!("../../../../Program/Changelog.md")
-        .lines()
-        .find_map(|s| {
-            s.trim_start_matches('\u{feff}')
-                .strip_prefix("## ")?
-                .trim()
-                .parse()
-                .ok()
-        })
-        .unwrap_or(0)
+    env!("LAUNCHER_RELEASE").parse().expect("release number")
 }
 
 #[derive(Clone, Debug)]

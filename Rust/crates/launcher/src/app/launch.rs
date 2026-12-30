@@ -5,6 +5,32 @@ use lm_worlds::WorldSession;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
 
+/// A running Java process may belong to a pack other than the one in
+/// settings.json. Only a unique process verified by live_sessions can own
+/// the advertised pack while the launcher is attached to an existing game.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Resumed {
+    Unknown,
+    One {
+        pid: u32,
+        started: chrono::DateTime<chrono::Utc>,
+        pack: String,
+    },
+}
+
+impl Resumed {
+    pub(super) fn identify(live: &[GameSession]) -> Self {
+        match live {
+            [game] => Self::One {
+                pid: game.process_id,
+                started: game.started_utc,
+                pack: game.pack_relative_path.clone(),
+            },
+            _ => Self::Unknown,
+        }
+    }
+}
+
 fn playtime_key<'a>(catalog: &'a Catalog, name: &str, pack: &PreparedPack) -> Option<&'a str> {
     let entry = catalog.find(name)?;
     let source = pack.source.as_ref()?.key();
@@ -334,13 +360,18 @@ impl Controller {
         }
         self.model.running = true;
         self.http.limits().set_playing(true);
-        self.publish();
         self.resume(active);
         Ok(false)
     }
-    fn exited(&mut self) -> Result<()> {
+    pub(super) fn exited(&mut self) -> Result<()> {
         self.world_status = Default::default();
         self.model.running = false;
+        if self.resumed.take().is_some() {
+            self.selection_cancel.store(true, Ordering::Release);
+            self.model.selected_pack.clear();
+            self.hash.clear();
+            self.game_version.clear();
+        }
         self.http.limits().set_playing(false);
         self.publish();
         if self.restart_after_launch()? {
@@ -350,8 +381,32 @@ impl Controller {
         self.select_current();
         Ok(())
     }
+    pub(super) fn show_resumed(&mut self) -> bool {
+        let Some(binding) = &self.resumed else {
+            return false;
+        };
+        self.model.packs.clear();
+        self.model.selected_pack.clear();
+        self.installed = false;
+        if let Resumed::One { pack, .. } = binding {
+            // A hidden pack is visible only while it is running. Neither
+            // membership nor the user's saved next choice changes here.
+            self.model.packs.push(choice(pack, pack));
+            self.model.selected_pack.clone_from(pack);
+            self.installed = true;
+        }
+        true
+    }
+    fn bind_resumed(&mut self, binding: Resumed) {
+        self.resumed = Some(binding);
+        self.world_status = Default::default();
+        self.show_resumed();
+        self.select_current();
+    }
     pub(super) fn resume(&mut self, live: Vec<GameSession>) {
         let (tx, mc) = (self.tx.clone(), self.mc.clone());
+        let mut binding = Resumed::identify(&live);
+        self.bind_resumed(binding.clone());
         for session in &live {
             if let Some(key) = &session.playtime_repository
                 && let Ok(start) = playtime::timestamp()
@@ -362,9 +417,22 @@ impl Controller {
         self.workers.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if lm_runtime::live_sessions(&mc).is_ok_and(|games| games.is_empty()) {
-                    tx.post(Self::exited);
-                    break;
+                let active = match lm_runtime::live_sessions(&mc) {
+                    Ok(games) if games.is_empty() => {
+                        tx.post(Self::exited);
+                        break;
+                    }
+                    Ok(games) => Resumed::identify(&games),
+                    Err(_) => Resumed::Unknown,
+                };
+                if active != binding {
+                    binding = active.clone();
+                    tx.post(move |app| {
+                        if !app.closing && app.resumed.is_some() {
+                            app.bind_resumed(active);
+                        }
+                        Ok(())
+                    });
                 }
             }
         });

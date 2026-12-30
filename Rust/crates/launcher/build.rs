@@ -1,9 +1,10 @@
-use std::{env, fs, process::Command};
+#[path = "../../build/release.rs"]
+mod release;
+use std::{env, process::Command};
 fn main() {
     let icon = "../../../Program/Assets/icon.ico";
     let manifest = "../../../Program/app.manifest";
-    let changes = "../../../Program/Changelog.md";
-    for path in [icon, manifest, changes, "../../../.git/HEAD"] {
+    for path in [icon, manifest, "../../../.git/HEAD"] {
         println!("cargo:rerun-if-changed={path}");
     }
     println!("cargo:rerun-if-env-changed=LANMINECRAFT_COMMIT");
@@ -27,16 +28,8 @@ fn main() {
         env::var_os("CARGO_FEATURE_SELF_UPDATE").is_none() || !commit.is_empty(),
         "Не указан коммит выпуска"
     );
-    let version = fs::read_to_string(changes)
-        .unwrap()
-        .lines()
-        .find_map(|s| s.strip_prefix("## "))
-        .unwrap()
-        .trim()
-        .parse::<u16>()
-        .unwrap();
+    let version = release::number();
     println!("cargo:rustc-env=LAUNCHER_COMMIT={commit}");
-    println!("cargo:rustc-env=LAUNCHER_RELEASE={version}");
     let mut resource = winresource::WindowsResource::new();
     println!("cargo:rerun-if-changed=../../../Program/Assets/Fonts/OFL.txt");
     resource
