@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.Eventing.Reader;
@@ -11,11 +12,23 @@ public sealed class KernelAuditReader {
     readonly string root, token;
     readonly Dictionary<string,string> devices = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<(int,string),string> objects = new(), keys = new(), names = new();
+    readonly Dictionary<string,int> opened = new();
+    readonly Dictionary<string,List<int>> pending = new();
+    int sequence;
+    public int ResolvedByFileKey {get;private set;}
+    public int PendingKeyWrites => pending.Values.Sum(items=>items.Count);
     readonly Dictionary<(Guid,int,int),Dictionary<string,int>> fields = new();
     readonly HashSet<string> probes = new();
     public Dictionary<string,int> Counts {get;} = new();
     public Dictionary<string,int> OutsideScope {get;} = new();
     public Dictionary<string,int> Diagnostics {get;} = new();
+    public Dictionary<string,int> StackFamilies {get;} = new();
+    readonly Dictionary<long,(int length,string family)> images = new();
+    readonly HashSet<string> unknownObjects = new(), unknownKeys = new();
+    public int UnknownObjects => unknownObjects.Count;
+    public int UnknownKeys => unknownKeys.Count;
+    public int ModuleSamples {get;private set;}
+    public bool ModuleSampleUnavailable {get;private set;}
     public string[] ProofNames => probes.OrderBy(s=>s).ToArray();
     public int OtherPid {get;private set;}
     public int UnknownSchema {get;private set;}
@@ -25,6 +38,54 @@ public sealed class KernelAuditReader {
     public int ProductOutside {get;private set;}
     public int RequiresReview {get;private set;}
     public int Proofs => probes.Count;
+    // Fixed names only. A stack frame indicates the presence of a module
+    // in a request, never exclusive ownership of a path or its contents.
+    static readonly string[] modules = {
+        "cryptnet.dll","crypt32.dll","wintrust.dll","winhttp.dll","wininet.dll","schannel.dll",
+        "steam_api64.dll","dwrite.dll","d2d1.dll","d3d11.dll","dxgi.dll","imm32.dll",
+        "msctf.dll","combase.dll","ole32.dll","shell32.dll","shcore.dll","user32.dll",
+        "gdi32full.dll","uxtheme.dll","ncrypt.dll","bcrypt.dll","ws2_32.dll","wsock32.dll",
+        "dnsapi.dll","sechost.dll","profapi.dll","lanminecraft.exe"
+    };
+    public void ObserveModules() {
+        try {
+            using var process=Process.GetProcessById(subject);
+            var table=new Dictionary<long,(int,string)>();
+            foreach (ProcessModule m in process.Modules) {
+                var family=Array.Find(modules,x=>String.Equals(x,m.ModuleName,StringComparison.OrdinalIgnoreCase));
+                if (family!=null) table[m.BaseAddress.ToInt64()]=(m.ModuleMemorySize,family);
+            }
+            lock(images) foreach(var e in table) images[e.Key]=e.Value;
+            ModuleSamples++;
+        } catch (Exception) { ModuleSampleUnavailable=true; }
+    }
+    void SummarizeStack(IntPtr record,string category) {
+        int count=(ushort)Marshal.ReadInt16(record,84);
+        var extra=Marshal.ReadIntPtr(record,88);
+        var label="absent";
+        if (count>0 && count<1024 && extra!=IntPtr.Zero) {
+            for(int i=0;i<count;i++) {
+                var item=extra+16*i;
+                if (Marshal.ReadInt16(item,2)!=6) continue; // EVENT_HEADER_EXT_TYPE_STACK_TRACE64
+                int size=(ushort)Marshal.ReadInt16(item,6);
+                var addresses=Marshal.ReadIntPtr(item,8);
+                if (addresses==IntPtr.Zero || size<16) continue;
+                label="no-known-frame";
+                var frames=new HashSet<string>();
+                lock (images) {
+                    for(int j=8;j+8<=size;j+=8) {
+                        long address=Marshal.ReadInt64(addresses,j);
+                        if (address<=0) continue;
+                        foreach(var e in images)
+                            if (address>=e.Key && address-e.Key<e.Value.length) frames.Add(e.Value.family);
+                    }
+                }
+                if (frames.Count>0) label=String.Join("+",modules.Where(frames.Contains));
+                break;
+            }
+        }
+        Add(StackFamilies,category+"/"+label);
+    }
     public KernelAuditReader(int subjectPid, int controlPid, string install, string probeToken) {
         subject=subjectPid; control=controlPid;
         token=probeToken.ToLowerInvariant();
@@ -46,50 +107,86 @@ public sealed class KernelAuditReader {
             fields[(metadata.Id,(int)item.Id,item.Version)] = index;
         }
     }
-    public void Read(string path) {
-        var query = new EventLogQuery(path,PathType.FilePath,"*") {ReverseDirection=false};
-        using var reader = new EventLogReader(query);
-        var clock = Stopwatch.StartNew();
-        for (int i=0; i<500000; i++) {
-            if (clock.Elapsed.TotalSeconds>75) throw new TimeoutException("Event decoding cap");
-            using var record = reader.ReadEvent();
-            if (record == null) return;
-            Guid provider = record.ProviderId.GetValueOrDefault();
+    [StructLayout(LayoutKind.Sequential)]
+    struct PropertyAddress {
+        public ulong Name;
+        public uint ArrayIndex, Reserved;
+    }
+    [DllImport("tdh")]
+    static extern uint TdhGetPropertySize(IntPtr record, uint contexts, IntPtr context,
+        uint count, ref PropertyAddress field, out uint size);
+    [DllImport("tdh")]
+    static extern uint TdhGetProperty(IntPtr record, uint contexts, IntPtr context,
+        uint count, ref PropertyAddress field, uint size, [Out] byte[] buffer);
+
+    static string Value(IntPtr record, string name) {
+        IntPtr n = Marshal.StringToHGlobalUni(name);
+        try {
+            var address = new PropertyAddress {Name=(ulong)n.ToInt64(),ArrayIndex=uint.MaxValue};
+            uint code=TdhGetPropertySize(record,0,IntPtr.Zero,1,ref address,out var size);
+            if (code!=0) throw new System.ComponentModel.Win32Exception((int)code);
+            if (size>65536) throw new InvalidDataException("TDH size");
+            if (size==0) return "";
+            byte[] data = new byte[size];
+            code=TdhGetProperty(record,0,IntPtr.Zero,1,ref address,size,data);
+            if (code!=0) throw new System.ComponentModel.Win32Exception((int)code);
+            if (name is "FileName" or "FilePath" or "KeyName" or "BaseName" or "RelativeName" or "ValueName")
+                return System.Text.Encoding.Unicode.GetString(data).TrimEnd('\0').ToLowerInvariant();
+            return data.Length switch {
+                4 => BitConverter.ToUInt32(data).ToString(),
+                8 => BitConverter.ToUInt64(data).ToString(),
+                _ => throw new InvalidDataException("TDH number")
+            };
+        } finally { Marshal.FreeHGlobal(n); }
+    }
+    public int DroppedHeaders {get;private set;}
+    public int AcceptedHeaders {get;private set;}
+    public int BadDecode {get;private set;}
+    public void Accept(IntPtr record) {
+        try {
+            Guid provider = Marshal.PtrToStructure<Guid>(record+24);
             bool file = provider == LauncherKernelAudit.FileProvider;
-            if (!file && provider != LauncherKernelAudit.RegistryProvider) continue;
-            int pid = record.ProcessId.GetValueOrDefault();
-            int id = record.Id;
+            if (!file && provider != LauncherKernelAudit.RegistryProvider) return;
+            int pid = Marshal.ReadInt32(record,12);
+            int id = (ushort)Marshal.ReadInt16(record,40);
             if (pid != subject && pid != control) {
-                // Header metadata only. Never decode a different PID's payload.
-                OtherPid++;
+                DroppedHeaders++;
                 var scope = pid<=0 ? "no-pid" : pid==4 ? "system" : "other";
                 Add(OutsideScope,(file ? "file/" : "registry/")+id+"/"+scope);
-                continue;
+                return;
             }
-            if (pid==subject) {
-                SubjectEvents++;
-                if (!file) SubjectRegistryEvents++;
-            }
-            if (file && id is not (10 or 11 or 12 or 13 or 14 or 16 or 17 or 18 or 19 or 26 or 27 or 28 or 29 or 30 or 31 or 33)) continue;
-            if (!file && id is not (1 or 2 or 3 or 5 or 6 or 11 or 13 or 15)) continue;
-            if (!fields.TryGetValue((provider,id,record.Version.GetValueOrDefault()),out var map)) {
-                UnknownSchema++; continue;
-            }
-            var props = record.Properties;
-            // Never format a complete record. No registry value data, SID,
-            // command line, names of arbitrary files or full paths leave here.
-            string Field(string n) => map.TryGetValue(n,out var j) && j < props.Count ?
-                (props[j].Value?.ToString() ?? "").TrimEnd('\0').ToLowerInvariant() : "";
-            if (file) {
-                string name = Field("FileName");
-                if (name=="") name=Field("FilePath");
-                FileEvent(pid,id,Field("FileObject"),Field("FileKey"),name,Field("InfoClass"),Field("IOFlags"));
-            } else {
-                RegistryEvent(pid,id,Field("KeyObject"),Field("KeyName"),Field("BaseName"),
-                    Field("RelativeName"),Field("ValueName"),Field("Status"),Field("Disposition"),Field("BaseObject"));
-            }
+            if (++AcceptedHeaders>500000) { BadDecode++; return; }
+            Decode(record,provider,file,id);
+        } catch (System.ComponentModel.Win32Exception error) {
+            BadDecode++;
+            Add(Diagnostics,"decode/Win32-"+error.NativeErrorCode);
+        } catch (Exception error) {
+            BadDecode++;
+            Add(Diagnostics,"decode/"+error.GetType().Name);
         }
-        throw new InvalidOperationException("Event count cap");
+    }
+    void Decode(IntPtr record, Guid provider, bool file, int id) {
+        int pid = Marshal.ReadInt32(record,12);
+        if (pid!=subject && pid!=control) { OtherPid++; return; }
+        if (pid==subject) {
+            SubjectEvents++;
+            if (!file) SubjectRegistryEvents++;
+        }
+        if (file && id is not (10 or 11 or 12 or 13 or 14 or 16 or 17 or 18 or 19 or 26 or 27 or 28 or 29 or 30 or 31 or 33)) return;
+        if (!file && id is not (1 or 2 or 3 or 5 or 6 or 11 or 13 or 15)) return;
+        if (!fields.TryGetValue((provider,id,Marshal.ReadByte(record,42)),out var map)) {
+            UnknownSchema++; return;
+        }
+        string Field(string n) => map.ContainsKey(n) ? Value(record,n) : "";
+        if (file) {
+            string name = Field("FileName");
+            if (name=="") name=Field("FilePath");
+            FileEvent(pid,id,Field("FileObject"),Field("FileKey"),name,Field("InfoClass"),Field("IOFlags"),record);
+        } else {
+            RegistryEvent(pid,id,Field("KeyObject"),Field("KeyName"),Field("BaseName"),
+                Field("RelativeName"),pid==control ? Field("ValueName") : "",Field("Status"),
+                Field("Disposition"),Field("BaseObject"),record);
+        }
     }
     static void Add(Dictionary<string,int> dict,string kind) {
         dict.TryGetValue(kind,out int n);
@@ -155,20 +252,42 @@ public sealed class KernelAuditReader {
             if (parts.Contains("\\"+name+"\\")) return name.Replace('\\','/');
         return path.Length==0 ? "unresolved" : "other";
     }
-    public void FileEvent(int pid,int id,string obj,string key,string path,string detail,string flags="") {
+    public void FileEvent(int pid,int id,string obj,string key,string path,string detail,string flags="",IntPtr record=default) {
+        sequence++;
         var file = (pid,obj);
         var fileKey = (pid,key);
-        if (id==10) { if (Valid(key)) names[fileKey]=path; return; }
-        if (id==11) { names.Remove(fileKey); return; }
+        if (id==10 || id==11) {
+            if (pid==subject) pending.Remove(key); // file identity boundary
+            if (id==10 && Valid(key)) names[fileKey]=path; else names.Remove(fileKey);
+            return;
+        }
         if (id==12 || id==30) {
             if (Valid(obj)) objects[file] = path;
+            if (pid==subject && Valid(obj)) opened[obj]=sequence;
             if (pid==control && path.Contains(token)) Add(Diagnostics,"canary/file-open/"+id);
             if (id==12) return; // opening an existing file is not a mutation
         }
-        if (path=="" && objects.TryGetValue(file,out var found)) path=found;
+        if (path=="" && objects.TryGetValue(file,out var found)) {
+            path=found;
+            // Cached/paging I/O may use a different FileObject from the open.
+            // Link only through a matching FileKey on a same-PID file object
+            // whose observed lifetime spans the write. Never cross a name
+            // deletion or assign an earlier write to a later reused object.
+            if (pid==subject && path!="" && Valid(key) && pending.TryGetValue(key,out var waiting)
+                && opened.TryGetValue(obj,out int began)) {
+                int n=waiting.RemoveAll(s=>s>=began);
+                if (waiting.Count==0) pending.Remove(key);
+                if (n>0) {
+                    ResolvedByFileKey+=n;
+                    Counts["file/unresolved/write"]-=n;
+                    RequiresReview-=n;
+                    for (int i=0;i<n;i++) RecordMutation(Area(path),"write");
+                }
+            }
+        }
         if (path!="" && Valid(key)) names[fileKey]=path;
         if (path=="" && names.TryGetValue(fileKey,out var byName)) path=byName;
-        if (id==14) { objects.Remove(file); return; }
+        if (id==14) { objects.Remove(file); if (pid==subject) opened.Remove(obj); return; }
         if (id==13) return;
         if (id==27 && path!="" && Valid(obj)) objects[file]=path;
         if (pid==control) {
@@ -187,18 +306,29 @@ public sealed class KernelAuditReader {
         if (kind==null) return;
         if (id==17 && (detail=="14" || detail=="16")) return; // handle position and mode
         string group=Area(path);
-        Count("file/"+group+"/"+kind);
+        RecordMutation(group,kind);
+        if (id==16 && record!=IntPtr.Zero && !group.StartsWith("Minecraft/"))
+            SummarizeStack(record,group);
         if (group=="unresolved") {
+            if (id==16 && Valid(key)) {
+                if (!pending.TryGetValue(key,out var waiting)) pending[key]=waiting=new();
+                waiting.Add(sequence);
+            }
+            if (Valid(obj)) unknownObjects.Add(obj);
+            if (Valid(key)) unknownKeys.Add(key);
             var state = !Valid(obj) ? "null-object" : objects.ContainsKey(file) ? "empty-name" : "missing-open";
             Add(Diagnostics,"unresolved/"+state+(Valid(key) ? "/key" : "/no-key"));
             if (uint.TryParse(flags,out uint f)) Add(Diagnostics,"unresolved/io-flags-"+f);
         }
-        if (id==16 && group.StartsWith("Minecraft/")) SubjectFileWrites++;
+    }
+    void RecordMutation(string group, string kind) {
+        Count("file/"+group+"/"+kind);
+        if (kind=="write" && group.StartsWith("Minecraft/")) SubjectFileWrites++;
         if (group=="installation-outside-Minecraft" || group=="external-product-name") ProductOutside++;
         else if (group!="device" && !group.StartsWith("Minecraft/")) RequiresReview++;
     }
     public void RegistryEvent(int pid,int id,string obj,string path,string parent,string relative,
-                              string value,string status,string disposition,string baseObj="") {
+                              string value,string status,string disposition,string baseObj="",IntPtr record=default) {
         var handle=(pid,obj);
         if (id==13) { keys.Remove(handle); return; }
         if (status=="") {UnknownSchema++;return;}
@@ -215,6 +345,7 @@ public sealed class KernelAuditReader {
             if (disposition!="1") {UnknownSchema++;return;}
         }
         if (keys.TryGetValue(handle,out var prior) && (path=="" || path=="\\" || prior.EndsWith("\\"+path))) path=prior;
+        if (Valid(obj) && path.StartsWith(@"\registry\")) keys[handle]=path;
         if (pid==control) {
             if (id==5) foreach (var phase in new[]{"start","end"}) {
                 if (value!=token+"-"+phase) continue;
@@ -235,15 +366,38 @@ public sealed class KernelAuditReader {
             Add(Diagnostics,"registry/"+kind+"/"+(Valid(obj) ? "has-object" : "no-object")+
                 (path.StartsWith(@"\registry\user\") ? "/user" : path.StartsWith(@"\registry\machine\") ? "/machine" : "/relative"));
         Count("registry/"+category+"/"+kind);
+        if (id==5 && record!=IntPtr.Zero) SummarizeStack(record,"registry/"+category);
         if (product) ProductOutside++; else RequiresReview++;
     }
     public void SelfTest() {
+        // A deliberately missing payload must never be accessed for other
+        // processes. A caller bypassing the first filter also fails closed.
+        var record = Marshal.AllocHGlobal(112);
+        try {
+            Marshal.WriteInt32(record,12,4);
+            Marshal.WriteInt16(record,40,16);
+            Marshal.StructureToPtr(LauncherKernelAudit.FileProvider,record+24,false);
+            Accept(record);
+            if (DroppedHeaders!=1 || AcceptedHeaders!=0 || BadDecode!=0 || OtherPid!=0)
+                throw new InvalidOperationException("Ingress PID rejection failed");
+            Decode(record,LauncherKernelAudit.FileProvider,true,16);
+            if (OtherPid!=1 || BadDecode!=0 || SubjectEvents!=0)
+                throw new InvalidOperationException("Independent PID check failed");
+        } finally { Marshal.FreeHGlobal(record); }
         FileEvent(subject,12,"11","","c:\\test\\minecraft\\personal\\a","");
         FileEvent(subject,16,"11","","","");
         FileEvent(subject,14,"11","","","");
         FileEvent(subject,16,"11","","","");
         FileEvent(subject,30,"14","","c:\\test\\leak.tmp","");
         FileEvent(subject,16,"14","","","");
+        FileEvent(subject,12,"16","","c:\\test\\minecraft\\launcher\\a","");
+        FileEvent(subject,16,"17","123","","");
+        FileEvent(subject,13,"16","123","","");
+        if (ResolvedByFileKey!=1 || PendingKeyWrites!=0) throw new InvalidOperationException("Missing alias");
+        FileEvent(subject,16,"18","456","","");
+        FileEvent(subject,12,"19","","c:\\test\\minecraft\\launcher\\b","");
+        FileEvent(subject,13,"19","456","","");
+        if (ResolvedByFileKey!=1 || PendingKeyWrites!=1) throw new InvalidOperationException("Reused alias");
         RegistryEvent(subject,1,"42","",@"\registry\user\test\software","lanminecraft","","0","2");
         RegistryEvent(subject,5,"42","","","","a","0","");
         RegistryEvent(subject,5,"42","","","","a","5","");
@@ -253,7 +407,7 @@ public sealed class KernelAuditReader {
             RegistryEvent(control,1,"45","",@"\registry\user\test\software",token+"-"+stage,"","0","1");
             RegistryEvent(control,5,"45","","","",token+"-"+stage,"0","");
         }
-        if (Proofs!=4 || SubjectFileWrites!=1 || ProductOutside!=3 || RequiresReview!=1 ||
+        if (Proofs!=4 || SubjectFileWrites!=2 || ProductOutside!=3 || RequiresReview!=2 ||
             Counts["registry/failed-request"]!=1 || Counts["registry/product/set-value"]!=1 ||
             !Area(@"c:\users\example\appdata\locallow\microsoft\cryptneturlcache\content\private")
                 .EndsWith("LocalLow/microsoft/cryptneturlcache/content") ||

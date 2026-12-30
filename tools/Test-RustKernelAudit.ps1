@@ -69,11 +69,6 @@ function Remove-KernelSandbox {
         throw 'Unexpected audit directory'
     }
     Assert-PlainPath $audit
-    # Remove raw evidence even if some other fixture file cannot be deleted.
-    if ([IO.File]::Exists($etl)) {
-        Assert-PlainPath $etl
-        [IO.File]::Delete($etl)
-    }
     $pending = [Collections.Generic.Stack[string]]::new()
     $pending.Push($audit)
     while ($pending.Count) {
@@ -109,18 +104,17 @@ $nonce = [guid]::NewGuid().ToString('N')
 $audit = Join-Path $run "kernel-$nonce"
 $install = Join-Path $audit 'Лаунчер Rust'
 $exe = Join-Path $install 'LANMinecraft.exe'
-$etl = Join-Path $audit 'restricted.etl'
 $probe = "lm-kernel-probe-$nonce"
 $trace = $null
 $reader = $null
 $parentKey = $null
 $stages = [Collections.Generic.List[string]]::new()
 $report = [ordered]@{
-    mode = 'Windows-ETW'; version = $pe.ProductVersion; sha256 = $pe.Sha256
+    mode = 'Windows-ETW-real-time'; version = $pe.ProductVersion; sha256 = $pe.Sha256
     scenario = 'empty fixture, bootstrap, main window, 8 seconds idle, WM_CLOSE'
     scope = 'launcher PID only, controller PID for two canaries; no Java, Steam peer or updater'
     semantics = 'file requests and successful registry mutations; no inference for other PIDs'
-    rawLimitMiB = 128; traceStopped = $false; removed = $false
+    rawBytes = 0; maxBufferMiB = 8; traceStopped = $false; removed = $false
 }
 $stage = 'staging'
 [void](New-Item -ItemType Directory -Path $audit)
@@ -129,12 +123,12 @@ try {
     [IO.File]::Copy($source,$exe,$false)
     if ((Get-FileHash -LiteralPath $exe).Hash -ine $pe.Sha256) { throw 'Staged binary differs' }
     $stage = 'create suspended launcher'
-    $trace = [LauncherKernelAudit]::new($exe,$etl)
+    $trace = [LauncherKernelAudit]::new($exe)
     $report.launcherPid = $trace.Pid
     $reader = [KernelAuditReader]::new($trace.Pid,$PID,$install,$probe)
     $stage = 'enable ETW providers'
     try {
-        $trace.Start()
+        $trace.Start($reader)
         $stage = 'start canary'
         $parentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software',$true)
         if (!$parentKey) { throw 'Canary registry parent is unavailable' }
@@ -152,17 +146,25 @@ try {
         $report.mainWindow = $trace.SawMain
         $report.eventsOrBuffersLost = $trace.Lost
         $report.buffers = $trace.BuffersWritten
-        $report.possibleWrap = $trace.Wrapped
+        $report.throughputLimitReached = $trace.Wrapped
     }
-    $stage = 'decode filtered ETL'
-    $report.rawBytes = (Get-Item -LiteralPath $etl).Length
-    if ($report.rawBytes -gt 128MB) { throw 'ETL size exceeded' }
-    $reader.Read($etl)
+    $stage = 'verify in-memory PID-filtered trace'
+    $report.droppedHeaders = $reader.DroppedHeaders
+    $report.acceptedHeaders = $reader.AcceptedHeaders
+    $report.badDecodes = $reader.BadDecode
     $report.controlProofsOfFour = $reader.Proofs
     $report.proofs = $reader.ProofNames
     $report.outOfFilterCount = $reader.OtherPid
-    $report.outOfFilterKinds = $reader.OutsideScope
+    $report.droppedHeaderKinds = $reader.OutsideScope
     $report.diagnostics = $reader.Diagnostics
+    $report.stackProviders = $trace.StackProviders
+    $report.moduleSamples = $reader.ModuleSamples
+    $report.moduleSampleUnavailable = $reader.ModuleSampleUnavailable
+    $report.stackFamilies = $reader.StackFamilies
+    $report.initiallyUnresolvedObjects = $reader.UnknownObjects
+    $report.initiallyUnresolvedKeys = $reader.UnknownKeys
+    $report.resolvedByFileKey = $reader.ResolvedByFileKey
+    $report.pendingKeyWrites = $reader.PendingKeyWrites
     $report.unknownPayloads = $reader.UnknownSchema
     $report.eventsForLauncher = $reader.SubjectEvents
     $report.registryEventsForLauncher = $reader.SubjectRegistryEvents
@@ -170,7 +172,7 @@ try {
     $report.productOutside = $reader.ProductOutside
     $report.needsReview = $reader.RequiresReview
     $report.byCategory = $reader.Counts
-    if ($trace.Lost -or $trace.Wrapped -or $reader.OtherPid -or $reader.UnknownSchema -or
+    if ($trace.Lost -or $trace.Wrapped -or $reader.OtherPid -or $reader.BadDecode -or $reader.UnknownSchema -or
         $reader.Proofs -ne 4 -or !$reader.SubjectFileWrites -or !$reader.SubjectRegistryEvents) {
         $stages.Add('incomplete attribution or provider coverage')
     }
