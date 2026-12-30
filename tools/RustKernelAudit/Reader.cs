@@ -25,8 +25,17 @@ public sealed class KernelAuditReader {
     public Dictionary<string,int> StackFamilies {get;} = new();
     readonly Dictionary<long,(int length,string family)> images = new();
     readonly HashSet<string> unknownObjects = new(), unknownKeys = new();
+    readonly HashSet<(string,string)> controlPaging = new();
+    readonly Dictionary<(string,string),int> subjectPaging = new();
+    public int SharedPagingPairs => subjectPaging.Keys.Count(controlPaging.Contains);
+    public int SharedPagingWrites => subjectPaging.Where(p=>controlPaging.Contains(p.Key)).Sum(p=>p.Value);
     public int UnknownObjects => unknownObjects.Count;
     public int UnknownKeys => unknownKeys.Count;
+    public int ContextErrors {get;private set;}
+    public int ContextProduct {get;private set;}
+    public int RundownItems {get;private set;}
+    public int MatchedMetadata {get;private set;}
+    public Dictionary<string,int> ContextCounts {get;} = new();
     public int ModuleSamples {get;private set;}
     public bool ModuleSampleUnavailable {get;private set;}
     public string[] ProofNames => probes.OrderBy(s=>s).ToArray();
@@ -38,6 +47,81 @@ public sealed class KernelAuditReader {
     public int ProductOutside {get;private set;}
     public int RequiresReview {get;private set;}
     public int Proofs => probes.Count;
+    static readonly Guid fileIo = new("90cbdc39-4a3e-11d1-84f4-0000f80464e3");
+    static readonly Guid registryIo = new("ae53722e-c863-11d2-8659-00c04fa321a1");
+    readonly Dictionary<long,string> kcb = new();
+    readonly Dictionary<long,string> openedKeys = new();
+    readonly HashSet<string> evidence = new();
+    volatile bool primaryDrained;
+    public void PrepareRundown() {
+        foreach (var pair in subjectPaging.Keys) {
+            evidence.Add(pair.Item1);
+            evidence.Add(pair.Item2);
+        }
+        primaryDrained=true;
+    }
+    // Classic FileIo_Name has one pointer, then a UTF-16 name. Compare just
+    // the pointer before accessing the name. Do not build a machine file map.
+    static string PayloadName(IntPtr data,int size,int offset) {
+        if (size<=offset) return "";
+        return (Marshal.PtrToStringUni(data+offset,(size-offset)/2) ?? "").TrimEnd('\0').ToLowerInvariant();
+    }
+    static string MetadataCategory(string path) {
+        string p = "\\"+path.Trim('\\')+"\\";
+        foreach (var marker in new[]{@"$logfile",@"$mft",@"$mftmirr",@"$bitmap",@"$extend",
+            @"$secure",@"$volume","pagefile.sys","swapfile.sys","ntuser.dat","usrclass.dat",@"windows\system32\config"})
+            if (p.Contains("\\"+marker+"\\")) return marker.Replace('\\','/');
+        return "unclassified";
+    }
+    public void AcceptContext(IntPtr record) {
+        try {
+            Guid provider=Marshal.PtrToStructure<Guid>(record+24);
+            int op=Marshal.ReadByte(record,45);
+            if (provider==fileIo && op==36) {
+                RundownItems++;
+                if (!primaryDrained || evidence.Count==0) return;
+                int length=(ushort)Marshal.ReadInt16(record,86);
+                IntPtr buffer=Marshal.ReadIntPtr(record,96);
+                if (length<=8 || buffer==IntPtr.Zero || (Marshal.ReadInt16(record,4)&32)!=0) return;
+                string observed=unchecked((ulong)Marshal.ReadInt64(buffer)).ToString();
+                if (!evidence.Contains(observed)) return;
+                var family=MetadataCategory(PayloadName(buffer,length,8));
+                MatchedMetadata++;
+                Add(ContextCounts,"rundown/"+family);
+                foreach (var pair in subjectPaging)
+                    if (pair.Key.Item2==observed || pair.Key.Item1==observed)
+                        Add(ContextCounts,"paging-requests/"+family,pair.Value);
+                return;
+            }
+            if (provider!=registryIo || Marshal.ReadInt32(record,12)!=subject ||
+                op is not (10 or 11 or 14 or 22 or 23 or 27)) return;
+            int size=(ushort)Marshal.ReadInt16(record,86);
+            IntPtr data=Marshal.ReadIntPtr(record,96);
+            if (size<24 || data==IntPtr.Zero || Marshal.ReadByte(record,42)!=2 ||
+                (Marshal.ReadInt16(record,4)&32)!=0) { ContextErrors++; return; }
+            // Registry_TypeGroup1, version 2, native 64-bit handle.
+            long id=Marshal.ReadInt64(data,16);
+            if (op==23) { kcb.Remove(id); openedKeys.Remove(id); return; }
+            if (op==27) { openedKeys.Remove(id); return; }
+            if (op==14) {
+                // The string field on SetValue may denote a value rather
+                // than a key. Never read it. Require a prior same-PID key.
+                if (Marshal.ReadInt32(data,8)!=0) return;
+                string mapped=kcb.TryGetValue(id,out var a) ? "kcb/"+a :
+                    openedKeys.TryGetValue(id,out var b) ? "open/"+b : "unresolved";
+                if (mapped.EndsWith("/product")) ContextProduct++;
+                Add(ContextCounts,"registry/set-value/"+mapped);
+                return;
+            }
+            if (id==0 || (op!=22 && Marshal.ReadInt32(data,8)!=0)) return;
+            string path = PayloadName(data,size,24);
+            if (!path.StartsWith(@"\registry\")) return;
+            string category=Family(path);
+            if ((path+"\\").Contains(@"\software\lanminecraft\") ||
+                (path+"\\").Contains(@"\software\markzamore\lanminecraft\")) category="product";
+            if (op==22) kcb[id]=category; else openedKeys[id]=category;
+        } catch (Exception) {ContextErrors++;}
+    }
     // Fixed names only. A stack frame indicates the presence of a module
     // in a request, never exclusive ownership of a path or its contents.
     static readonly string[] modules = {
@@ -45,7 +129,12 @@ public sealed class KernelAuditReader {
         "steam_api64.dll","dwrite.dll","d2d1.dll","d3d11.dll","dxgi.dll","imm32.dll",
         "msctf.dll","combase.dll","ole32.dll","shell32.dll","shcore.dll","user32.dll",
         "gdi32full.dll","uxtheme.dll","ncrypt.dll","bcrypt.dll","ws2_32.dll","wsock32.dll",
-        "dnsapi.dll","sechost.dll","profapi.dll","lanminecraft.exe"
+        "dnsapi.dll","sechost.dll","profapi.dll","textinputframework.dll","inputhost.dll",
+        "twinapi.appcore.dll","windows.storage.dll","apphelp.dll","acgenral.dll","userenv.dll",
+        "comctl32.dll","directmanipulation.dll","dcomp.dll","explorerframe.dll","shlwapi.dll",
+        "shfolder.dll","iertutil.dll","propsys.dll","mswsock.dll","netapi32.dll",
+        "cryptsp.dll","rsaenh.dll","version.dll","clbcatq.dll","advapi32.dll","kernelbase.dll",
+        "kernel32.dll","ntdll.dll","lanminecraft.exe"
     };
     public void ObserveModules() {
         try {
@@ -173,7 +262,7 @@ public sealed class KernelAuditReader {
             if (!file) SubjectRegistryEvents++;
         }
         if (file && id is not (10 or 11 or 12 or 13 or 14 or 16 or 17 or 18 or 19 or 26 or 27 or 28 or 29 or 30 or 31 or 33)) return;
-        if (!file && id is not (1 or 2 or 3 or 5 or 6 or 11 or 13 or 15)) return;
+        if (!file && id is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 11 or 13 or 15)) return;
         if (!fields.TryGetValue((provider,id,Marshal.ReadByte(record,42)),out var map)) {
             UnknownSchema++; return;
         }
@@ -184,13 +273,13 @@ public sealed class KernelAuditReader {
             FileEvent(pid,id,Field("FileObject"),Field("FileKey"),name,Field("InfoClass"),Field("IOFlags"),record);
         } else {
             RegistryEvent(pid,id,Field("KeyObject"),Field("KeyName"),Field("BaseName"),
-                Field("RelativeName"),pid==control ? Field("ValueName") : "",Field("Status"),
+                Field("RelativeName"),pid==control && id==5 ? Field("ValueName") : "",Field("Status"),
                 Field("Disposition"),Field("BaseObject"),record);
         }
     }
-    static void Add(Dictionary<string,int> dict,string kind) {
+    static void Add(Dictionary<string,int> dict,string kind,int amount=1) {
         dict.TryGetValue(kind,out int n);
-        dict[kind]=n+1;
+        dict[kind]=n+amount;
     }
     void Count(string kind) => Add(Counts,kind);
     static bool Valid(string id) => !String.IsNullOrEmpty(id) && id!="0" && id!="0x0";
@@ -244,7 +333,9 @@ public sealed class KernelAuditReader {
         @"control panel", @"environment", @"volatile environment", @"keyboard layout",
         @"software\classes", @"classes", @"valve\steam", @"valve", @"steam",
         @"nvidia corporation", @"amd", @"intel", @"software", @"system", @"packages",
-        @"connecteddevicesplatform", @"comms", @"microsoftedge", @"crashdumps"
+        @"connecteddevicesplatform", @"comms", @"microsoftedge", @"crashdumps",
+        @"ctf", @"langbar", @"inputmethod", @"tip", @"ime", @"input", @"systemcertificates",
+        @"appcompatflags", @"internet settings", @"explorer", @"muicache"
     };
     static string Family(string path) {
         string parts="\\"+path.Trim('\\')+"\\";
@@ -295,6 +386,8 @@ public sealed class KernelAuditReader {
                 foreach (string phase in new[]{"start","end"})
                     if (path.EndsWith("\\"+token+"-"+phase+".tmp")) probes.Add("file-"+phase);
                 if (path=="") Add(Diagnostics,"controller/unresolved-write");
+                if (Valid(obj) && Valid(key) && uint.TryParse(flags,out var bits) && (bits&2)!=0)
+                    controlPaging.Add((obj,key));
             }
             return;
         }
@@ -313,6 +406,10 @@ public sealed class KernelAuditReader {
             if (id==16 && Valid(key)) {
                 if (!pending.TryGetValue(key,out var waiting)) pending[key]=waiting=new();
                 waiting.Add(sequence);
+                if (Valid(obj) && uint.TryParse(flags,out var p) && (p&2)!=0) {
+                    subjectPaging.TryGetValue((obj,key),out int n);
+                    subjectPaging[(obj,key)] = n+1;
+                }
             }
             if (Valid(obj)) unknownObjects.Add(obj);
             if (Valid(key)) unknownKeys.Add(key);
@@ -331,6 +428,12 @@ public sealed class KernelAuditReader {
                               string value,string status,string disposition,string baseObj="",IntPtr record=default) {
         var handle=(pid,obj);
         if (id==13) { keys.Remove(handle); return; }
+        if (id==4 || id==7) {
+            // Only KeyName is useful for aliasing. Query and previous-value
+            // data are never retrieved, even when the query failed.
+            if (Valid(obj) && path.StartsWith(@"\registry\")) keys[handle]=path;
+            return;
+        }
         if (status=="") {UnknownSchema++;return;}
         if (status!="0" && status!="0x0") {
             if (pid==subject && id!=2) Count("registry/failed-request");
@@ -338,13 +441,19 @@ public sealed class KernelAuditReader {
         }
         if (id==1 || id==2) {
             if (parent=="" && keys.TryGetValue((pid,baseObj),out var basePath)) parent=basePath;
-            path=relative.StartsWith(@"\registry\") ? relative : (parent.TrimEnd('\\')+"\\"+relative).TrimEnd('\\');
+            path=relative.StartsWith(@"\registry\") ? relative :
+                (parent.TrimEnd('\\')+"\\"+relative.TrimStart('\\')).TrimEnd('\\');
+            if (path!="" && !path.StartsWith(@"\registry\") && keys.TryGetValue(handle,out var established)
+                && established.EndsWith(path.TrimEnd('\\'))) path=established;
             if (pid==control && path.Contains(token)) Add(Diagnostics,"canary/registry-open/"+id);
             if (Valid(obj)) keys[handle]=path;
             if (id==2 || disposition=="2") return;
             if (disposition!="1") {UnknownSchema++;return;}
         }
-        if (keys.TryGetValue(handle,out var prior) && (path=="" || path=="\\" || prior.EndsWith("\\"+path))) path=prior;
+        if (keys.TryGetValue(handle,out var prior) && (path=="" || path=="\\" || prior.EndsWith("\\"+path.Trim('\\')))) {
+            path=prior;
+            if (id==5 && pid==subject) Add(Diagnostics,"set-value/key-object-match");
+        }
         if (Valid(obj) && path.StartsWith(@"\registry\")) keys[handle]=path;
         if (pid==control) {
             if (id==5) foreach (var phase in new[]{"start","end"}) {
@@ -366,7 +475,11 @@ public sealed class KernelAuditReader {
             Add(Diagnostics,"registry/"+kind+"/"+(Valid(obj) ? "has-object" : "no-object")+
                 (path.StartsWith(@"\registry\user\") ? "/user" : path.StartsWith(@"\registry\machine\") ? "/machine" : "/relative"));
         Count("registry/"+category+"/"+kind);
-        if (id==5 && record!=IntPtr.Zero) SummarizeStack(record,"registry/"+category);
+        if (id==5 && record!=IntPtr.Zero) {
+            Add(Diagnostics,path=="" ? "set-value/empty" : path.StartsWith(@"\registry\") ?
+                "set-value/absolute" : "set-value/relative");
+            SummarizeStack(record,"registry/"+category);
+        }
         if (product) ProductOutside++; else RequiresReview++;
     }
     public void SelfTest() {
@@ -401,13 +514,16 @@ public sealed class KernelAuditReader {
         RegistryEvent(subject,1,"42","",@"\registry\user\test\software","lanminecraft","","0","2");
         RegistryEvent(subject,5,"42","","","","a","0","");
         RegistryEvent(subject,5,"42","","","","a","5","");
+        RegistryEvent(subject,2,"801","", @"\registry\user\example\software\microsoft","ctf","","0","2");
+        RegistryEvent(subject,5,"801","ctf","","","","0","");
         foreach(string stage in new[]{"start","end"}) {
             FileEvent(control,12,"12","","d:\\"+token+"-"+stage+".tmp","");
             FileEvent(control,16,"12","","","");
             RegistryEvent(control,1,"45","",@"\registry\user\test\software",token+"-"+stage,"","0","1");
             RegistryEvent(control,5,"45","","","",token+"-"+stage,"0","");
         }
-        if (Proofs!=4 || SubjectFileWrites!=2 || ProductOutside!=3 || RequiresReview!=2 ||
+        if (Proofs!=4 || SubjectFileWrites!=2 || ProductOutside!=3 || RequiresReview!=3 ||
+            Counts["registry/microsoft/ctf/set-value"]!=1 ||
             Counts["registry/failed-request"]!=1 || Counts["registry/product/set-value"]!=1 ||
             !Area(@"c:\users\example\appdata\locallow\microsoft\cryptneturlcache\content\private")
                 .EndsWith("LocalLow/microsoft/cryptneturlcache/content") ||

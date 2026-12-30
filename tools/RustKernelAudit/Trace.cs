@@ -76,6 +76,7 @@ public sealed class LauncherKernelAudit : IDisposable
     [DllImport("advapi32")]
     static extern int CloseTrace(ulong h);
     ETWEvent callback;
+    readonly bool metadataOnly;
     KernelAuditReader target;
     public int StackProviders {get;private set;}
     Thread consumer;
@@ -85,7 +86,7 @@ public sealed class LauncherKernelAudit : IDisposable
     void Listen(KernelAuditReader reader) {
         target=reader;
         loggerName = Marshal.StringToHGlobalUni(name);
-        callback=reader.Accept;
+        callback=metadataOnly ? reader.AcceptContext : reader.Accept;
         var log=new EventLogfile { LoggerName=loggerName, ProcessMode=0x10000100,
             RecordCallback=Marshal.GetFunctionPointerForDelegate(callback) };
         listener=OpenTraceW(ref log);
@@ -123,11 +124,14 @@ public sealed class LauncherKernelAudit : IDisposable
         var value = new StringBuilder(1024);
         return QueryDosDeviceW(drive,value,value.Capacity) != 0 ? value.ToString() : "";
     }
-    public LauncherKernelAudit(string exe) {
+    LauncherKernelAudit(bool metadata) {
         CheckLayout();
         if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
             Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted")
             throw new InvalidOperationException("Hosted runner only");
+        metadataOnly=metadata;
+    }
+    public LauncherKernelAudit(string exe) : this(false) {
         var info = new Startup { Size = Marshal.SizeOf<Startup>(), Flags = 1, Show = 0 };
         // Retain the process handle until the trace is stopped. Do not start
         // executing code before both providers have accepted their PID filter.
@@ -144,7 +148,10 @@ public sealed class LauncherKernelAudit : IDisposable
         Put(40,1);        // QPC
         Put(44,0x20000);  // WNODE_FLAG_TRACED_GUID
         Put(48,BufferKB); Put(52,32); Put(56,128);
-        Put(64,0x100); Put(68,1);  // real time, bounded to 128 x 64 KiB
+        Put(64,metadataOnly ? 0x02000100 : 0x100); Put(68,1); // realtime only
+        // An independent, temporary SystemTraceProvider session. No process
+        // census, loaded images, command lines, regular-file reads or stacks.
+        if (metadataOnly) Put(72,0x20300); // DiskIO + DiskFileIO + Registry
         Put(116,Header);
         Encoding.Unicode.GetBytes(name).CopyTo(data,Header);
         var ptr = Marshal.AllocHGlobal(data.Length);
@@ -203,9 +210,16 @@ public sealed class LauncherKernelAudit : IDisposable
             active = true;
         } finally { Marshal.FreeHGlobal(props); }
         Listen(reader);
+        if (metadataOnly) return;
         Enable(FileProvider,0x1eb0,10,11,12,13,14,16,17,18,19,26,27,28,29,30,31,33);
-        Enable(RegistryProvider,0x7345,1,2,3,5,6,11,13,15);
+        Enable(RegistryProvider,0xf745,1,2,3,4,5,6,7,11,13,15);
         Thread.Sleep(250);
+    }
+    public LauncherKernelAudit StartContext() {
+        if (!active || metadataOnly || target==null) throw new InvalidOperationException("No subject");
+        var aux = new LauncherKernelAudit(true);
+        try { aux.Start(target); return aux; }
+        catch { aux.Dispose(); throw; }
     }
     public void Flush() {
         var props = Properties();

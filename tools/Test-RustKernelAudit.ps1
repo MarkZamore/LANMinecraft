@@ -1,7 +1,7 @@
 #requires -Version 7.4
 # The live mode is for a disposable GitHub-hosted Windows VM only. It does
 # not request elevation, alter an event channel, install a collector or use
-# a global kernel logger. Run -SelfTest to compile and test decoding only.
+# the shared NT Kernel Logger. Run -SelfTest to compile and test decoding only.
 [CmdletBinding(DefaultParameterSetName='Run')]
 param(
     [Parameter(Mandatory,ParameterSetName='Run')][string] $ExecutablePath,
@@ -106,6 +106,7 @@ $install = Join-Path $audit 'Лаунчер Rust'
 $exe = Join-Path $install 'LANMinecraft.exe'
 $probe = "lm-kernel-probe-$nonce"
 $trace = $null
+$context = $null
 $reader = $null
 $parentKey = $null
 $stages = [Collections.Generic.List[string]]::new()
@@ -114,7 +115,7 @@ $report = [ordered]@{
     scenario = 'empty fixture, bootstrap, main window, 8 seconds idle, WM_CLOSE'
     scope = 'launcher PID only, controller PID for two canaries; no Java, Steam peer or updater'
     semantics = 'file requests and successful registry mutations; no inference for other PIDs'
-    rawBytes = 0; maxBufferMiB = 8; traceStopped = $false; removed = $false
+    rawBytes = 0; maxBufferMiB = 16; traceStopped = $false; removed = $false
 }
 $stage = 'staging'
 [void](New-Item -ItemType Directory -Path $audit)
@@ -129,6 +130,13 @@ try {
     $stage = 'enable ETW providers'
     try {
         $trace.Start($reader)
+        $stage = 'start metadata context'
+        try { $context = $trace.StartContext() }
+        catch {
+            $reason = $_.Exception.GetBaseException()
+            $code = if ($reason -is [ComponentModel.Win32Exception]) { $reason.NativeErrorCode } else { $reason.HResult }
+            $stages.Add("context session failed ($code)")
+        }
         $stage = 'start canary'
         $parentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software',$true)
         if (!$parentKey) { throw 'Canary registry parent is unavailable' }
@@ -141,6 +149,13 @@ try {
     } finally {
         if ($parentKey) { $parentKey.Dispose() }
         $trace.Stop()
+        if ($context) {
+            $reader.PrepareRundown()
+            $context.Stop()
+            $report.contextLoss = $context.Lost
+            $report.contextBuffers = $context.BuffersWritten
+            if ($context.Lost -or $context.Wrapped) { $stages.Add('context event loss or cap') }
+        }
         $report.traceStopped = $true
         $report.bootstrapWindow = $trace.SawBootstrap
         $report.mainWindow = $trace.SawMain
@@ -165,6 +180,13 @@ try {
     $report.initiallyUnresolvedKeys = $reader.UnknownKeys
     $report.resolvedByFileKey = $reader.ResolvedByFileKey
     $report.pendingKeyWrites = $reader.PendingKeyWrites
+    $report.sharedPagingPairs = $reader.SharedPagingPairs
+    $report.sharedPagingWrites = $reader.SharedPagingWrites
+    $report.rundownItems = $reader.RundownItems
+    $report.matchedMetadata = $reader.MatchedMetadata
+    $report.contextCounts = $reader.ContextCounts
+    $report.contextErrors = $reader.ContextErrors
+    $report.contextProduct = $reader.ContextProduct
     $report.unknownPayloads = $reader.UnknownSchema
     $report.eventsForLauncher = $reader.SubjectEvents
     $report.registryEventsForLauncher = $reader.SubjectRegistryEvents
@@ -176,7 +198,8 @@ try {
         $reader.Proofs -ne 4 -or !$reader.SubjectFileWrites -or !$reader.SubjectRegistryEvents) {
         $stages.Add('incomplete attribution or provider coverage')
     }
-    if ($reader.ProductOutside) { $stages.Add('observed product write outside Minecraft') }
+    if ($reader.ContextErrors) { $stages.Add('unsupported classic ETW context') }
+    if ($reader.ProductOutside -or $reader.ContextProduct) { $stages.Add('observed product write outside Minecraft') }
     if ((Get-FileHash -LiteralPath $exe).Hash -ine $pe.Sha256) { $stages.Add('executable changed') }
 } catch {
     # Do not print an event, payload, private file name or registry value.
@@ -185,6 +208,7 @@ try {
     $stages.Add("$stage ($($reason.GetType().Name) $code, line $($_.InvocationInfo.ScriptLineNumber))")
 } finally {
     try { if ($trace) { $trace.Dispose() } } catch { $stages.Add('cannot close owned trace') }
+    try { if ($context) { $context.Dispose() } } catch { $stages.Add('cannot close metadata trace') }
     try {
         Remove-KernelSandbox
         $report.removed = $true
