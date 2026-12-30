@@ -31,7 +31,19 @@ type Answer = Box<dyn FnOnce(&mut Controller, Option<usize>) -> Result<()> + Sen
 pub(crate) struct Queue(Sender<Task>);
 impl Queue {
     pub fn post(&self, work: impl FnOnce(&mut Controller) -> Result<()> + Send + 'static) {
-        let _ = self.0.send(Box::new(work));
+        let _ = self.0.send(Box::new(move |app| {
+            let result = work(app);
+            app.changed = true;
+            result
+        }));
+    }
+
+    /// For service bookkeeping only. Do not clear a pending UI refresh.
+    pub(crate) fn post_service(&self, work: impl FnOnce(&mut Controller) + Send + 'static) {
+        let _ = self.0.send(Box::new(move |app| {
+            work(app);
+            Ok(())
+        }));
     }
 }
 struct Prompt {
@@ -345,7 +357,6 @@ fn run(
                         if let Err(error) = work(&mut app) {
                             app.failure(error)
                         }
-                        app.changed = true;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => break,

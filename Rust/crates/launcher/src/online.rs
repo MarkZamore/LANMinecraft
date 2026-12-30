@@ -229,7 +229,9 @@ impl Controller {
         let owner = session.context.steam_id;
         self.workers.spawn_blocking(move || {
             let result = coordinator.tick(&network, &peers, &session);
-            tx.post(move |app| {
+            // Only Steam presence and the worker token can change here.
+            // Any transfer progress still uses the regular UI queue.
+            tx.post_service(move |app| {
                 app.waypoints = Some(coordinator);
                 if app.model.running
                     && app.account.as_ref().is_some_and(|a| a.id == owner)
@@ -239,7 +241,6 @@ impl Controller {
                     app.world_status = status;
                     app.publish();
                 }
-                Ok(())
             })
         });
     }

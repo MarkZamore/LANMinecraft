@@ -435,6 +435,11 @@ impl Canvas {
             self.previews.request_original(id, data);
         }
         if let Some(image) = self.previews.get(id, data) {
+            let image = if card {
+                image
+            } else {
+                self.previews.original(id, data).unwrap_or(image)
+            };
             unsafe {
                 let size = image.GetSize();
                 let scale = (area.w / size.width).max(area.h / size.height);

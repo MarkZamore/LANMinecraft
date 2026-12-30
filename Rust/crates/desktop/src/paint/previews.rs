@@ -248,6 +248,9 @@ pub(super) struct Previews {
     scale: f32,
     worker: Option<Worker>,
     entries: HashMap<String, Entry>,
+    // The most recent detail can be revisited immediately. Keep the grid
+    // tiles at their normal resolution, under the same total pixel budget.
+    original: Option<(String, Entry)>,
     outstanding: RefCell<HashMap<String, Arc<[u8]>>>,
     tick: Cell<u64>,
     pixels: u64,
@@ -261,6 +264,13 @@ impl Previews {
                 .get(id.as_str())
                 .is_some_and(|rev| Arc::ptr_eq(rev, bytes))
         };
+        if self
+            .original
+            .as_ref()
+            .is_some_and(|(id, e)| !matches(id, &e.bytes))
+        {
+            self.drop_original();
+        }
         self.entries.retain(|id, entry| {
             let current = matches(id, &entry.bytes);
             if !current {
@@ -323,7 +333,24 @@ impl Previews {
             wake.notify_one();
         }
     }
+    fn drop_original(&mut self) {
+        if let Some((_, entry)) = self.original.take() {
+            self.pixels -= entry.pixels;
+        }
+    }
+    pub(super) fn original(&self, id: &str, bytes: &Arc<[u8]>) -> Option<&ID2D1Bitmap> {
+        self.original
+            .as_ref()
+            .filter(|(key, e)| key == id && Arc::ptr_eq(&e.bytes, bytes))?
+            .1
+            .bitmap
+            .as_ref()
+    }
+
     pub(super) fn request_original(&self, id: &str, bytes: &Arc<[u8]>) {
+        if self.original(id, bytes).is_some() {
+            return;
+        }
         if !self.entries.get(id).is_some_and(|e| e.reduced) {
             return;
         }
@@ -374,12 +401,10 @@ impl Previews {
         None
     }
     fn publish(&mut self, target: &ID2D1RenderTarget) -> Result<bool> {
-        let Some(worker) = &self.worker else {
-            return Ok(false);
-        };
         let start = Instant::now();
         let mut changed = false;
         while start.elapsed() < SLICE {
+            let Some(worker) = &self.worker else { break };
             let (job, pixels) = match worker.ready.as_ref().unwrap().try_recv() {
                 Ok(pair) => pair,
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -400,24 +425,24 @@ impl Previews {
                 continue;
             }
             self.outstanding.get_mut().remove(&job.id);
-            if let Some(entry) = self.entries.get_mut(&job.id) {
-                // A failed promotion still leaves a usable tile.
-                if pixels.is_none() {
-                    entry.reduced = false;
-                    continue;
-                }
-                self.pixels -= entry.pixels;
-                self.entries.remove(&job.id);
-            }
             let reduced = pixels.as_ref().is_some_and(|p| p.reduced);
             let size = pixels
                 .as_ref()
                 .map_or(0, |p| u64::from(p.width) * u64::from(p.height));
-            while self.pixels + size > MAX_PIXELS || self.entries.len() >= 64 {
+            let detail = job.scale == 0. && self.entries.contains_key(&job.id);
+            if detail && pixels.is_none() {
+                // Do not retry a failed upgrade on every frame.
+                self.entries.get_mut(&job.id).unwrap().reduced = false;
+                continue;
+            }
+            if detail || self.pixels + size > MAX_PIXELS {
+                self.drop_original();
+            }
+            while self.pixels + size > MAX_PIXELS || (!detail && self.entries.len() >= 64) {
                 let Some(id) = self
                     .entries
                     .iter()
-                    .min_by_key(|(_, e)| e.used.get())
+                    .min_by_key(|(id, e)| (*id == &job.id, e.used.get()))
                     .map(|(id, _)| id.clone())
                 else {
                     break;
@@ -427,16 +452,18 @@ impl Previews {
             let bitmap = pixels.map(|p| p.upload(target)).transpose()?;
             self.pixels += size;
             self.tick.set(self.tick.get().wrapping_add(1));
-            self.entries.insert(
-                job.id,
-                Entry {
-                    reduced,
-                    bitmap,
-                    bytes: job.bytes,
-                    pixels: size,
-                    used: Cell::new(self.tick.get()),
-                },
-            );
+            let entry = Entry {
+                reduced,
+                bitmap,
+                bytes: job.bytes,
+                pixels: size,
+                used: Cell::new(self.tick.get()),
+            };
+            if detail && self.entries.contains_key(&job.id) {
+                self.original = Some((job.id, entry));
+            } else {
+                self.entries.insert(job.id, entry);
+            }
             changed = true;
         }
         Ok(changed)
@@ -686,11 +713,43 @@ mod tests {
             assert!(previews.get("tile", &card.preview).is_some());
             canvas.settle();
             let previews = &canvas.previews;
-            assert!(!previews.entries["tile"].reduced);
-            assert!(previews.pixels > before);
-            assert_eq!(previews.pixels, previews.entries["tile"].pixels);
+            assert!(previews.entries["tile"].reduced);
+            assert!(previews.original("tile", &card.preview).is_some());
+            assert_eq!(
+                previews.pixels,
+                before + previews.original.as_ref().unwrap().1.pixels
+            );
             previews.request_original("tile", &card.preview);
             assert!(!canvas.publishing());
+            let second = Card {
+                id: "second".into(),
+                preview: card.preview.clone(),
+                ..Default::default()
+            };
+            canvas.prime_window(&[card.clone(), second.clone()], 820., 560.);
+            canvas.settle();
+            canvas.previews.request_original("second", &second.preview);
+            canvas.settle();
+            assert!(canvas.previews.original("tile", &card.preview).is_none());
+            assert!(
+                canvas
+                    .previews
+                    .original("second", &second.preview)
+                    .is_some()
+            );
+            assert_eq!(canvas.previews.entries.len(), 2);
+            assert_eq!(
+                canvas.previews.pixels,
+                2 * before + canvas.previews.original.as_ref().unwrap().1.pixels
+            );
+            let revised = Card {
+                preview: data(),
+                ..second.clone()
+            };
+            canvas.prime_window(&[revised], 820., 560.);
+            canvas.settle();
+            assert!(canvas.previews.original.is_none());
+            assert_eq!(canvas.previews.pixels, before);
             canvas.prime(&[]);
             assert_eq!(canvas.previews.pixels, 0);
         }

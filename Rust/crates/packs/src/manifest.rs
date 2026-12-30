@@ -130,9 +130,18 @@ impl PackFile {
     }
     pub(crate) fn matches(&self, root: &Path) -> Result<bool> {
         let path = under(root, &self.path)?;
-        Ok(ordinary(&path)?
-            && path.metadata()?.len() == self.size_bytes
-            && hash_file(&path)?.eq_ignore_ascii_case(&self.sha256))
+        let (file, meta) = match open_payload(&path) {
+            Ok(opened) => opened,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(meta.len() == self.size_bytes
+            && digest_payload(file, meta.len())?.eq_ignore_ascii_case(&self.sha256))
     }
 }
 
@@ -289,10 +298,10 @@ pub(crate) struct Stamp {
 }
 impl Stamp {
     pub(crate) fn for_file(path: &Path) -> Result<Self> {
-        let m = fs::metadata(path)?;
+        let (file, m) = open_payload(path)?;
         Ok(Self {
             size_bytes: m.len(),
-            sha256: hash_file(path)?,
+            sha256: digest_payload(file, m.len())?,
             last_write_utc_ticks: m.last_write_time() + 504911232000000000,
         })
     }

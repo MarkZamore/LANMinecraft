@@ -539,3 +539,36 @@ fn migration_rebinds_selection_and_saves_without_merging_trees() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn payload_checks_cover_the_buffer_boundary_and_same_size_changes() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let root = &sandbox.minecraft;
+    fs::create_dir_all(root)?;
+    let path = "контроль размера.bin";
+    let target = under(root, path)?;
+    for n in [0, 1, 131071, 131072, 131073, 524289] {
+        let mut data = vec![53u8; n];
+        let file = PackFile {
+            path: path.into(),
+            size_bytes: n as u64,
+            sha256: sha(&data),
+        };
+        assert!(!file.matches(root)?);
+        fs::write(&target, &data)?;
+        let stamp = Stamp::for_file(&target)?;
+        assert_eq!(stamp.size_bytes, n as u64);
+        assert_eq!(stamp.sha256, file.sha256);
+        assert!(file.matches(root)?);
+        if let Some(last) = data.last_mut() {
+            *last ^= 1;
+            fs::write(&target, &data)?;
+            assert!(!file.matches(root)?);
+        }
+        data.push(0);
+        fs::write(&target, &data)?;
+        assert!(!file.matches(root)?);
+        fs::remove_file(&target)?;
+    }
+    Ok(())
+}

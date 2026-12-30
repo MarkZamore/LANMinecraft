@@ -73,8 +73,10 @@ pub(crate) fn directory_link(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
-pub(crate) fn hash_file(path: &Path) -> Result<String> {
-    let mut f = File::options()
+// Size, timestamp and bytes must refer to the same open file. Never follow
+// a replacement reparse point between checking metadata and reading data.
+pub(crate) fn open_payload(path: &Path) -> Result<(File, fs::Metadata)> {
+    let f = File::options()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
@@ -84,9 +86,23 @@ pub(crate) fn hash_file(path: &Path) -> Result<String> {
         "Ожидался файл {}",
         path.display()
     );
+    Ok((f, m))
+}
+
+pub(crate) fn digest_payload(mut f: File, size: u64) -> Result<String> {
     let mut digest = Sha256::new();
-    std::io::copy(&mut f, &mut digest)?;
+    if size >= 128 * 1024 {
+        let mut reader = std::io::BufReader::with_capacity(128 * 1024, f);
+        std::io::copy(&mut reader, &mut digest)?;
+    } else {
+        std::io::copy(&mut f, &mut digest)?;
+    }
     Ok(format!("{:x}", digest.finalize()))
+}
+
+pub(crate) fn hash_file(path: &Path) -> Result<String> {
+    let (f, m) = open_payload(path)?;
+    digest_payload(f, m.len())
 }
 pub(crate) fn free_space(path: &Path, size: u64) -> Result<()> {
     let mut bytes = 0;

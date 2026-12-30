@@ -280,3 +280,103 @@ async fn compare_in(
     }).await?;
     Ok(())
 }
+
+/// Local disk and CPU benchmark. Never contacts a publisher.
+#[tokio::test]
+#[ignore = "requires an isolated agent-runs directory"]
+async fn install_update_verify_budget() -> Result<()> {
+    let dir = fs::canonicalize(std::env::var("LM_BENCH_ROOT")?)?;
+    ensure!(
+        dir.parent()
+            .is_some_and(|p| p.ends_with("artifacts/agent-runs"))
+            && dir.join("RUN.json").is_file()
+    );
+    let source = Source {
+        owner: "qa".into(),
+        repo: "sample".into(),
+        tag: "latest".into(),
+    };
+    let mut base = HashMap::new();
+    let mut files = Vec::new();
+    let mut assets = Vec::new();
+    let blob = Arc::new(vec![7u8; 8 << 20]);
+    let hash = sha(&blob);
+    for i in 0..8 {
+        let name = format!("fixture-{i}.jar");
+        let path = format!("mods/{name}");
+        base.insert(source.url(&name)?, blob.clone());
+        files.push(json!({"path":path,"sizeBytes":blob.len(),"sha256":hash}));
+        assets.push(
+            json!({"name":name,"kind":"jar","covers":[path],"sizeBytes":blob.len(),"sha256":hash}),
+        );
+    }
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut paths = Vec::new();
+    for i in 0..257 {
+        let (path, bytes) = if i == 0 {
+            (
+                DESCRIPTOR.to_owned(),
+                br#"{"schemaVersion":1,"minecraftVersion":"1.20.1","loader":{"type":"vanilla"}}"#
+                    .to_vec(),
+            )
+        } else {
+            (
+                format!("config/group{}/file{i}.txt", i % 8),
+                vec![b'A'; 2048],
+            )
+        };
+        zip.start_file(&path, zip::write::SimpleFileOptions::default())?;
+        zip.write_all(&bytes)?;
+        files.push(json!({"path":path,"sizeBytes":bytes.len(),"sha256":sha(&bytes)}));
+        paths.push(path);
+    }
+    let archive = zip.finish()?.into_inner();
+    assets.push(json!({"name":"config.zip","kind":"zipRoot","covers":paths,"sizeBytes":archive.len(),"sha256":sha(&archive)}));
+    base.insert(source.url("config.zip")?, Arc::new(archive));
+    let fixture = |version: u8| -> Result<_> {
+        let mut files = files.clone();
+        let mut assets = assets.clone();
+        let mut data = base.clone();
+        let path = "config/version.txt";
+        files.push(json!({"path":path,"sizeBytes":1,"sha256":sha(&[version])}));
+        assets.push(json!({"name":"version.bin","kind":"jar","covers":[path],"sizeBytes":1,"sha256":sha(&[version])}));
+        data.insert(source.url("version.bin")?, Arc::new(vec![version]));
+        data.insert(source.url("pack-manifest.json")?,Arc::new(serde_json::to_vec(&json!({"schemaVersion":1,"revision":version.to_string(),"files":files,"assets":assets}))?));
+        Ok(data)
+    };
+    let local = Stage::new(&dir)?;
+    let library = Library::new(&local.0)?;
+    let root = library.pack("Test")?;
+    let http = Http::new()?;
+    let cancel = AtomicBool::new(false);
+    let job = sync::Job {
+        source: &source,
+        http: &http,
+        cancel: &cancel,
+        progress: &|_| {},
+    };
+    let mut receipt = Receipt::default();
+    for (name, v, requests) in [
+        ("install", 1, 11),
+        ("check", 1, 1),
+        ("update", 2, 2),
+        ("repair", 2, 2),
+    ] {
+        if name == "repair" {
+            fs::write(root.join("config/version.txt"), [0])?;
+        }
+        let data = fixture(v)?;
+        let before = measure()?.0;
+        let start = Instant::now();
+        let (result, count) = with_responses(data, job.install(&library, &root, &receipt)).await;
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        let cpu = (measure()?.0 - before) as f64 / 10000.;
+        receipt = result?.0;
+        assert_eq!(count, requests);
+        assert_eq!(fs::read(root.join("config/version.txt"))?, [v]);
+        assert_eq!(receipt.files.len(), 266);
+        println!("BUDGET {name} {ms:.2} {cpu:.2}");
+    }
+    receipt.verify(&root, &cancel)?;
+    Ok(())
+}

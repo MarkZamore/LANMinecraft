@@ -922,3 +922,27 @@ async fn cleanup_timeout_starts_only_after_presentation() -> Result<()> {
     assert_eq!(app.hide_maintenance, Some(deadline));
     Ok(())
 }
+
+#[tokio::test]
+async fn service_work_preserves_pending_frames_and_interactive_work_wakes_ui() -> Result<()> {
+    let profile = Profile::create("queue-refresh")?;
+    let mut app = profile.open(false)?;
+    let (tx, rx) = mpsc::channel();
+    let queue = Queue(tx);
+    for pending in [false, true] {
+        app.changed = pending;
+        queue.post_service(|app| app.world_status.0.push('a'));
+        rx.try_recv()?(&mut app)?;
+        assert_eq!(app.changed, pending);
+    }
+    assert_eq!(app.world_status.0, "aa");
+    app.changed = false;
+    queue.post(|_| Ok(()));
+    rx.try_recv()?(&mut app)?;
+    assert!(app.changed);
+    app.changed = false;
+    queue.post(|_| bail!("expected"));
+    assert!(rx.try_recv()?(&mut app).is_err());
+    assert!(app.changed);
+    Ok(())
+}
