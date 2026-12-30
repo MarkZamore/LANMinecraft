@@ -14,18 +14,6 @@
       "requirementsLevel": "high"
     },
     {
-      "id": "all-the-mods-9",
-      "numberedId": "minecraft-5",
-      "relativePath": "All the Mods 9",
-      "libraryGroup": "Глобальные сборки",
-      "source": {
-        "owner": "MarkZamore",
-        "repo": "All-the-Mods-9",
-        "tag": "pack-latest"
-      },
-      "requirementsLevel": "high"
-    },
-    {
       "id": "minecraft-27",
       "relativePath": "Adventure in Orbit",
       "libraryGroup": "Приключения и кампании",
