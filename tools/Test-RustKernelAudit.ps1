@@ -6,6 +6,7 @@
 param(
     [Parameter(Mandatory,ParameterSetName='Run')][string] $ExecutablePath,
     [Parameter(Mandatory,ParameterSetName='Run')][ValidatePattern('^[A-Za-z0-9_-]+$')][string] $TaskName,
+    [Parameter(ParameterSetName='Run')][ValidateSet('Launcher','TrackPlaytime','PrunePlaytime')][string] $Scenario = 'Launcher',
     [Parameter(Mandatory,ParameterSetName='Test')][switch] $SelfTest
 )
 
@@ -19,7 +20,8 @@ if (!$SelfTest -and ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT
 
 $refs = @((Get-ChildItem -Path "$PSHOME/ref" -Filter '*.dll').FullName) +
     @([Diagnostics.Eventing.Reader.EventLogReader].Assembly.Location)
-Add-Type -Path @("$PSScriptRoot/RustKernelAudit/Trace.cs","$PSScriptRoot/RustKernelAudit/Reader.cs") -ReferencedAssemblies $refs
+Add-Type -Path @("$PSScriptRoot/RustKernelAudit/Trace.cs","$PSScriptRoot/RustKernelAudit/Reader.cs",
+    "$PSScriptRoot/RustKernelAudit/Playtime.cs") -ReferencedAssemblies $refs
 [LauncherKernelAudit]::CheckLayout()
 $fixture = [KernelAuditReader]::new(101,202,'C:\test','probe')
 $fixture.SelfTest()
@@ -31,7 +33,27 @@ function Assert-PlainPath([string]$Path) {
     }
 }
 
+function Assert-Counter([string]$Json,[bool]$Tracking,[long]$ObserverMs,[long]$GameMs) {
+    $data = ConvertFrom-Json -InputObject $Json -AsHashtable -NoEnumerate
+    if ($data -isnot [Collections.IDictionary] -or !$data.Contains('QaObserver') -or
+        $data.QaObserver -isnot [long]) { throw 'Expected an integer counter under the original key' }
+    $elapsed = [long]$data.QaObserver
+    if ($Tracking) {
+        if ($data.Count -ne 2 -or $data.QaPrevious -ne 17 -or $elapsed -lt 3000 -or $elapsed -gt 6000 -or
+            $elapsed -gt $ObserverMs + 100 -or $ObserverMs - $elapsed -gt 1000 -or
+            [Math]::Abs($GameMs - $elapsed) -gt 1000) { throw 'Counter does not match process lifetime' }
+    } elseif ($data.Count -ne 1 -or $elapsed -ne 4321) { throw 'Prune changed the wrong counter' }
+    return $elapsed
+}
+
 if ($SelfTest) {
+    [void](Assert-Counter '{"QaObserver":3992,"QaPrevious":17}' $true 4020 4050)
+    [void](Assert-Counter '{"QaObserver":4321}' $false 0 0)
+    foreach ($bad in @('{"QaObserver":0,"QaPrevious":17}','{"QaObserver":3992}','{"QaObserver":3992,"QaPrevious":18}')) {
+        $rejected = $false
+        try { [void](Assert-Counter $bad $true 4020 4050) } catch { $rejected = $true }
+        if (!$rejected) { throw 'Invalid observer counter accepted' }
+    }
     Assert-PlainPath $PSCommandPath
     Assert-PlainPath $PSScriptRoot
     Write-Output '{"mode":"synthetic","decoder":"PASS","traceStarted":false,"launcherStarted":false}'
@@ -109,6 +131,7 @@ $trace = $null
 $context = $null
 $reader = $null
 $parentKey = $null
+$game = $null
 $stages = [Collections.Generic.List[string]]::new()
 $report = [ordered]@{
     mode = 'Windows-ETW-real-time'; version = $pe.ProductVersion; sha256 = $pe.Sha256
@@ -117,6 +140,12 @@ $report = [ordered]@{
     semantics = 'file requests and successful registry mutations; no inference for other PIDs'
     rawBytes = 0; maxBufferMiB = 16; traceStopped = $false; removed = $false
 }
+if ($Scenario -ne 'Launcher') {
+    $report.scenario = $Scenario
+    $report.scope = 'playtime helper PID, controller for canaries; isolated counters, no game, network or UI startup'
+    $report.helperExitOk = $false
+    $report.counterVerified = $false
+}
 $stage = 'staging'
 [void](New-Item -ItemType Directory -Path $audit)
 try {
@@ -124,7 +153,34 @@ try {
     [IO.File]::Copy($source,$exe,$false)
     if ((Get-FileHash -LiteralPath $exe).Hash -ine $pe.Sha256) { throw 'Staged binary differs' }
     $stage = 'create suspended launcher'
-    $trace = [LauncherKernelAudit]::new($exe)
+    if ($Scenario -eq 'Launcher') {
+        $trace = [LauncherKernelAudit]::new($exe)
+    } else {
+        $stage = 'seed isolated counters'
+        $personal = Join-Path $install 'Minecraft/Personal'
+        $timeFile = Join-Path $personal 'time.json'
+        $backup = Join-Path $personal 'Backups/time-before-prune.json'
+        [void][IO.Directory]::CreateDirectory($personal)
+        $seed = if ($Scenario -eq 'TrackPlaytime') { '{"QaPrevious":17}' } else { '{"QaPrevious":17,"QaObserver":4321}' }
+        [IO.File]::WriteAllText($timeFile,$seed)
+        $initialHash = (Get-FileHash -LiteralPath $timeFile).Hash
+        if ($Scenario -eq 'TrackPlaytime') {
+            $stage = 'create isolated four-second process and suspended observer'
+            $start = [Diagnostics.ProcessStartInfo]::new((Get-Command python.exe -CommandType Application | Select-Object -First 1).Source)
+            $start.WorkingDirectory = $install
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.Environment['TMP'] = $audit
+            $start.Environment['TEMP'] = $audit
+            # Isolated mode, no user site, startup scripts or bytecode files.
+            foreach ($arg in @('-I','-B','-S','-c','import time; time.sleep(4)')) { $start.ArgumentList.Add($arg) }
+            $game = [Diagnostics.Process]::Start($start)
+            $trace = [LauncherKernelAudit]::Track($exe,$game)
+        } else {
+            $stage = 'create suspended prune process with isolated pipe'
+            $trace = [LauncherKernelAudit]::Prune($exe)
+        }
+    }
     $report.launcherPid = $trace.Pid
     $reader = [KernelAuditReader]::new($trace.Pid,$PID,$install,$probe)
     $stage = 'enable ETW providers'
@@ -141,8 +197,14 @@ try {
         $parentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software',$true)
         if (!$parentKey) { throw 'Canary registry parent is unavailable' }
         Invoke-Control 'start'
-        $stage = 'cold startup and close'
-        try { $trace.Run() }
+        $stage = "run $Scenario and verify termination"
+        try {
+            if ($Scenario -eq 'Launcher') { $trace.Run() }
+            else {
+                $trace.RunHelper()
+                $report.helperExitOk = $true
+            }
+        }
         catch { $stages.Add("$stage (line $($_.InvocationInfo.ScriptLineNumber))") }
         $stage = 'end canary'
         Invoke-Control 'end'
@@ -206,6 +268,27 @@ try {
     if ($reader.ContextErrors) { $stages.Add('unsupported classic ETW context') }
     if ($reader.ProductOutside -or $reader.ContextProduct) { $stages.Add('observed product write outside Minecraft') }
     if ((Get-FileHash -LiteralPath $exe).Hash -ine $pe.Sha256) { $stages.Add('executable changed') }
+    if ($Scenario -ne 'Launcher') {
+        $stage = 'verify isolated counters'
+        Assert-PlainPath $timeFile
+        if ((Get-FileHash -LiteralPath $timeFile).Hash -eq $initialHash -or
+            !$reader.Counts.ContainsKey('file/Minecraft/personal/write')) { throw 'Missing personal counter write' }
+        $gameMs = 0L
+        if ($Scenario -eq 'TrackPlaytime') {
+            if (!$game.WaitForExit(1000) -or $game.ExitCode -ne 0 -or !$trace.SawObserver) { throw 'Observer lifetime mismatch' }
+            $gameMs = [long]($game.ExitTime.ToUniversalTime() - $game.StartTime.ToUniversalTime()).TotalMilliseconds
+            $report.gameMs = $gameMs
+            $report.observerMs = $trace.ObservedMs
+            $report.observerWindow = $trace.SawObserver
+            if (Test-Path -LiteralPath $backup) { throw 'Unexpected prune backup' }
+        } else {
+            Assert-PlainPath $backup
+            if ((Get-FileHash -LiteralPath $backup).Hash -ne $initialHash) { throw 'Prune backup differs from input' }
+            $report.originalBackupVerified = $true
+        }
+        $report.counterMs = Assert-Counter ([IO.File]::ReadAllText($timeFile)) ($Scenario -eq 'TrackPlaytime') $trace.ObservedMs $gameMs
+        $report.counterVerified = $true
+    }
 } catch {
     # Do not print an event, payload, private file name or registry value.
     $reason = $_.Exception.GetBaseException()
@@ -214,6 +297,15 @@ try {
 } finally {
     try { if ($trace) { $trace.Dispose() } } catch { $stages.Add('cannot close owned trace') }
     try { if ($context) { $context.Dispose() } } catch { $stages.Add('cannot close metadata trace') }
+    if ($game) {
+        try {
+            if (!$game.HasExited) {
+                $game.Kill()
+                if (!$game.WaitForExit(5000)) { throw 'Owned timer still running' }
+            }
+        } catch { $stages.Add('cannot close synthetic timer') }
+        finally { $game.Dispose() }
+    }
     try {
         Remove-KernelSandbox
         $report.removed = $true

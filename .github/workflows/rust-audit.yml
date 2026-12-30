@@ -49,6 +49,20 @@ jobs:
         run: |
           $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\LANMinecraft.exe'
           & ./tools/Test-RustKernelAudit.ps1 -ExecutablePath $exe -TaskName rust-migration
+      - name: Trace the playtime observer until its synthetic process exits
+        if: always() && !cancelled() && steps.local-build.outcome == 'success'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\LANMinecraft.exe'
+          & ./tools/Test-RustKernelAudit.ps1 -ExecutablePath $exe -TaskName rust-migration -Scenario TrackPlaytime
+      - name: Trace pipe-based playtime pruning and verify its backup
+        if: always() && !cancelled() && steps.local-build.outcome == 'success'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\LANMinecraft.exe'
+          & ./tools/Test-RustKernelAudit.ps1 -ExecutablePath $exe -TaskName rust-migration -Scenario PrunePlaytime
       - name: Verify the synthetic profile after relocation to another volume
         if: always() && !cancelled() && steps.local-build.outcome == 'success'
         shell: pwsh

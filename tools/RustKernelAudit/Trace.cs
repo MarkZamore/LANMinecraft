@@ -9,7 +9,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
-public sealed class LauncherKernelAudit : IDisposable
+public sealed partial class LauncherKernelAudit : IDisposable
 {
     const int Header = 120;
     const int BufferKB = 64, MaxMiB = 128;
@@ -118,6 +118,8 @@ public sealed class LauncherKernelAudit : IDisposable
     public bool SawMain { get; private set; }
 
     public static void CheckLayout() {
+        if (Marshal.SizeOf<StartupEx>()!=112 || Marshal.SizeOf<Inherit>()!=24)
+            throw new PlatformNotSupportedException("Unexpected pipe layout");
         if (IntPtr.Size != 8 || Marshal.SizeOf<EventLogfile>() != 448 || Marshal.SizeOf<Descriptor>() != 16 ||
             Marshal.SizeOf<Parameters>() != 48 || Marshal.SizeOf<Startup>() != 104)
             throw new PlatformNotSupportedException("Unexpected ETW layout");
