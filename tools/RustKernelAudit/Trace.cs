@@ -1,0 +1,189 @@
+// Development-only ETW controller. Never linked into the launcher.
+// x64 Windows SDK layout of EVENT_TRACE_PROPERTIES, ENABLE_TRACE_PARAMETERS
+// and EVENT_FILTER_DESCRIPTOR. No driver, global logger or persistent collector.
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public sealed class LauncherKernelAudit : IDisposable
+{
+    const int Header = 120;
+    const int BufferKB = 64, MaxMiB = 128;
+    public static readonly Guid FileProvider = new Guid("edd08927-9cc4-4e65-b970-c2560fb5c289");
+    public static readonly Guid RegistryProvider = new Guid("70eb4f03-c1de-4f73-a051-33d13d5413bd");
+    [StructLayout(LayoutKind.Sequential)]
+    struct Descriptor { public ulong Ptr; public uint Size, Type; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Parameters {
+        public uint Version, EnableProperty, ControlFlags;
+        public Guid Source;
+        public IntPtr Descriptor;
+        public uint Count;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Startup {
+        public int Size;
+        public IntPtr Reserved, Desktop, Title;
+        public int X,Y,Width,Height,XChars,YChars,Fill,Flags;
+        public short Show, ReservedBytes;
+        public IntPtr ReservedData, Input, Output, Error;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Child {
+        public IntPtr Process, Thread;
+        public uint Pid, Tid;
+    }
+    [DllImport("advapi32",CharSet=CharSet.Unicode)]
+    static extern int StartTraceW(out ulong session, string name, IntPtr props);
+    [DllImport("advapi32")]
+    static extern int EnableTraceEx2(ulong session, ref Guid provider, uint operation, byte level,
+        ulong any, ulong all, uint timeout, ref Parameters parameters);
+    [DllImport("advapi32",CharSet=CharSet.Unicode)]
+    static extern int ControlTraceW(ulong session, string name, IntPtr props, uint operation);
+    [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool CreateProcessW(string exe, IntPtr command, IntPtr p, IntPtr t, bool inherit,
+        uint flags, IntPtr environment, string cwd, ref Startup startup, out Child child);
+    [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32",SetLastError=true)] static extern uint ResumeThread(IntPtr t);
+    [DllImport("kernel32")] static extern uint WaitForSingleObject(IntPtr h, uint milliseconds);
+    [DllImport("kernel32")] static extern bool GetExitCodeProcess(IntPtr p, out uint code);
+    [DllImport("kernel32")] static extern bool TerminateProcess(IntPtr p, uint code);
+    [DllImport("kernel32",CharSet=CharSet.Unicode)]
+    static extern uint QueryDosDeviceW(string drive, StringBuilder buffer, int size);
+    [DllImport("user32",CharSet=CharSet.Unicode)]
+    static extern IntPtr FindWindowW(string cls, string title);
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32",SetLastError=true)]
+    static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
+
+    readonly string name = "LM-QA-" + Guid.NewGuid().ToString("N");
+    readonly string file;
+    readonly Guid source = Guid.NewGuid();
+    Child child;
+    ulong session;
+    bool active;
+    public uint Pid => child.Pid;
+    public int Lost { get; private set; }
+    public int BuffersWritten { get; private set; }
+    public bool Wrapped => BuffersWritten >= MaxMiB * 1024 / BufferKB;
+    public bool SawBootstrap { get; private set; }
+    public bool SawMain { get; private set; }
+
+    public static void CheckLayout() {
+        if (IntPtr.Size != 8 || Marshal.SizeOf<Descriptor>() != 16 ||
+            Marshal.SizeOf<Parameters>() != 48 || Marshal.SizeOf<Startup>() != 104)
+            throw new PlatformNotSupportedException("Unexpected ETW layout");
+    }
+    public static string Device(string drive) {
+        var value = new StringBuilder(1024);
+        return QueryDosDeviceW(drive,value,value.Capacity) != 0 ? value.ToString() : "";
+    }
+    public LauncherKernelAudit(string exe, string etl) {
+        CheckLayout();
+        if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted")
+            throw new InvalidOperationException("Hosted runner only");
+        file = etl;
+        var info = new Startup { Size = Marshal.SizeOf<Startup>(), Flags = 1, Show = 0 };
+        // Retain the process handle until the trace is stopped. Do not start
+        // executing code before both providers have accepted their PID filter.
+        if (!CreateProcessW(exe,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,false,4,IntPtr.Zero,
+            Path.GetDirectoryName(exe),ref info,out child))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+    IntPtr Properties() {
+        // WNODE_HEADER = 48 bytes; reserve generous output slots for STOP.
+        byte[] data = new byte[Header + 4096 + 65536];
+        void Put(int offset, int value) => BitConverter.GetBytes(value).CopyTo(data,offset);
+        Put(0,data.Length);
+        source.ToByteArray().CopyTo(data,24);
+        Put(40,1);        // QPC
+        Put(44,0x20000);  // WNODE_FLAG_TRACED_GUID
+        Put(48,BufferKB); Put(52,32); Put(56,128);
+        Put(60,MaxMiB); Put(64,2); Put(68,1);  // circular, 1 s flush
+        Put(112,Header+4096); Put(116,Header);
+        Encoding.Unicode.GetBytes(name).CopyTo(data,Header);
+        Encoding.Unicode.GetBytes(file).CopyTo(data,Header+4096);
+        var ptr = Marshal.AllocHGlobal(data.Length);
+        Marshal.Copy(data,0,ptr,data.Length);
+        return ptr;
+    }
+    static void Check(int code, string action) {
+        if (code != 0) throw new Win32Exception(code, action + " (Win32 " + code + ")");
+    }
+    void Enable(Guid provider, ulong keywords) {
+        var ids = Marshal.AllocHGlobal(8);
+        var filter = Marshal.AllocHGlobal(16);
+        try {
+            Marshal.WriteInt32(ids,0,Environment.ProcessId);
+            Marshal.WriteInt32(ids,4,checked((int)child.Pid));
+            Marshal.StructureToPtr(new Descriptor {Ptr=(ulong)ids.ToInt64(),Size=8,
+                Type=0x80000004}, filter,false); // EVENT_FILTER_TYPE_PID
+            var p = new Parameters { Version=2, Source=source, Descriptor=filter, Count=1 };
+            Check(EnableTraceEx2(session,ref provider,1,5,keywords,0,5000,ref p),"Enable " + provider);
+        } finally {
+            Marshal.FreeHGlobal(filter);
+            Marshal.FreeHGlobal(ids);
+        }
+    }
+    public void Start() {
+        var props = Properties();
+        try {
+            Check(StartTraceW(out session,name,props),"StartTrace");
+            active = true;
+        } finally { Marshal.FreeHGlobal(props); }
+        Enable(FileProvider,0x1ef0);
+        Enable(RegistryProvider,0x7345);
+    }
+    public void Stop() {
+        if (!active) return;
+        var props = Properties();
+        try {
+            Check(ControlTraceW(session,null,props,1),"ControlTrace STOP");
+            active = false;
+            Lost = Marshal.ReadInt32(props,88) + Marshal.ReadInt32(props,96) + Marshal.ReadInt32(props,100);
+            BuffersWritten = Marshal.ReadInt32(props,92);
+        } finally { Marshal.FreeHGlobal(props); }
+    }
+    bool Owned(IntPtr hwnd) => hwnd != IntPtr.Zero &&
+        GetWindowThreadProcessId(hwnd,out var pid) != 0 && pid == child.Pid;
+    public void Run() {
+        if (!active || ResumeThread(child.Thread)==uint.MaxValue)
+            throw new InvalidOperationException("No active trace or resume failed");
+        var clock = Stopwatch.StartNew();
+        const string main = "LANMinecraft.Rust.MainWindow";
+        while (clock.Elapsed.TotalSeconds < 110) {
+            if (WaitForSingleObject(child.Process,100) != 258)
+                throw new InvalidOperationException("Launcher exited before its first window");
+            SawBootstrap |= Owned(FindWindowW("LANMinecraft.BootstrapPreparation",null));
+            var window = FindWindowW(main,"LANMinecraft");
+            if (!Owned(window)) continue;
+            SawMain = true;
+            if (WaitForSingleObject(child.Process,8000) != 258 || !Owned(window) ||
+                !PostMessageW(window,0x10,IntPtr.Zero,IntPtr.Zero))
+                throw new InvalidOperationException("Unable to close owned window");
+            if (WaitForSingleObject(child.Process,25000)!=0 ||
+                !GetExitCodeProcess(child.Process,out uint exit) || exit!=0)
+                throw new InvalidOperationException("Launcher did not exit normally");
+            return;
+        }
+        throw new TimeoutException("No launcher window during bounded interval");
+    }
+    public void Dispose() {
+        try {
+            if (child.Process != IntPtr.Zero && WaitForSingleObject(child.Process,0)==258) {
+                TerminateProcess(child.Process,1223);
+                WaitForSingleObject(child.Process,5000);
+            }
+            Stop();
+        } finally {
+            if (child.Process!=IntPtr.Zero) CloseHandle(child.Process);
+            if (child.Thread!=IntPtr.Zero) CloseHandle(child.Thread);
+            child = default;
+        }
+    }
+}

@@ -1,0 +1,49 @@
+name: Audit the portable Windows launcher
+on:
+  push:
+    branches: [codex/launcher-rust]
+    paths:
+      - Rust/**
+      - .github/workflows/rust-audit.yml
+      - tools/Test-RustKernelAudit.ps1
+      - tools/RustKernelAudit/**
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      LANMINECRAFT_COMMIT: ${{ github.sha }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}\artifacts\agent-runs\rust-migration\target
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build the local-only configuration for an empty installation
+        shell: pwsh
+        working-directory: Rust
+        run: |
+          $run = Split-Path $env:CARGO_TARGET_DIR -Parent
+          [void][IO.Directory]::CreateDirectory($run)
+          @{
+            owner = 'GitHub-hosted Windows portability audit'
+            purpose = 'Local-only build, first startup and bounded kernel trace'
+            createdAt = [DateTimeOffset]::UtcNow
+            deleteBy = [DateTimeOffset]::UtcNow.AddHours(1)
+            expectedSizeGiB = 8
+            requiredResults = @('Filtered event counts and result in the job log')
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'RUN.json') -Encoding utf8
+          python ../tools/workspace_storage.py --check
+          if ($LASTEXITCODE) { throw 'Workspace measurement failed' }
+          cargo build --release --locked -p lanminecraft
+      - name: Observe the launcher PID and validate the capture
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\LANMinecraft.exe'
+          & ./tools/Test-RustKernelAudit.ps1 -ExecutablePath $exe -TaskName rust-migration

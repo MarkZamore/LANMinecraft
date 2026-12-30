@@ -1,0 +1,187 @@
+#requires -Version 7.4
+# The live mode is for a disposable GitHub-hosted Windows VM only. It does
+# not request elevation, alter an event channel, install a collector or use
+# a global kernel logger. Run -SelfTest to compile and test decoding only.
+[CmdletBinding(DefaultParameterSetName='Run')]
+param(
+    [Parameter(Mandatory,ParameterSetName='Run')][string] $ExecutablePath,
+    [Parameter(Mandatory,ParameterSetName='Run')][ValidatePattern('^[A-Za-z0-9_-]+$')][string] $TaskName,
+    [Parameter(Mandatory,ParameterSetName='Test')][switch] $SelfTest
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Requires x64 Windows PowerShell Core' }
+if (!$SelfTest -and ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+    $env:RUNNER_OS -cne 'Windows' -or !$env:GITHUB_RUN_ID -or !$env:GITHUB_WORKSPACE)) {
+    throw 'Kernel tracing is disabled outside a disposable GitHub-hosted Windows runner'
+}
+
+$refs = @((Get-ChildItem -Path "$PSHOME/ref" -Filter '*.dll').FullName) +
+    @([Diagnostics.Eventing.Reader.EventLogReader].Assembly.Location)
+Add-Type -Path @("$PSScriptRoot/RustKernelAudit/Trace.cs","$PSScriptRoot/RustKernelAudit/Reader.cs") -ReferencedAssemblies $refs
+[LauncherKernelAudit]::CheckLayout()
+$fixture = [KernelAuditReader]::new(101,202,'C:\test','probe')
+$fixture.SelfTest()
+if ($SelfTest) {
+    Write-Output '{"mode":"synthetic","decoder":"PASS","traceStarted":false,"launcherStarted":false}'
+    return
+}
+
+function Assert-PlainPath([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    while ($null -ne $item) {
+        if ($item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected reparse point' }
+        $item = if ($item.PSIsContainer) { $item.Parent } else { $item.Directory }
+    }
+}
+
+function Invoke-Control([string]$Phase) {
+    # The only registry writes made by the controller are two values under
+    # a single fresh volatile test key on the disposable VM, removed below.
+    $path = Join-Path $audit "$probe-$Phase.tmp"
+    $file = [IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try {
+        $file.WriteByte(37)
+        $file.Flush($true)
+    } finally {
+        $file.Dispose()
+        [IO.File]::Delete($path)
+    }
+    $key.SetValue($Phase,37,[Microsoft.Win32.RegistryValueKind]::DWord)
+}
+
+function Remove-KernelSandbox {
+    if ($audit -cne (Join-Path $run "kernel-$nonce") -or
+        !(Resolve-Path -LiteralPath $audit).Path.StartsWith("$run\",[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Unexpected audit directory'
+    }
+    Assert-PlainPath $audit
+    # Remove raw evidence even if some other fixture file cannot be deleted.
+    if ([IO.File]::Exists($etl)) {
+        Assert-PlainPath $etl
+        [IO.File]::Delete($etl)
+    }
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($audit)
+    while ($pending.Count) {
+        foreach ($item in Get-ChildItem -Force -LiteralPath $pending.Pop()) {
+            if ($item.Name -eq '.git' -or $item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+                throw 'Unexpected entry in disposable audit directory'
+            }
+            if ($item.PSIsContainer) { $pending.Push($item.FullName) }
+        }
+    }
+    Remove-Item -LiteralPath $audit -Recurse -Force
+}
+
+$project = Split-Path $PSScriptRoot -Parent
+if ($project -ine (Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path) { throw 'Wrong CI workspace' }
+$run = (Resolve-Path -LiteralPath (Join-Path $project "artifacts/agent-runs/$TaskName")).Path
+Assert-PlainPath "$run/RUN.json"
+$source = (Resolve-Path -LiteralPath $ExecutablePath).Path
+Assert-PlainPath $source
+if ([IO.Path]::GetFileName($source) -cne 'LANMinecraft.exe') { throw 'Expected LANMinecraft.exe' }
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'The hosted token is not elevated. No tracing attempted.'
+}
+python "$PSScriptRoot/workspace_storage.py" --check | Out-Null
+if ($LASTEXITCODE) { throw 'Workspace check failed before audit' }
+$number = & "$project/Program/Get-ReleaseNumber.ps1"
+$commit = if ($env:LANMINECRAFT_COMMIT) { $env:LANMINECRAFT_COMMIT } else { $env:GITHUB_SHA }
+$pe = & "$PSScriptRoot/Test-RustRelease.ps1" -ExecutablePath $source -CommitSha $commit -ReleaseNumber $number
+if ($pe.SelfUpdate) { throw 'This audit requires a launcher without online self-update' }
+
+$nonce = [guid]::NewGuid().ToString('N')
+$audit = Join-Path $run "kernel-$nonce"
+$install = Join-Path $audit 'Лаунчер Rust'
+$exe = Join-Path $install 'LANMinecraft.exe'
+$etl = Join-Path $audit 'restricted.etl'
+$probe = "lm-kernel-probe-$nonce"
+$trace = $null
+$reader = $null
+$parentKey = $null
+$key = $null
+$stages = [Collections.Generic.List[string]]::new()
+$report = [ordered]@{
+    mode = 'Windows-ETW'; version = $pe.ProductVersion; sha256 = $pe.Sha256
+    scenario = 'empty fixture, bootstrap, main window, 8 seconds idle, WM_CLOSE'
+    scope = 'launcher PID only, controller PID for two canaries; no Java, Steam peer or updater'
+    semantics = 'file requests and successful registry mutations; no inference for other PIDs'
+    rawLimitMiB = 128; traceStopped = $false; removed = $false
+}
+$stage = 'staging'
+[void](New-Item -ItemType Directory -Path $audit)
+try {
+    [void][IO.Directory]::CreateDirectory($install)
+    [IO.File]::Copy($source,$exe,$false)
+    if ((Get-FileHash -LiteralPath $exe).Hash -ine $pe.Sha256) { throw 'Staged binary differs' }
+    $stage = 'create suspended launcher'
+    $trace = [LauncherKernelAudit]::new($exe,$etl)
+    $report.launcherPid = $trace.Pid
+    $reader = [KernelAuditReader]::new($trace.Pid,$PID,$install,$probe)
+    $stage = 'enable ETW providers'
+    try {
+        $trace.Start()
+        $stage = 'start canary'
+        $parentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software',$true)
+        if (!$parentKey -or $parentKey.OpenSubKey($probe)) { throw 'Unexpected canary parent or existing child' }
+        $key = $parentKey.CreateSubKey($probe,$true,[Microsoft.Win32.RegistryOptions]::Volatile)
+        Invoke-Control 'start'
+        $stage = 'cold startup and close'
+        try { $trace.Run() }
+        catch { $stages.Add("$stage (line $($_.InvocationInfo.ScriptLineNumber))") }
+        $stage = 'end canary'
+        Invoke-Control 'end'
+    } finally {
+        if ($key) {
+            $key.Dispose()
+            $parentKey.DeleteSubKey($probe,$false)
+        }
+        if ($parentKey) { $parentKey.Dispose() }
+        $trace.Stop()
+        $report.traceStopped = $true
+        $report.bootstrapWindow = $trace.SawBootstrap
+        $report.mainWindow = $trace.SawMain
+        $report.eventsOrBuffersLost = $trace.Lost
+        $report.buffers = $trace.BuffersWritten
+        $report.possibleWrap = $trace.Wrapped
+    }
+    $stage = 'decode filtered ETL'
+    $report.rawBytes = (Get-Item -LiteralPath $etl).Length
+    if ($report.rawBytes -gt 128MB) { throw 'ETL size exceeded' }
+    $reader.Read($etl)
+    $report.controlProofsOfFour = $reader.Proofs
+    $report.outOfFilterCount = $reader.OtherPid
+    $report.unknownPayloads = $reader.UnknownSchema
+    $report.eventsForLauncher = $reader.SubjectEvents
+    $report.registryEventsForLauncher = $reader.SubjectRegistryEvents
+    $report.minecraftWriteRequests = $reader.SubjectFileWrites
+    $report.productOutside = $reader.ProductOutside
+    $report.needsReview = $reader.RequiresReview
+    $report.byCategory = $reader.Counts
+    if ($trace.Lost -or $trace.Wrapped -or $reader.OtherPid -or $reader.UnknownSchema -or
+        $reader.Proofs -ne 4 -or !$reader.SubjectFileWrites -or !$reader.SubjectRegistryEvents) {
+        $stages.Add('incomplete attribution or provider coverage')
+    }
+    if ($reader.ProductOutside) { $stages.Add('observed product write outside Minecraft') }
+    if ((Get-FileHash -LiteralPath $exe).Hash -ine $pe.Sha256) { $stages.Add('executable changed') }
+} catch {
+    # Do not print an event, payload, private file name or registry value.
+    $reason = $_.Exception.GetBaseException()
+    $code = if ($reason -is [ComponentModel.Win32Exception]) { $reason.NativeErrorCode } else { $reason.HResult }
+    $stages.Add("$stage ($($reason.GetType().Name) $code, line $($_.InvocationInfo.ScriptLineNumber))")
+} finally {
+    try { if ($trace) { $trace.Dispose() } } catch { $stages.Add('cannot close owned trace') }
+    try {
+        Remove-KernelSandbox
+        $report.removed = $true
+    } catch { $stages.Add('cannot remove isolated audit') }
+    python "$PSScriptRoot/workspace_storage.py" --check | Out-Null
+    if ($LASTEXITCODE) { $stages.Add('workspace check after audit') }
+    $report.errors = $stages.ToArray()
+    $report.status = if ($stages.Count) { 'FAIL' } elseif ($reader.RequiresReview) { 'REVIEW' } else { 'OBSERVED' }
+    $report | ConvertTo-Json -Compress -Depth 5 | Write-Output
+}
+if ($stages.Count) { throw 'Kernel audit did not establish a clean result. See the bounded JSON summary.' }
