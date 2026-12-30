@@ -115,18 +115,29 @@ public sealed class LauncherKernelAudit : IDisposable
     static void Check(int code, string action) {
         if (code != 0) throw new Win32Exception(code, action + " (Win32 " + code + ")");
     }
-    void Enable(Guid provider, ulong keywords) {
+    void Enable(Guid provider, ulong keywords, params short[] events) {
         var ids = Marshal.AllocHGlobal(8);
-        var filter = Marshal.AllocHGlobal(16);
+        var eventList = Marshal.AllocHGlobal(4+2*events.Length);
+        var filter = Marshal.AllocHGlobal(32);
         try {
             Marshal.WriteInt32(ids,0,Environment.ProcessId);
             Marshal.WriteInt32(ids,4,checked((int)child.Pid));
             Marshal.StructureToPtr(new Descriptor {Ptr=(ulong)ids.ToInt64(),Size=8,
                 Type=0x80000004}, filter,false); // EVENT_FILTER_TYPE_PID
-            var p = new Parameters { Version=2, Source=source, Descriptor=filter, Count=1 };
+            // Scope and event filters are cumulative. Kernel-File's shared
+            // FILEIO keyword would otherwise request all reads, queries,
+            // directory enumeration and operation-end notifications as well.
+            Marshal.WriteByte(eventList,0,1);
+            Marshal.WriteByte(eventList,1,0);
+            Marshal.WriteInt16(eventList,2,checked((short)events.Length));
+            Marshal.Copy(events,0,eventList+4,events.Length);
+            Marshal.StructureToPtr(new Descriptor {Ptr=(ulong)eventList.ToInt64(),
+                Size=(uint)(4+events.Length*2),Type=0x80000200},filter+16,false);
+            var p = new Parameters { Version=2, Source=source, Descriptor=filter, Count=2 };
             Check(EnableTraceEx2(session,ref provider,1,5,keywords,0,5000,ref p),"Enable " + provider);
         } finally {
             Marshal.FreeHGlobal(filter);
+            Marshal.FreeHGlobal(eventList);
             Marshal.FreeHGlobal(ids);
         }
     }
@@ -136,8 +147,14 @@ public sealed class LauncherKernelAudit : IDisposable
             Check(StartTraceW(out session,name,props),"StartTrace");
             active = true;
         } finally { Marshal.FreeHGlobal(props); }
-        Enable(FileProvider,0x1ef0);
-        Enable(RegistryProvider,0x7345);
+        Enable(FileProvider,0x1eb0,10,11,12,13,14,16,17,18,19,26,27,28,29,30,31,33);
+        Enable(RegistryProvider,0x7345,1,2,3,5,6,11,13,15);
+        Thread.Sleep(250);
+    }
+    public void Flush() {
+        var props = Properties();
+        try { Check(ControlTraceW(session,null,props,3),"ControlTrace FLUSH"); }
+        finally { Marshal.FreeHGlobal(props); }
     }
     public void Stop() {
         if (!active) return;

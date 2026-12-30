@@ -14,6 +14,9 @@ public sealed class KernelAuditReader {
     readonly Dictionary<(Guid,int,int),Dictionary<string,int>> fields = new();
     readonly HashSet<string> probes = new();
     public Dictionary<string,int> Counts {get;} = new();
+    public Dictionary<string,int> OutsideScope {get;} = new();
+    public Dictionary<string,int> Diagnostics {get;} = new();
+    public string[] ProofNames => probes.OrderBy(s=>s).ToArray();
     public int OtherPid {get;private set;}
     public int UnknownSchema {get;private set;}
     public int SubjectEvents {get;private set;}
@@ -55,13 +58,19 @@ public sealed class KernelAuditReader {
             bool file = provider == LauncherKernelAudit.FileProvider;
             if (!file && provider != LauncherKernelAudit.RegistryProvider) continue;
             int pid = record.ProcessId.GetValueOrDefault();
-            if (pid != subject && pid != control) { OtherPid++; continue; }
             int id = record.Id;
+            if (pid != subject && pid != control) {
+                // Header metadata only. Never decode a different PID's payload.
+                OtherPid++;
+                var scope = pid<=0 ? "no-pid" : pid==4 ? "system" : "other";
+                Add(OutsideScope,(file ? "file/" : "registry/")+id+"/"+scope);
+                continue;
+            }
             if (pid==subject) {
                 SubjectEvents++;
                 if (!file) SubjectRegistryEvents++;
             }
-            if (file && id is not (10 or 11 or 12 or 14 or 16 or 17 or 18 or 19 or 26 or 27 or 28 or 29 or 30 or 31 or 33)) continue;
+            if (file && id is not (10 or 11 or 12 or 13 or 14 or 16 or 17 or 18 or 19 or 26 or 27 or 28 or 29 or 30 or 31 or 33)) continue;
             if (!file && id is not (1 or 2 or 3 or 5 or 6 or 11 or 13 or 15)) continue;
             if (!fields.TryGetValue((provider,id,record.Version.GetValueOrDefault()),out var map)) {
                 UnknownSchema++; continue;
@@ -70,22 +79,23 @@ public sealed class KernelAuditReader {
             // Never format a complete record. No registry value data, SID,
             // command line, names of arbitrary files or full paths leave here.
             string Field(string n) => map.TryGetValue(n,out var j) && j < props.Count ?
-                (props[j].Value?.ToString() ?? "").ToLowerInvariant() : "";
+                (props[j].Value?.ToString() ?? "").TrimEnd('\0').ToLowerInvariant() : "";
             if (file) {
                 string name = Field("FileName");
                 if (name=="") name=Field("FilePath");
-                FileEvent(pid,id,Field("FileObject"),Field("FileKey"),name,Field("InfoClass"));
+                FileEvent(pid,id,Field("FileObject"),Field("FileKey"),name,Field("InfoClass"),Field("IOFlags"));
             } else {
                 RegistryEvent(pid,id,Field("KeyObject"),Field("KeyName"),Field("BaseName"),
-                    Field("RelativeName"),Field("ValueName"),Field("Status"),Field("Disposition"));
+                    Field("RelativeName"),Field("ValueName"),Field("Status"),Field("Disposition"),Field("BaseObject"));
             }
         }
         throw new InvalidOperationException("Event count cap");
     }
-    void Count(string kind) {
-        Counts.TryGetValue(kind,out int n);
-        Counts[kind]=n+1;
+    static void Add(Dictionary<string,int> dict,string kind) {
+        dict.TryGetValue(kind,out int n);
+        dict[kind]=n+1;
     }
+    void Count(string kind) => Add(Counts,kind);
     static bool Valid(string id) => !String.IsNullOrEmpty(id) && id!="0" && id!="0x0";
     string Area(string path) {
         if (path.StartsWith(@"\??\")) path=path.Substring(4);
@@ -108,27 +118,65 @@ public sealed class KernelAuditReader {
         if (path.Contains(@"\d3dscache\") || path.Contains(@"\nvidia\") || path.Contains(@"\amd\")) return "external-GPU";
         if (path.Contains(@"\temp\")) return "external-Temp";
         if (path.Contains(@"\programdata\")) return "external-ProgramData";
-        if (path.Contains(@"\appdata\")) return "external-AppData";
+        if (path.Contains(@"\appdata\")) {
+            var branch = path.Contains(@"\appdata\locallow\") ? "LocalLow" :
+                path.Contains(@"\appdata\roaming\") ? "Roaming" : "Local";
+            return "external-AppData/"+branch+"/"+Family(path);
+        }
         if (path.Contains(@"\documents\")) return "external-Documents";
         if (path.Contains(@"\windows\")) return "external-Windows";
         return "external-other";
     }
-    public void FileEvent(int pid,int id,string obj,string key,string path,string detail) {
+    // Return only constant public component names, never a dynamic segment,
+    // key, registry data, filename, SID or randomly named child directory.
+    static readonly string[] known = {
+        @"microsoft\cryptneturlcache\content", @"microsoft\cryptneturlcache\metadata",
+        @"microsoft\cryptneturlcache", @"microsoft\crypto\rsa", @"microsoft\crypto",
+        @"microsoft\systemcertificates", @"microsoft\windows\inetcache",
+        @"microsoft\windows\inetcookies", @"microsoft\windows\webcache",
+        @"microsoft\windows\explorer", @"microsoft\windows\caches",
+        @"microsoft\windows\currentversion\internet settings",
+        @"microsoft\windows\currentversion\explorer", @"microsoft\windows\currentversion\themes",
+        @"microsoft\windows\currentversion\notifications",
+        @"microsoft\windows nt\currentversion\appcompatflags",
+        @"microsoft\windows nt\currentversion\fonts", @"microsoft\windows nt",
+        @"microsoft\windows", @"microsoft\directx", @"microsoft\input",
+        @"microsoft\ctf", @"microsoft\internet explorer", @"microsoft\identitycrl",
+        @"microsoft\credentials", @"microsoft\protect", @"microsoft\vault",
+        @"microsoft\fontcache", @"microsoft", @"control panel\desktop",
+        @"control panel", @"environment", @"volatile environment", @"keyboard layout",
+        @"software\classes", @"classes", @"valve\steam", @"valve", @"steam",
+        @"nvidia corporation", @"amd", @"intel", @"software", @"system", @"packages",
+        @"connecteddevicesplatform", @"comms", @"microsoftedge", @"crashdumps"
+    };
+    static string Family(string path) {
+        string parts="\\"+path.Trim('\\')+"\\";
+        foreach (var name in known)
+            if (parts.Contains("\\"+name+"\\")) return name.Replace('\\','/');
+        return path.Length==0 ? "unresolved" : "other";
+    }
+    public void FileEvent(int pid,int id,string obj,string key,string path,string detail,string flags="") {
         var file = (pid,obj);
         var fileKey = (pid,key);
         if (id==10) { if (Valid(key)) names[fileKey]=path; return; }
         if (id==11) { names.Remove(fileKey); return; }
-        if (id==14) { objects.Remove(file); return; }
         if (id==12 || id==30) {
             if (Valid(obj)) objects[file] = path;
+            if (pid==control && path.Contains(token)) Add(Diagnostics,"canary/file-open/"+id);
             if (id==12) return; // opening an existing file is not a mutation
         }
         if (path=="" && objects.TryGetValue(file,out var found)) path=found;
+        if (path!="" && Valid(key)) names[fileKey]=path;
         if (path=="" && names.TryGetValue(fileKey,out var byName)) path=byName;
+        if (id==14) { objects.Remove(file); return; }
+        if (id==13) return;
         if (id==27 && path!="" && Valid(obj)) objects[file]=path;
         if (pid==control) {
-            if (id==16) foreach (string phase in new[]{"start","end"})
-                if (path.EndsWith("\\"+token+"-"+phase+".tmp")) probes.Add("file-"+phase);
+            if (id==16) {
+                foreach (string phase in new[]{"start","end"})
+                    if (path.EndsWith("\\"+token+"-"+phase+".tmp")) probes.Add("file-"+phase);
+                if (path=="") Add(Diagnostics,"controller/unresolved-write");
+            }
             return;
         }
         if (pid!=subject) return;
@@ -140,12 +188,17 @@ public sealed class KernelAuditReader {
         if (id==17 && (detail=="14" || detail=="16")) return; // handle position and mode
         string group=Area(path);
         Count("file/"+group+"/"+kind);
+        if (group=="unresolved") {
+            var state = !Valid(obj) ? "null-object" : objects.ContainsKey(file) ? "empty-name" : "missing-open";
+            Add(Diagnostics,"unresolved/"+state+(Valid(key) ? "/key" : "/no-key"));
+            if (uint.TryParse(flags,out uint f)) Add(Diagnostics,"unresolved/io-flags-"+f);
+        }
         if (id==16 && group.StartsWith("Minecraft/")) SubjectFileWrites++;
         if (group=="installation-outside-Minecraft" || group=="external-product-name") ProductOutside++;
         else if (group!="device" && !group.StartsWith("Minecraft/")) RequiresReview++;
     }
     public void RegistryEvent(int pid,int id,string obj,string path,string parent,string relative,
-                              string value,string status,string disposition) {
+                              string value,string status,string disposition,string baseObj="") {
         var handle=(pid,obj);
         if (id==13) { keys.Remove(handle); return; }
         if (status=="") {UnknownSchema++;return;}
@@ -154,15 +207,20 @@ public sealed class KernelAuditReader {
             return;
         }
         if (id==1 || id==2) {
-            path=relative.StartsWith(@"\registry\") ? relative : parent.TrimEnd('\\')+"\\"+relative;
+            if (parent=="" && keys.TryGetValue((pid,baseObj),out var basePath)) parent=basePath;
+            path=relative.StartsWith(@"\registry\") ? relative : (parent.TrimEnd('\\')+"\\"+relative).TrimEnd('\\');
+            if (pid==control && path.Contains(token)) Add(Diagnostics,"canary/registry-open/"+id);
             if (Valid(obj)) keys[handle]=path;
             if (id==2 || disposition=="2") return;
             if (disposition!="1") {UnknownSchema++;return;}
         }
-        if (path=="" && keys.TryGetValue(handle,out var prior)) path=prior;
+        if (keys.TryGetValue(handle,out var prior) && (path=="" || path=="\\" || prior.EndsWith("\\"+path))) path=prior;
         if (pid==control) {
-            if (id==5 && path.EndsWith("\\"+token) && (value=="start" || value=="end"))
-                probes.Add("registry-"+value);
+            if (id==5) foreach (var phase in new[]{"start","end"}) {
+                if (value!=token+"-"+phase) continue;
+                if (path.EndsWith("\\"+token+"-"+phase)) probes.Add("registry-"+phase);
+                else Add(Diagnostics,"canary/key-not-mapped/"+phase);
+            }
             return;
         }
         if (pid!=subject) return;
@@ -172,11 +230,10 @@ public sealed class KernelAuditReader {
         if (kind==null) return;
         bool product=(path+"\\").Contains(@"\software\lanminecraft\") ||
             (path+"\\").Contains(@"\software\markzamore\lanminecraft\");
-        string category=product ? "product" : path=="" ? "unresolved" :
-            path.Contains(@"\software\microsoft\") ? "Microsoft" :
-            path.Contains(@"\software\classes\") ? "Classes" :
-            path.Contains(@"\software\valve\") ? "Valve" :
-            path.Contains(@"\software\nvidia") ? "GPU" : "other";
+        string category=product ? "product" : Family(path);
+        if (path=="" || category=="other")
+            Add(Diagnostics,"registry/"+kind+"/"+(Valid(obj) ? "has-object" : "no-object")+
+                (path.StartsWith(@"\registry\user\") ? "/user" : path.StartsWith(@"\registry\machine\") ? "/machine" : "/relative"));
         Count("registry/"+category+"/"+kind);
         if (product) ProductOutside++; else RequiresReview++;
     }
@@ -193,10 +250,13 @@ public sealed class KernelAuditReader {
         foreach(string stage in new[]{"start","end"}) {
             FileEvent(control,12,"12","","d:\\"+token+"-"+stage+".tmp","");
             FileEvent(control,16,"12","","","");
-            RegistryEvent(control,5,"45",@"\registry\user\test\software\"+token,"","",stage,"0","");
+            RegistryEvent(control,1,"45","",@"\registry\user\test\software",token+"-"+stage,"","0","1");
+            RegistryEvent(control,5,"45","","","",token+"-"+stage,"0","");
         }
         if (Proofs!=4 || SubjectFileWrites!=1 || ProductOutside!=3 || RequiresReview!=1 ||
             Counts["registry/failed-request"]!=1 || Counts["registry/product/set-value"]!=1 ||
+            !Area(@"c:\users\example\appdata\locallow\microsoft\cryptneturlcache\content\private")
+                .EndsWith("LocalLow/microsoft/cryptneturlcache/content") ||
             !fields[(LauncherKernelAudit.FileProvider,12,0)].ContainsKey("FileObject") ||
             !fields[(LauncherKernelAudit.RegistryProvider,5,0)].ContainsKey("Status"))
             throw new InvalidOperationException("Synthetic event test failed");

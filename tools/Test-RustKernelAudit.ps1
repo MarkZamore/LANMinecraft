@@ -39,18 +39,28 @@ if ($SelfTest) {
 }
 
 function Invoke-Control([string]$Phase) {
-    # The only registry writes made by the controller are two values under
-    # a single fresh volatile test key on the disposable VM, removed below.
+    # Associate each phase with its own newly opened file and volatile key.
+    # Require the actual write and the unique name in both cases.
     $path = Join-Path $audit "$probe-$Phase.tmp"
-    $file = [IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    $file = [IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,
+        [IO.FileShare]::None,1,[IO.FileOptions]::WriteThrough)
     try {
-        $file.WriteByte(37)
+        $file.Write([byte[]]@(37),0,1)
         $file.Flush($true)
     } finally {
         $file.Dispose()
         [IO.File]::Delete($path)
     }
-    $key.SetValue($Phase,37,[Microsoft.Win32.RegistryValueKind]::DWord)
+    $leaf = "$probe-$Phase"
+    if ($parentKey.OpenSubKey($leaf)) { throw 'Canary key already exists' }
+    $key = $parentKey.CreateSubKey($leaf,$true,[Microsoft.Win32.RegistryOptions]::Volatile)
+    try {
+        $key.SetValue($leaf,37,[Microsoft.Win32.RegistryValueKind]::DWord)
+        $trace.Flush()
+    } finally {
+        $key.Dispose()
+        $parentKey.DeleteSubKey($leaf,$false)
+    }
 }
 
 function Remove-KernelSandbox {
@@ -104,7 +114,6 @@ $probe = "lm-kernel-probe-$nonce"
 $trace = $null
 $reader = $null
 $parentKey = $null
-$key = $null
 $stages = [Collections.Generic.List[string]]::new()
 $report = [ordered]@{
     mode = 'Windows-ETW'; version = $pe.ProductVersion; sha256 = $pe.Sha256
@@ -128,8 +137,7 @@ try {
         $trace.Start()
         $stage = 'start canary'
         $parentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software',$true)
-        if (!$parentKey -or $parentKey.OpenSubKey($probe)) { throw 'Unexpected canary parent or existing child' }
-        $key = $parentKey.CreateSubKey($probe,$true,[Microsoft.Win32.RegistryOptions]::Volatile)
+        if (!$parentKey) { throw 'Canary registry parent is unavailable' }
         Invoke-Control 'start'
         $stage = 'cold startup and close'
         try { $trace.Run() }
@@ -137,10 +145,6 @@ try {
         $stage = 'end canary'
         Invoke-Control 'end'
     } finally {
-        if ($key) {
-            $key.Dispose()
-            $parentKey.DeleteSubKey($probe,$false)
-        }
         if ($parentKey) { $parentKey.Dispose() }
         $trace.Stop()
         $report.traceStopped = $true
@@ -155,7 +159,10 @@ try {
     if ($report.rawBytes -gt 128MB) { throw 'ETL size exceeded' }
     $reader.Read($etl)
     $report.controlProofsOfFour = $reader.Proofs
+    $report.proofs = $reader.ProofNames
     $report.outOfFilterCount = $reader.OtherPid
+    $report.outOfFilterKinds = $reader.OutsideScope
+    $report.diagnostics = $reader.Diagnostics
     $report.unknownPayloads = $reader.UnknownSchema
     $report.eventsForLauncher = $reader.SubjectEvents
     $report.registryEventsForLauncher = $reader.SubjectRegistryEvents
