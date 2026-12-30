@@ -25,10 +25,16 @@ pub enum Key {
     Preset,
     Update,
     Combo(usize),
-    Choice(usize),
+    Choice(usize, String),
     Trash(usize),
     Section(usize),
-    Send(usize),
+    // A press, keyboard focus or UIA invocation belongs to the displayed
+    // recipient and content, never to whichever item later occupies that row.
+    Send {
+        section: usize,
+        peer: String,
+        payload: String,
+    },
     Draft,
     Card(usize),
     Membership,
@@ -193,7 +199,6 @@ pub struct Ui {
     pending_name: bool,
     marquee: bool,
     popup: Option<usize>,
-    highlighted: usize,
     catalog: bool,
     card: Option<String>,
     offsets: HashMap<String, f32>,
@@ -245,7 +250,6 @@ impl Ui {
             pending_name: false,
             marquee: false,
             popup: None,
-            highlighted: 0,
             catalog: false,
             card: None,
             offsets: Default::default(),
@@ -295,7 +299,7 @@ impl Ui {
             self.reveal_incoming_pack = true;
         }
         if !self.editing
-            || self.pending_name && self.name == next.name
+            || self.pending_name && self.name.trim() == next.name
             || self.name.is_empty() && self.model.name.is_empty() && self.focus != Key::Name
         {
             self.name.clone_from(&next.name);
@@ -348,6 +352,11 @@ impl Ui {
         self.selected[1].clone_from(&self.model.selected_world);
         for i in 0..6 {
             if !self.items(i).iter().any(|c| c.id == self.selected[i]) {
+                // 558 assigns a fallback to world and report recipients only.
+                if i == 4 {
+                    self.selected[i].clear();
+                    continue;
+                }
                 self.selected[i] = self
                     .items(i)
                     .first()
@@ -355,12 +364,14 @@ impl Ui {
                     .unwrap_or_default();
             }
         }
-        if let Some(i) = self.popup {
-            if self.items(i).is_empty() {
-                self.popup = None;
-            } else {
-                self.highlighted = self.highlighted.min(self.items(i).len() - 1);
-            }
+        if self.popup.is_some_and(|i| self.items(i).is_empty()) {
+            self.popup = None;
+        }
+        if self.stale_send(&self.press) {
+            self.press = Key::None;
+        }
+        if self.stale_send(&self.focus) {
+            self.focus = Key::None;
         }
     }
     fn items(&self, i: usize) -> &[Choice] {
@@ -372,11 +383,44 @@ impl Ui {
             _ => &self.model.diagnostic_peers,
         }
     }
-    fn selected_index(&self, i: usize) -> usize {
-        self.items(i)
-            .iter()
-            .position(|c| c.id == self.selected[i])
-            .unwrap_or(0)
+    fn selected_index(&self, i: usize) -> Option<usize> {
+        self.items(i).iter().position(|c| c.id == self.selected[i])
+    }
+    fn send_pair(&self, section: usize) -> (&str, &str) {
+        match section {
+            0 => (&self.selected[2], &self.selected[1]),
+            1 => (&self.selected[4], &self.selected[3]),
+            _ => (&self.selected[5], &self.draft),
+        }
+    }
+    fn send_key(&self, section: usize) -> Key {
+        let (peer, payload) = self.send_pair(section);
+        Key::Send {
+            section,
+            peer: peer.into(),
+            payload: payload.into(),
+        }
+    }
+    fn can_send(&self, section: usize) -> bool {
+        let (peer, payload) = self.send_pair(section);
+        if peer.is_empty() {
+            return false;
+        }
+        let m = &self.model;
+        if section == 2 {
+            return m.can_send_report;
+        }
+        !payload.is_empty()
+            && (if section == 0 {
+                m.can_send_world
+            } else {
+                m.can_send_pack
+            })
+            && !m.unavailable_peers.iter().any(|p| p == peer)
+    }
+    fn stale_send(&self, key: &Key) -> bool {
+        matches!(key, Key::Send { section, peer, payload }
+            if !self.can_send(*section) || self.send_pair(*section) != (peer.as_str(), payload.as_str()))
     }
     pub fn tick(&mut self) -> bool {
         self.tick_at(Instant::now())
@@ -511,7 +555,7 @@ impl Ui {
         self.pointer(x, y);
         let key = self.find(x, y);
         if down {
-            if self.popup.is_some() && !matches!(key, Key::Choice(_) | Key::Bar(4)) {
+            if self.popup.is_some() && !matches!(key, Key::Choice(..) | Key::Bar(4)) {
                 self.popup = None;
                 self.press = Key::None;
                 return;
@@ -570,6 +614,10 @@ impl Ui {
         self.chevrons[9] = Motion::default();
     }
     fn activate(&mut self, key: Key) {
+        // The model can change before the next paint updates hit testing.
+        if self.stale_send(&key) {
+            return;
+        }
         match key {
             Key::Play => {
                 self.set_focus(Key::Play);
@@ -608,25 +656,22 @@ impl Ui {
                 }
                 self.popup = Some(i);
                 self.scroll[0].cancel_motion();
-                self.highlighted = self.selected_index(i);
-                let y = (self.highlighted as f32 * 36. - 108.).max(0.);
+                let y = (self.selected_index(i).unwrap_or(0) as f32 * 36. - 108.).max(0.);
                 self.scroll[4] = Scroll {
                     target: y,
                     offset: y,
                     ..Default::default()
                 };
             }
-            Key::Choice(j) => {
-                if let Some(i) = self.popup.take() {
-                    if let Some(item) = self.items(i).get(j) {
-                        let id = item.id.clone();
-                        let changed = self.selected[i] != id;
-                        self.selected[i] = id.clone();
-                        if changed && i == 0 {
-                            self.send(Action::SelectPack(id));
-                        } else if changed && i == 1 {
-                            self.send(Action::SelectWorld(id));
-                        }
+            Key::Choice(i, id) => {
+                if self.popup == Some(i) && self.items(i).iter().any(|item| item.id == id) {
+                    self.popup = None;
+                    let changed = self.selected[i] != id;
+                    self.selected[i] = id.clone();
+                    if changed && i == 0 {
+                        self.send(Action::SelectPack(id));
+                    } else if changed && i == 1 {
+                        self.send(Action::SelectWorld(id));
                     }
                     self.focus = Key::Combo(i);
                 }
@@ -640,21 +685,21 @@ impl Ui {
                     self.reveal_incoming_pack = false;
                 }
             }
-            Key::Send(0) => self.send(Action::SendWorld {
-                id: self.selected[1].clone(),
-                peer: self.selected[2].clone(),
-            }),
-            Key::Send(1) => self.send(Action::SendPack {
-                id: self.selected[3].clone(),
-                peer: self.selected[4].clone(),
-            }),
-            Key::Send(_) => {
-                self.sent = Some(self.draft.clone());
-                self.send(Action::SendReport {
-                    peer: self.selected[5].clone(),
-                    text: self.draft.clone(),
-                });
-            }
+            Key::Send {
+                section,
+                peer,
+                payload,
+            } => match section {
+                0 => self.send(Action::SendWorld { id: payload, peer }),
+                1 => self.send(Action::SendPack { id: payload, peer }),
+                _ => {
+                    self.sent = Some(payload.clone());
+                    self.send(Action::SendReport {
+                        peer,
+                        text: payload,
+                    });
+                }
+            },
             Key::Card(i) => {
                 if let Some(card) = self.model.library.get(i) {
                     let offset = self.offsets.get(&card.id).copied().unwrap_or(0.);
@@ -746,24 +791,27 @@ impl Ui {
             match vk {
                 13 | 27 | 115 => self.popup = None,
                 38 | 40 if alt => self.popup = None,
-                33..=36 | 38 | 40 => {
+                32..=36 | 38 | 40 => {
                     let n = self.items(i).len();
                     if n > 0 {
+                        let selected = self.selected_index(i);
+                        let current = selected.unwrap_or(0);
                         let page = (self.scroll[4].clip.h / 36.).floor().max(1.) as usize;
                         let next = match vk {
-                            33 => self.highlighted.saturating_sub(page),
-                            34 => (self.highlighted + page).min(n - 1),
+                            32 => current,
                             35 => n - 1,
+                            _ if selected.is_none() => 0,
+                            33 => current.saturating_sub(page),
+                            34 => (current + page).min(n - 1),
                             36 => 0,
-                            38 => self.highlighted.saturating_sub(1),
-                            _ => (self.highlighted + 1).min(n - 1),
+                            38 => current.saturating_sub(1),
+                            _ => (current + 1).min(n - 1),
                         };
-                        if next != self.highlighted {
-                            self.activate(Key::Choice(next));
+                        if vk == 32 || selected != Some(next) {
+                            self.activate(Key::Choice(i, self.items(i)[next].id.clone()));
                         }
                     }
                 }
-                32 => self.activate(Key::Choice(self.highlighted)),
                 _ => {}
             }
             if self.popup.is_none() {

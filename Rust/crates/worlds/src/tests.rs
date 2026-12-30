@@ -439,6 +439,74 @@ fn removal_rechecks_upon_confirmation_and_respects_open_lock() {
     assert_eq!(list_worlds(&root, None).unwrap().len(), 1)
 }
 
+#[cfg(windows)]
+#[test]
+fn removal_preserves_entire_world_when_a_descendant_denies_delete() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let root = Sandbox::new();
+    let context = ctx(1, "1.20.1");
+    let blocked = world(&root, &context, "Мир с занятым регионом");
+    let other = world(&root, &context, "Свободный");
+    atomic(&blocked.join("session.lock"), b"closed").unwrap();
+    atomic(&blocked.join("data/map_0.dat"), b"map").unwrap();
+    let region = blocked.join("region/r.0.0.mca");
+    atomic(&region, b"chunks").unwrap();
+    let before = [
+        "level.dat",
+        METADATA,
+        "session.lock",
+        "data/map_0.dat",
+        "region/r.0.0.mca",
+    ]
+    .map(|p| (p, fs::read(blocked.join(p)).unwrap()));
+    for target in [region, blocked.join("region")] {
+        let plan = RemovalPlan::new(&root, None).unwrap();
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(target)
+            .unwrap();
+        assert_eq!(plan.remove().unwrap(), vec![blocked.clone()]);
+        assert!(!other.exists());
+        for (path, bytes) in &before {
+            assert_eq!(&fs::read(blocked.join(path)).unwrap(), bytes);
+        }
+        drop(held);
+    }
+    let retry = RemovalPlan::new(&root, Some(&blocked)).unwrap();
+    assert!(retry.remove().unwrap().is_empty());
+    assert!(!blocked.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn removal_skips_a_world_with_a_nested_junction() {
+    let root = Sandbox::new();
+    let p = world(&root, &ctx(1, "1.20.1"), "Мир");
+    let outside = root.join("Другая папка");
+    atomic(&outside.join("file"), b"unrelated").unwrap();
+    atomic(&p.join("region/r.1.1.mca"), b"chunks").unwrap();
+    let level = fs::read(p.join("level.dat")).unwrap();
+    let plan = RemovalPlan::for_build(&root, "Pack").unwrap();
+    let link = ListingJunction::new(p.join("region/linked"), &outside);
+    assert_eq!(plan.remove().unwrap(), vec![p.clone()]);
+    assert_eq!(fs::read(p.join("level.dat")).unwrap(), level);
+    assert_eq!(fs::read(p.join("region/r.1.1.mca")).unwrap(), b"chunks");
+    assert_eq!(fs::read(outside.join("file")).unwrap(), b"unrelated");
+    assert_eq!(
+        fs::canonicalize(&link.0).unwrap(),
+        fs::canonicalize(&outside).unwrap()
+    );
+    drop(link);
+    assert!(plan.remove().unwrap().is_empty());
+    assert_eq!(fs::read(outside.join("file")).unwrap(), b"unrelated");
+}
+
 #[test]
 fn migrate_flat_and_adopt_locked_saves_and_orphan_shells() {
     let root = Sandbox::new();

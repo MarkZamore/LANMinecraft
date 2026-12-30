@@ -154,6 +154,18 @@ pub struct Tracker {
     restored: usize,
     dirty: bool,
 }
+fn restore_request(bounds: RECT, maximized: bool) -> WINDOWPLACEMENT {
+    WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        // The JVM can be writing to the pipes drained by our runtime while
+        // its window thread is busy. Never wait for that thread here.
+        flags: WPF_ASYNCWINDOWPLACEMENT,
+        showCmd: if maximized { 3 } else { 1 },
+        rcNormalPosition: bounds,
+        ..Default::default()
+    }
+}
+
 impl Tracker {
     pub fn new(root: &Path) -> Self {
         let saved = load(root);
@@ -200,10 +212,8 @@ impl Tracker {
                 && let Some(s) = self.saved
                 && let Some((_, bounds, _)) = area(Some(s))
             {
-                w.flags = 0;
-                w.showCmd = if s.maximized { 3 } else { 1 };
-                w.rcNormalPosition = bounds;
-                if SetWindowPlacement(hwnd, &w) != 0 {
+                let request = restore_request(bounds, s.maximized);
+                if SetWindowPlacement(hwnd, &request) != 0 {
                     self.restored = hwnd as usize;
                 }
                 return true;
@@ -256,6 +266,20 @@ mod tests {
     }
     fn dimensions(rect: RECT) -> (i32, i32) {
         (rect.right - rect.left, rect.bottom - rect.top)
+    }
+    #[test]
+    fn restore_posts_to_busy_game_thread_for_both_window_states() {
+        let rect = saved(-1200, 25, 900, 650).rect();
+        for (maximized, show) in [(true, 3), (false, 1)] {
+            let request = restore_request(rect, maximized);
+            assert_eq!(request.flags, WPF_ASYNCWINDOWPLACEMENT);
+            assert_eq!(request.showCmd, show);
+            assert_eq!(position(request.rcNormalPosition), position(rect));
+            assert_eq!(
+                request.length as usize,
+                std::mem::size_of::<WINDOWPLACEMENT>()
+            );
+        }
     }
     #[test]
     fn missing_display_and_relocated_taskbar_fit_the_nearest_work_area() {

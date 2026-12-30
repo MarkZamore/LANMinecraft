@@ -5,10 +5,13 @@ use std::{sync::Arc, time::Duration};
 impl Ui {
     pub(crate) fn visible_selection(&self) -> Option<&str> {
         let combo = self.popup?;
-        let selected = self.selected_index(combo);
+        let selected = Key::Choice(
+            combo,
+            self.items(combo)[self.selected_index(combo)?].id.clone(),
+        );
         self.hit
             .iter()
-            .find(|h| h.id == Key::Choice(selected) && (h.area.h - 36.).abs() < 0.01)
+            .find(|h| h.id == selected && (h.area.h - 36.).abs() < 0.01)
             .map(|_| self.selected[combo].as_str())
     }
     pub(crate) fn history_viewport(&self) -> (Rect, f32, usize) {
@@ -111,6 +114,205 @@ fn click(ui: &mut Ui, area: Rect) {
     let (x, y) = (area.x + area.w / 2., area.y + area.h / 2.);
     ui.mouse(x, y, true);
     ui.mouse(x, y, false);
+}
+
+fn transfers(section: usize) -> (Ui, std::sync::mpsc::Receiver<Action>) {
+    let (tx, rx) = channel();
+    let mut ui = Ui::new(
+        Model {
+            can_send_world: true,
+            can_send_pack: true,
+            can_send_report: true,
+            selected_world: "a".into(),
+            ..model()
+        },
+        tx,
+    );
+    ui.draft = "текст".into();
+    ui.motion = false;
+    ui.activate(Key::Section(section));
+    ui.tick();
+    (ui, rx)
+}
+
+#[test]
+fn pack_recipient_is_explicit_even_with_one_peer_and_after_reconnect() {
+    on_surface(|canvas| {
+        let (mut ui, rx) = transfers(1);
+        let mut one = ui.model.clone();
+        one.peers.truncate(1);
+        ui.update(one.clone());
+        for _ in 0..2 {
+            draw(&mut ui, canvas, 900.);
+            assert_eq!(ui.selected_index(4), None);
+            let combo = hit(&ui, |k| *k == Key::Combo(4));
+            assert!(combo.enabled && combo.tip.is_empty());
+            let button = hit(&ui, |k| *k == ui.send_key(1));
+            assert!(!button.enabled);
+            click(&mut ui, button.area);
+            ui.set_focus(button.id);
+            ui.key(13, false, false, false);
+            assert!(rx.try_recv().is_err());
+            ui.set_focus(combo.id);
+            ui.key(13, false, false, false);
+            ui.key(40, false, false, false);
+            assert_eq!(ui.selected[4], "a");
+            draw(&mut ui, canvas, 900.);
+            let button = hit(&ui, |k| *k == ui.send_key(1));
+            assert!(button.enabled);
+            ui.set_focus(button.id);
+            ui.key(32, false, false, false);
+            assert!(
+                matches!(rx.try_recv(), Ok(Action::SendPack { id, peer }) if id=="a" && peer=="a")
+            );
+            ui.update(Model {
+                peers: vec![],
+                ..one.clone()
+            });
+            ui.update(one.clone());
+        }
+    });
+}
+
+#[test]
+fn pack_recipient_row_cannot_change_owner_mid_click() {
+    on_surface(|canvas| {
+        let (mut ui, rx) = transfers(1);
+        ui.activate(Key::Combo(4));
+        let area = rect(20., 40., 260., 82.);
+        ui.dropdown(canvas, area);
+        canvas.end().unwrap();
+        ui.mouse(35., 58., true);
+        assert_eq!(ui.press, Key::Choice(4, "a".into()));
+        let mut next = ui.model.clone();
+        next.peers.reverse();
+        ui.update(next);
+        ui.dropdown(canvas, area);
+        canvas.end().unwrap();
+        ui.mouse(35., 58., false);
+        assert!(ui.list_open());
+        assert!(ui.selected[4].is_empty());
+        ui.mouse(35., 58., true);
+        ui.mouse(35., 58., false);
+        assert!(!ui.list_open());
+        assert_eq!(ui.selected[4], "b");
+        draw(&mut ui, canvas, 900.);
+        let send = hit(&ui, |k| *k == ui.send_key(1));
+        assert!(send.enabled);
+        let (x, y) = (send.area.x + 4., send.area.y + 4.);
+        ui.mouse(x, y, true);
+        let available = ui.model.clone();
+        ui.update(Model {
+            unavailable_peers: vec!["b".into()],
+            ..available.clone()
+        });
+        ui.update(available);
+        ui.mouse(x, y, false);
+        ui.key(13, false, false, false);
+        assert!(rx.try_recv().is_err());
+        click(&mut ui, send.area);
+        assert!(matches!(rx.try_recv(), Ok(Action::SendPack { id, peer }) if id=="a" && peer=="b"));
+    });
+}
+
+#[test]
+fn transfer_press_cannot_follow_a_changed_target_or_payload_even_before_paint() {
+    on_surface(|canvas| {
+        for section in 0..3 {
+            for recipient in [true, false] {
+                for repaint in [true, false] {
+                    let (mut ui, rx) = transfers(section);
+                    if section == 1 {
+                        ui.activate(Key::Combo(4));
+                        ui.key(40, false, false, false);
+                    }
+                    draw(&mut ui, canvas, 900.);
+                    let old = ui
+                        .accessible_items()
+                        .into_iter()
+                        .find(|a| {
+                            a.name == ["Передать мир", "Передать сборку", "Отправить логи"][section]
+                        })
+                        .unwrap();
+                    let button = hit(&ui, |k| *k == ui.send_key(section));
+                    assert!(button.enabled);
+                    let (x, y) = (button.area.x + 4., button.area.y + 4.);
+                    ui.mouse(x, y, true);
+                    let mut next = ui.model.clone();
+                    if recipient {
+                        next.peers.remove(0);
+                        next.diagnostic_peers.remove(0);
+                    } else {
+                        match section {
+                            0 => next.selected_world = "b".into(),
+                            1 => {
+                                next.personal.remove(0);
+                            }
+                            _ => {
+                                ui.sent = Some(ui.draft.clone());
+                                next.reports_delivered += 1;
+                            }
+                        }
+                    }
+                    ui.update(next);
+                    if recipient {
+                        assert_eq!(ui.selected[2], "b");
+                        assert_eq!(ui.selected[4], "");
+                        assert_eq!(ui.selected[5], "b");
+                    }
+                    if repaint {
+                        draw(&mut ui, canvas, 900.);
+                    }
+                    ui.mouse(x, y, false);
+                    ui.key(13, false, false, false);
+                    ui.key(32, false, false, false);
+                    ui.accessible_action(&old, true);
+                    assert!(rx.try_recv().is_err(), "{section} {recipient} {repaint}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn transfer_press_survives_reordering_and_label_changes_by_id() {
+    on_surface(|canvas| {
+        for section in 0..3 {
+            let (mut ui, rx) = transfers(section);
+            let recipient = [2, 4, 5][section];
+            ui.activate(Key::Combo(recipient));
+            ui.key(35, false, false, false);
+            draw(&mut ui, canvas, 900.);
+            let button = hit(&ui, |k| *k == ui.send_key(section));
+            assert!(button.enabled);
+            let (x, y) = (button.area.x + 4., button.area.y + 4.);
+            ui.mouse(x, y, true);
+            let mut next = ui.model.clone();
+            for list in [
+                &mut next.peers,
+                &mut next.diagnostic_peers,
+                &mut next.worlds,
+                &mut next.personal,
+            ] {
+                list.reverse();
+                list[0].label = "Новое имя".into();
+            }
+            ui.update(next);
+            draw(&mut ui, canvas, 900.);
+            ui.mouse(x, y, false);
+            let action = rx.try_recv().unwrap();
+            match (section, action) {
+                (0, Action::SendWorld { peer, id }) | (1, Action::SendPack { peer, id }) => {
+                    assert_eq!((peer.as_str(), id.as_str()), ("b", "a"));
+                }
+                (2, Action::SendReport { peer, text }) => {
+                    assert_eq!((peer.as_str(), text.as_str()), ("b", "текст"));
+                }
+                (_, other) => panic!("Unexpected action {other:?}"),
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    });
 }
 
 #[test]

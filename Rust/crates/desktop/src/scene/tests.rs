@@ -83,7 +83,7 @@ fn accepted_pack_reveals_progress_from_library_once() {
             ui.draw(&canvas, 820., 560.);
             canvas.end().unwrap();
         }
-        let progress = ui.hit.iter().find(|h| h.id == Key::Send(1)).unwrap();
+        let progress = ui.hit.iter().find(|h| h.id == ui.send_key(1)).unwrap();
         assert!((progress.area.h - 36.).abs() < 0.1);
         assert!(ui.scroll[0].offset > 0.);
         ui.activate(Key::Library);
@@ -153,7 +153,8 @@ fn draft_survives_updates_and_escape_restores_name() {
     ui.key(27, false, false, false);
     assert_eq!(ui.name, "MarkZamore");
     ui.draft = "sent".into();
-    ui.activate(Key::Send(2));
+    ui.model.can_send_report = true;
+    ui.activate(ui.send_key(2));
     ui.draft.push('!');
     ui.update(Model {
         reports_delivered: 1,
@@ -333,11 +334,11 @@ fn animated_section_draws_reversible_content_without_unlocking_busy_recipient() 
         ui.tick();
         ui.draw(&canvas, 820., 700.);
         canvas.end().unwrap();
-        assert!(ui.hit.iter().any(|h| h.id == Key::Send(0) && !h.enabled));
+        assert!(ui.hit.iter().any(|h| h.id == ui.send_key(0) && !h.enabled));
         ui.selected[2] = "b".into();
         ui.draw(&canvas, 820., 700.);
         canvas.end().unwrap();
-        assert!(ui.hit.iter().any(|h| h.id == Key::Send(0) && h.enabled));
+        assert!(ui.hit.iter().any(|h| h.id == ui.send_key(0) && h.enabled));
     }
     unsafe {
         CoUninitialize();
@@ -552,6 +553,8 @@ fn capture_native() {
                     // Use the same presentation fixture as MeasureLayout.Populate.
                     // Loaded and SelectionChanged are stripped in the WPF QA
                     // renderer, leaving the initial XAML states on screen.
+                    // MeasureLayout.Populate also explicitly selects the sample player.
+                    ui.selected[4] = ui.model.peers[0].id.clone();
                     let state = render::ControlState {
                         editing_name: true,
                         recommendation_enabled: false,

@@ -151,14 +151,13 @@ impl Ui {
                         hit.tip
                     )
                 }
-                Key::Choice(index) => {
+                Key::Choice(combo, id) => {
                     kind = Kind::Option;
-                    let Some(i) = self.popup else { continue };
-                    let Some(item) = self.items(i).get(*index) else {
+                    if self.popup != Some(*combo) || !self.items(*combo).iter().any(|c| c.id == *id)
+                    {
                         continue;
-                    };
-                    target = format!("{i}/{}", item.id);
-                    item.label.clone()
+                    }
+                    hit.tip.clone()
                 }
                 Key::Trash(i) => {
                     target = self.selected[[0, 1, 3][*i]].clone();
@@ -167,9 +166,8 @@ impl Ui {
                 Key::Section(i) => {
                     ["Передача мира", "Передача сборки", "Передача логов"][*i].into()
                 }
-                Key::Send(i) => {
-                    target = format!("{:?}", self.selected);
-                    ["Передать мир", "Передать сборку", "Отправить логи"][*i].into()
+                Key::Send { section, .. } => {
+                    ["Передать мир", "Передать сборку", "Отправить логи"][*section].into()
                 }
                 Key::Membership => {
                     let Some(id) = &self.card else { continue };

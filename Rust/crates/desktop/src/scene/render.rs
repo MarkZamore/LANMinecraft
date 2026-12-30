@@ -16,10 +16,7 @@ pub(super) struct ControlState {
 impl ControlState {
     fn current(ui: &Ui) -> Self {
         let m = &ui.model;
-        let send_enabled = [
-            m.can_send_world && !m.unavailable_peers.contains(&ui.selected[2]),
-            m.can_send_pack && !m.unavailable_peers.contains(&ui.selected[4]),
-        ];
+        let send_enabled = [ui.can_send(0), ui.can_send(1)];
         Self {
             editing_name: ui.editing,
             recommendation_enabled: !m.busy && !m.running && m.recommended_gb.is_some(),
@@ -184,11 +181,12 @@ impl Ui {
             0 => "Сборки в библиотеке",
             1 => "Нет миров для передачи",
             3 => "Нет личных сборок для передачи",
+            4 if !items.is_empty() => "",
             _ => "Нет игроков в сети",
         };
-        let text = items
-            .get(self.selected_index(i))
-            .map_or(fallback, |v| v.label.as_str())
+        let text = self
+            .selected_index(i)
+            .map_or(fallback, |j| items[j].label.as_str())
             .to_owned();
         let active = enabled && items.len() > usize::from(matches!(i, 0 | 1 | 3));
         let color = if active { TEXT } else { DISABLED };
@@ -693,10 +691,10 @@ impl Ui {
             self.combo(c, 5, rect(x, y, wid - 104., 36.), true);
             self.button(
                 c,
-                Key::Send(i),
+                self.send_key(i),
                 rect(r.right() - 96., y, 96., 36.),
                 "Отправить",
-                self.model.can_send_report,
+                self.can_send(i),
             );
             c.text(rect(r.x, y + 51., 72., 22.), "Описание", Body, MUTED, Left);
             self.field(c, Key::Draft, rect(x, y + 44., wid, 120.), true);
@@ -749,7 +747,7 @@ impl Ui {
         );
         self.button(
             c,
-            Key::Send(i),
+            self.send_key(i),
             rect(r.right() - 96., y + 88., 96., 36.),
             "Передать",
             state.send_enabled[i],
@@ -877,11 +875,11 @@ impl Ui {
             if row.y >= clip.bottom() || row.bottom() <= clip.y {
                 continue;
             }
-            let id = Key::Choice(j);
-            if self.hover == id || selected == j {
+            let id = Key::Choice(i, self.items(i)[j].id.clone());
+            if self.hover == id || selected == Some(j) {
                 c.fill(row, 8., HOVER);
             }
-            if selected == j {
+            if selected == Some(j) {
                 c.fill(rect(row.x, row.y + 10., 3., 16.), 1.5, self.accent);
             }
             let label = self.items(i)[j].label.clone();

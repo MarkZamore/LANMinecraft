@@ -312,6 +312,67 @@ pub struct RemovalPlan {
     filter: Filter,
     targets: Vec<PathBuf>,
 }
+
+/// Probe the whole world before removing its first file. Do not hold one
+/// handle per region or keep ordinary files open on non-POSIX volumes.
+#[cfg(windows)]
+fn check_world_deletion(root: &Path, world: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    guard(root, world)?;
+    let mut pending = vec![world.to_owned()];
+    while let Some(path) = pending.pop() {
+        // No data access. The existing session.lock lease denies reads and
+        // writes while sharing DELETE, and must stay held during this check.
+        let handle = OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        let meta = handle.metadata()?;
+        if is_link(&meta) {
+            return Err(invalid("Обнаружена ссылка в папке мира"));
+        }
+        if meta.is_dir() {
+            pending.extend(children(&path)?);
+        }
+    }
+    Ok(())
+}
+
+/// On older filesystems an open session.lock can remain delete-pending
+/// and prevent removal of its parent even when sharing DELETE.
+#[cfg(windows)]
+fn can_unlink_open_file(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Storage::FileSystem::GetVolumeInformationByHandleW,
+        System::SystemServices::FILE_SUPPORTS_POSIX_UNLINK_RENAME,
+    };
+
+    let mut flags = 0;
+    // SAFETY: the lease owns the live handle. Only flags has an output
+    // buffer. No volume names or serial numbers are requested.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    };
+    ok != 0 && flags & FILE_SUPPORTS_POSIX_UNLINK_RENAME != 0
+}
+
 impl RemovalPlan {
     pub fn new(minecraft: &Path, selected: Option<&Path>) -> io::Result<Self> {
         Self::collect(
@@ -390,6 +451,13 @@ impl RemovalPlan {
         let mut kept = Vec::new();
         let root = self.root.join("Worlds");
         for (p, lock) in self.targets.iter().zip(locks) {
+            #[cfg(windows)]
+            if check_world_deletion(&root, p).is_err() {
+                kept.push(p.clone());
+                continue;
+            }
+            #[cfg(windows)]
+            let lock = lock.filter(can_unlink_open_file);
             if remove_tree(&root, p).is_err() {
                 kept.push(p.clone());
                 continue;
