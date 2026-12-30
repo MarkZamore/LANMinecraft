@@ -104,7 +104,7 @@ pub(super) async fn play(
             ensure!(&Level::read(&world.0, name)? == level);
         }
         let started = Instant::now();
-        let exit = super::launch(prepared, mc).await;
+        let exit = super::launch(prepared, mc, None).await;
         let events = check_events(&evidence.0, &version, name, &prior);
         if let Err(ref error) = events {
             eprintln!("{error:#}");

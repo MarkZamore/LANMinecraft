@@ -726,7 +726,7 @@ async fn check(source: &Path, mc: &Path, mode: &str) -> Result<()> {
     if qa_world::enabled() {
         return qa_world::play(mc, &instance, prepared, game_request).await;
     }
-    launch(prepared, mc).await
+    launch(prepared, mc, None).await
 }
 
 /// Recheck staged profiles only. The repair case targets the synthetic
@@ -811,7 +811,11 @@ async fn verify_installed(mc: &Path, mode: &str) -> Result<()> {
     Ok(())
 }
 
-async fn launch(mut prepared: PreparedGame, mc: &Path) -> Result<()> {
+async fn launch(
+    mut prepared: PreparedGame,
+    mc: &Path,
+    generated: Option<&qa_modpack::ConnectorCache>,
+) -> Result<()> {
     // Repeat before every JVM start, including when reopening a test world.
     if qa_modpack::enabled() {
         qa_modpack::disable_voice(&prepared.request.instance)?;
@@ -822,14 +826,25 @@ async fn launch(mut prepared: PreparedGame, mc: &Path) -> Result<()> {
             let name = entry?.file_name();
             let path = safe_join(&mods, Path::new(&name))?;
             if qa_modpack::enabled() && path.is_dir() {
+                if name == ".connector" {
+                    let first = generated.context("Unexpected cache before the first session")?;
+                    ensure!(
+                        first
+                            == &qa_modpack::connector_cache(
+                                &prepared.request.instance,
+                                &prepared.request.pack
+                            )?
+                    );
+                    continue;
+                }
                 qa_modpack::verify_version_mods(&path, &prepared.request.pack)?;
                 continue;
             }
-            if qa_modpack::enabled() && name == ".gitkeep" {
-                qa_modpack::verify_placeholder(&path, &prepared.request.pack)?;
+            let file = name.to_string_lossy().to_ascii_lowercase();
+            if qa_modpack::enabled() && (name == ".gitkeep" || file.ends_with(".txt")) {
+                qa_modpack::verify_pack_note(&path, &prepared.request.pack)?;
                 continue;
             }
-            let file = name.to_string_lossy().to_ascii_lowercase();
             ensure!(
                 path.is_file() && file.ends_with(".jar"),
                 "Unexpected mods entry {file}"

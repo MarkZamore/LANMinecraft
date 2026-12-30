@@ -181,6 +181,7 @@ pub(super) async fn play(
     seed(dir, &client)?;
     let mut prior = Level::read(dir, NAME)?;
     ensure!(prior.ticks == 0 && !has_chunks(dir)?);
+    let mut generated = None;
     for pass in 1..=2 {
         prepared
             .command
@@ -188,7 +189,7 @@ pub(super) async fn play(
             .arg(dir.file_name().unwrap());
         ensure!(Level::read(dir, NAME)? == prior);
         let started = Instant::now();
-        super::launch(prepared, mc).await?;
+        super::launch(prepared, mc, generated.as_ref()).await?;
         let logs = safe_join(instance, Path::new("logs/latest.log"))?;
         let log = String::from_utf8_lossy(&read(&logs, 8 << 20)?).into_owned();
         // 26.3 logs each dimension individually, including during startup.
@@ -215,6 +216,11 @@ pub(super) async fn play(
             break;
         }
         let mut next = request()?;
+        if qa_modpack::enabled()
+            && safe_join(instance, Path::new("mods/.connector"))?.try_exists()?
+        {
+            generated = Some(qa_modpack::connector_cache(instance, &next.pack)?);
+        }
         next.offline = true;
         prepared = prepare(next, |_| {}).await?;
     }

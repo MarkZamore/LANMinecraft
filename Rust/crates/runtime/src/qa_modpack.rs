@@ -7,18 +7,118 @@ pub(super) fn enabled() -> bool {
     qa_matrix::enabled() || std::env::var("LM_RUNTIME_PACK").is_ok_and(|id| !id.is_empty())
 }
 
-pub(super) fn verify_placeholder(file: &Path, pack: &Path) -> Result<()> {
+// The first JVM can generate mapped Fabric JARs in Forge's hidden cache.
+// Reject a preexisting cache, and bind the retry to the exact first-session
+// bytes and a pinned Connector JAR. The product never uses this test helper.
+pub(super) type ConnectorCache = std::collections::BTreeMap<PathBuf, String>;
+
+pub(super) fn connector_cache(instance: &Path, pack: &Path) -> Result<ConnectorCache> {
+    let mods = safe_join(instance, Path::new("mods"))?;
     let receipt = json_file(
         &safe_join(pack, Path::new(".portable-pack-sync.json"))?,
         16 << 20,
     )?;
-    let pin = &receipt["files"]["mods/.gitkeep"];
+    let mut proof = ConnectorCache::new();
+    for entry in fs::read_dir(&mods)? {
+        let name = entry?.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.to_ascii_lowercase().starts_with("connector-") || !s.ends_with(".jar") {
+            continue;
+        }
+        let pin = &receipt["files"][format!("mods/{s}")];
+        let hash = text(pin, "sha256")?;
+        ensure!(matches(
+            &safe_join(&mods, Path::new(s))?,
+            Some(pin["sizeBytes"].as_u64().context("Missing Connector pin")?),
+            Some(hash)
+        ));
+        proof.insert(PathBuf::from(s), hash.to_owned());
+    }
+    ensure!(proof.len() == 1, "Expected the published Connector JAR");
+    let cache = safe_join(&mods, Path::new(".connector"))?;
+    let mut queue = vec![PathBuf::new()];
+    let mut bytes = 0u64;
+    while let Some(sub) = queue.pop() {
+        let dir = if sub.as_os_str().is_empty() {
+            cache.clone()
+        } else {
+            safe_join(&cache, &sub)?
+        };
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            let rel = sub.join(item.file_name());
+            let path = safe_join(&cache, &rel)?;
+            let kind = item.file_type()?;
+            if kind.is_dir() {
+                ensure!(
+                    sub.as_os_str().is_empty() && matches!(rel.to_str(), Some("temp" | "adapter"))
+                );
+                queue.push(rel);
+                continue;
+            }
+            let name = rel.to_str().context("Invalid cache name")?.to_lowercase();
+            ensure!(
+                kind.is_file()
+                    && !name.contains("e4steam")
+                    && (name.ends_with(".jar") || name.ends_with(".jar.input"))
+            );
+            bytes = bytes.saturating_add(item.metadata()?.len());
+            ensure!(proof.len() < 4096 && bytes <= 1 << 30);
+            ensure!(
+                proof
+                    .insert(Path::new(".connector").join(rel), hash_file(&path, false)?)
+                    .is_none()
+            );
+        }
+    }
+    Ok(proof)
+}
+
+#[test]
+fn first_session_cache_must_match_the_pinned_jar_and_generated_files() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let pack = OwnedPath::directory(exe.parent().unwrap(), "generated-connector")?;
+    let jar = pack.0.join("mods/Connector-test.jar");
+    let tmp = pack.0.join("mods/.connector/temp");
+    fs::create_dir_all(&tmp)?;
+    fs::write(&jar, b"jar")?;
+    write_json(
+        &pack.0.join(".portable-pack-sync.json"),
+        &serde_json::json!({"files":{"mods/Connector-test.jar":{"sizeBytes":3,"sha256":sha256(b"jar")}}}),
+    )?;
+    let mapped = tmp.join("mapped.jar");
+    fs::write(&mapped, b"one")?;
+    let read = || connector_cache(&pack.0, &pack.0);
+    let first = read()?;
+    fs::write(&mapped, b"two")?;
+    ensure!(first != read()?);
+    fs::write(&jar, b"bad")?;
+    ensure!(read().is_err());
+    fs::write(&jar, b"jar")?;
+    fs::write(tmp.join("e4steam-test.jar"), b"jar")?;
+    ensure!(read().is_err());
+    Ok(())
+}
+
+pub(super) fn verify_pack_note(file: &Path, pack: &Path) -> Result<()> {
+    let receipt = json_file(
+        &safe_join(pack, Path::new(".portable-pack-sync.json"))?,
+        16 << 20,
+    )?;
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Invalid note name")?;
+    let pin = &receipt["files"][format!("mods/{name}")];
+    let size = pin["sizeBytes"]
+        .as_u64()
+        .context("No note length in the receipt")?;
+    let placeholder = name == ".gitkeep" && size == 0;
+    let note = name.to_ascii_lowercase().ends_with(".txt") && size <= 1 << 20;
     ensure!(
-        file.file_name().and_then(|n| n.to_str()) == Some(".gitkeep")
+        (placeholder || note)
             && file.is_file()
-            && pin["sizeBytes"] == 0
-            && pin["sha256"] == sha256(&[])
-            && matches(file, Some(0), Some(text(pin, "sha256")?)),
+            && matches(file, Some(size), Some(text(pin, "sha256")?)),
         "Unverified file in the test instance"
     );
     Ok(())
@@ -32,16 +132,36 @@ fn only_an_empty_pinned_placeholder_is_accepted() -> Result<()> {
     let receipt = pack.0.join(".portable-pack-sync.json");
     lm_io::write_atomic(&file, b"")?;
     write_json(&receipt, &serde_json::json!({"files":{}}))?;
-    ensure!(verify_placeholder(&file, &pack.0).is_err());
+    ensure!(verify_pack_note(&file, &pack.0).is_err());
     write_json(
         &receipt,
         &serde_json::json!({
             "files":{"mods/.gitkeep":{"sizeBytes":0,"sha256":sha256(&[])}}
         }),
     )?;
-    verify_placeholder(&file, &pack.0)?;
+    verify_pack_note(&file, &pack.0)?;
     fs::write(&file, b"untrusted")?;
-    ensure!(verify_placeholder(&file, &pack.0).is_err());
+    ensure!(verify_pack_note(&file, &pack.0).is_err());
+    Ok(())
+}
+
+#[test]
+fn pack_notes_must_be_pinned_text_files() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let pack = OwnedPath::directory(exe.parent().unwrap(), "readme")?;
+    let file = pack.0.join("mods/!README for multiplayer!.txt");
+    let pin = serde_json::json!({"sizeBytes":4,"sha256":sha256(b"note")});
+    let other = pack.0.join("mods/other.dll");
+    lm_io::write_atomic(&file, b"note")?;
+    lm_io::write_atomic(&other, b"note")?;
+    write_json(
+        &pack.0.join(".portable-pack-sync.json"),
+        &serde_json::json!({"files":{"mods/!README for multiplayer!.txt":pin, "mods/other.dll":pin}}),
+    )?;
+    verify_pack_note(&file, &pack.0)?;
+    ensure!(verify_pack_note(&other, &pack.0).is_err());
+    fs::write(&file, b"oops")?;
+    ensure!(verify_pack_note(&file, &pack.0).is_err());
     Ok(())
 }
 
