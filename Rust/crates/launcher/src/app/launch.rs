@@ -366,7 +366,8 @@ impl Controller {
     pub(super) fn exited(&mut self) -> Result<()> {
         self.world_status = Default::default();
         self.model.running = false;
-        if self.resumed.take().is_some() {
+        let resumed = self.resumed.take().is_some();
+        if resumed {
             self.selection_cancel.store(true, Ordering::Release);
             self.model.selected_pack.clear();
             self.hash.clear();
@@ -376,6 +377,18 @@ impl Controller {
         self.publish();
         if self.restart_after_launch()? {
             return Ok(());
+        }
+        if resumed {
+            let was_ready = self.catalog_ready;
+            self.catalog_ready = false;
+            lm_worlds::recover(&self.mc)?;
+            self.library.migrate_legacy_aliases()?;
+            if was_ready {
+                self.library.rename_packs(&self.catalog)?;
+            }
+            self.settings = Settings::open(&self.mc)?;
+            self.member = self.settings.membership()?;
+            self.catalog_ready = was_ready;
         }
         self.reload()?;
         self.select_current();

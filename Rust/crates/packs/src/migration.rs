@@ -1,5 +1,6 @@
 use super::*;
 use std::os::windows::fs::OpenOptionsExt;
+mod aliases;
 
 const ROOTS: [&str; 6] = [
     "Packs",

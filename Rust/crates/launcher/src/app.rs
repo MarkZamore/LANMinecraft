@@ -143,17 +143,22 @@ fn load_controller(
     let mc = safe_join(root, Path::new("Minecraft"))?;
     let personal = safe_join(&mc, Path::new("Personal"))?;
     crate::maintenance::prestart(&mc)?;
-    let (mut settings, recovered) = Settings::startup(&mc)?;
-    trace.mark("настройки");
     let mut library = Library::new(root)?.with_assets(assets);
+    let (mut settings, recovered) = if running {
+        // A running game can still own the old world/instance names. Defer
+        // recovery of malformed selections as well as directory changes.
+        (Settings::open(&mc)?, None)
+    } else {
+        lm_worlds::recover(&mc)?;
+        library.migrate_legacy_aliases()?;
+        Settings::startup(&mc)?
+    };
+    trace.mark("настройки");
     if let Some(catalog) = lm_runtime::cached_steam_catalog(&mc, RELEASE.parse()?) {
         library = library.with_steam_catalog(catalog);
     }
     let catalog = library.cached_catalog()?;
     trace.mark("каталог из кеша");
-    if !running {
-        lm_worlds::recover(&mc)?;
-    }
     let mut member = settings.membership()?;
     if member.added_pack_relative_paths.is_none() {
         let paths = library

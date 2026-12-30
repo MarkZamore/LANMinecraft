@@ -125,6 +125,45 @@ async fn commands_between_frames_recheck_permissions_without_consuming_toasts() 
 }
 
 #[tokio::test]
+async fn legacy_installation_is_rekeyed_before_selection_and_never_merged() -> Result<()> {
+    let profile = Profile::create("историческое переименование")?;
+    let mc = profile.0.join("Minecraft");
+    let settings = mc.join("Personal/settings.json");
+    let old = "TerraFirma Rebirth";
+    let new = "TerraFirma Rebirth 2";
+    let mut original: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    original["clientRelativePath"] = old.into();
+    original["addedPackRelativePaths"] = json!([old]);
+    original["selectedWorldRelativePath"] = format!(r"{old}\Мир").into();
+    let bytes = serde_json::to_vec(&original)?;
+    write_atomic(&settings, &bytes)?;
+    let old_mod = mc.join("Packs").join(old).join("mods/test.jar");
+    let collision = mc.join("Packs").join(new);
+    let old_world = mc.join("Worlds").join(old).join("Мир/level.dat");
+    write_atomic(&old_mod, b"original")?;
+    write_atomic(&old_world, b"sentinel")?;
+    fs::create_dir(&collision)?;
+    assert!(profile.open(false).is_err());
+    assert_eq!(fs::read(&settings)?, bytes);
+    assert_eq!(fs::read(&old_mod)?, b"original");
+    assert_eq!(fs::read(&old_world)?, b"sentinel");
+    fs::remove_dir(&collision)?;
+    for _ in 0..2 {
+        let app = profile.open(false)?;
+        assert_eq!(app.member.client_relative_path, new);
+        assert!(app.member.contains(new));
+        assert_eq!(app.model.selected_world, format!(r"{new}\Мир"));
+        assert_eq!(app.settings.data["futureField"]["test"], true);
+        assert_eq!(fs::read(collision.join("mods/test.jar"))?, b"original");
+        assert_eq!(
+            fs::read(mc.join("Worlds").join(new).join("Мир/level.dat"))?,
+            b"sentinel"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn truncated_settings_are_preserved_and_newer_settings_refused() -> Result<()> {
     let profile = Profile::create("оборванный JSON")?;
     let file = profile.0.join("Minecraft/Personal/settings.json");
