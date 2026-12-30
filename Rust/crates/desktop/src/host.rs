@@ -439,6 +439,9 @@ impl Host {
         }
         let (w, h) = (r.right as u32, r.bottom as u32);
         if let Some(canvas) = &mut self.canvas {
+            if scale.max(2.) != canvas.scale.max(2.) {
+                self.ui.reset_previews = true;
+            }
             canvas.resize(w, h, scale)?;
         } else {
             self.canvas = Some(Canvas::main_window(
@@ -457,6 +460,7 @@ impl Host {
                 self.ui.reset_previews = false;
             }
             if self.role == Role::Main {
+                canvas.library_frames(self.ui.catalog_visible());
                 canvas.reset_waiting();
                 self.ui.draw(canvas, w as f32 / scale, h as f32 / scale);
             } else {

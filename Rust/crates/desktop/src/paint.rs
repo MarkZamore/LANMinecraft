@@ -223,6 +223,14 @@ impl Drop for Fonts {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum BackdropState {
+    Inactive,
+    Opening,
+    ReadyToCopy,
+    Attempted,
+}
+
 pub struct Canvas {
     target: ID2D1RenderTarget,
     hwnd_target: Option<ID2D1HwndRenderTarget>,
@@ -231,6 +239,8 @@ pub struct Canvas {
     fonts: Fonts,
     wic: IWICImagingFactory,
     background: Option<ID2D1Bitmap>,
+    backdrop: RefCell<Option<ID2D1Bitmap>>,
+    cache_background: std::cell::Cell<BackdropState>,
     previews: previews::Previews,
     measures: RefCell<Measurements>,
     pub scale: f32,
@@ -293,11 +303,14 @@ impl Canvas {
             if let Some(target) = &self.hwnd_target
                 && target.GetPixelSize() != (D2D_SIZE_U { width, height })
             {
+                self.end_cache();
                 target.Resize(&D2D_SIZE_U { width, height })?;
                 self.measures.get_mut().groups.clear();
                 self.measures.get_mut().count = 0;
             }
             if self.scale != scale {
+                self.end_cache();
+
                 self.target.SetDpi(96. * scale, 96. * scale);
                 self.scale = scale;
             }
@@ -356,6 +369,8 @@ impl Canvas {
                 fonts: Fonts::new()?,
                 wic,
                 background: None,
+                backdrop: Default::default(),
+                cache_background: std::cell::Cell::new(BackdropState::Inactive),
                 previews: Default::default(),
                 measures: Default::default(),
                 scale,
@@ -416,6 +431,9 @@ impl Canvas {
         }
     }
     pub fn preview(&self, id: &str, data: &std::sync::Arc<[u8]>, area: Rect, card: bool) {
+        if !card {
+            self.previews.request_original(id, data);
+        }
         if let Some(image) = self.previews.get(id, data) {
             unsafe {
                 let size = image.GetSize();
@@ -506,13 +524,68 @@ impl Canvas {
             }
         }
     }
+    fn end_cache(&self) {
+        self.backdrop.borrow_mut().take();
+        self.cache_background.set(BackdropState::Inactive);
+    }
+
+    pub fn library_frames(&mut self, visible: bool) {
+        if !visible {
+            self.end_cache();
+        } else if self.cache_background.get() == BackdropState::Inactive {
+            self.cache_background.set(BackdropState::Opening);
+        }
+    }
+
+    // Only cache the opaque background, before any controls are drawn. A
+    // failed copy falls back to normal painting. Bound even ultrawide windows.
+    fn remember_background(&self) {
+        unsafe {
+            let size = self.target.GetPixelSize();
+            if u64::from(size.width) * u64::from(size.height) > 4_194_304 {
+                return;
+            }
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: self.target.GetPixelFormat(),
+                dpiX: 96. * self.scale,
+                dpiY: 96. * self.scale,
+            };
+            if let Ok(bitmap) = self.target.CreateBitmap(size, None, 0, &props)
+                && bitmap
+                    .CopyFromRenderTarget(None, &self.target, None)
+                    .is_ok()
+            {
+                self.backdrop.replace(Some(bitmap));
+            }
+        }
+    }
+
     pub fn begin(&self, screen: Rect) {
         unsafe {
             self.target.BeginDraw();
+            if let Some(bitmap) = self.backdrop.borrow().as_ref() {
+                self.target.DrawBitmap(
+                    bitmap,
+                    None,
+                    1.,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+                return;
+            }
             self.target.Clear(Some(&rgba(0xff202020)));
             if let Some(background) = &self.background {
                 self.image(background, screen, true);
                 self.fill(screen, 0., 0x42000000);
+                // Present the opening frame before spending time on a copy.
+                match self.cache_background.get() {
+                    BackdropState::Opening => self.cache_background.set(BackdropState::ReadyToCopy),
+                    BackdropState::ReadyToCopy => {
+                        self.cache_background.set(BackdropState::Attempted);
+                        self.remember_background();
+                    }
+                    _ => {}
+                }
             }
         }
     }

@@ -24,8 +24,20 @@ pub(super) struct Pixels {
     data: Vec<u8>,
     width: u32,
     height: u32,
+    reduced: bool,
 }
-fn decode(factory: &IWICImagingFactory, bytes: &[u8]) -> Result<Pixels> {
+// WIC can decode JPEGs directly at 1/2, 1/4 or 1/8 resolution.
+// Round partial JPEG blocks up. Keep enough pixels on both tile axes.
+fn tile_divisor(w: u32, h: u32, scale: f32) -> u32 {
+    if scale <= 0. {
+        return 1;
+    }
+    [8, 4, 2]
+        .into_iter()
+        .find(|&d| (w / d) as f32 >= 238. * scale && (h / d) as f32 >= 134. * scale)
+        .unwrap_or(1)
+}
+fn decode(factory: &IWICImagingFactory, bytes: &[u8], scale: f32) -> Result<Pixels> {
     unsafe {
         let stream = factory.CreateStream()?;
         stream.InitializeFromMemory(bytes)?;
@@ -40,6 +52,38 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8]) -> Result<Pixels> {
         let count = u64::from(width) * u64::from(height);
         if count == 0 || count > MAX_PIXELS {
             return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        }
+        let divisor = if bytes.starts_with(&[0xff, 0xd8]) {
+            tile_divisor(width, height, scale)
+        } else {
+            1
+        };
+        if divisor > 1 {
+            let small = (|| -> Result<Pixels> {
+                let scaler = factory.CreateBitmapScaler()?;
+                let (width, height) = (width.div_ceil(divisor), height.div_ceil(divisor));
+                scaler.Initialize(&source, width, height, WICBitmapInterpolationModeFant)?;
+                let converter = factory.CreateFormatConverter()?;
+                converter.Initialize(
+                    &scaler,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.,
+                    WICBitmapPaletteTypeCustom,
+                )?;
+                let mut data = vec![0; (width * height * 4) as usize];
+                converter.CopyPixels(std::ptr::null(), width * 4, &mut data)?;
+                Ok(Pixels {
+                    data,
+                    width,
+                    height,
+                    reduced: true,
+                })
+            })();
+            if let Ok(pixels) = small {
+                return Ok(pixels);
+            }
         }
         let converter = factory.CreateFormatConverter()?;
         converter.Initialize(
@@ -56,6 +100,7 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8]) -> Result<Pixels> {
             data,
             width,
             height,
+            reduced: false,
         })
     }
 }
@@ -70,7 +115,7 @@ pub(super) fn background(path: &Path) -> Option<Pixels> {
             None,
             CLSCTX_INPROC_SERVER,
         )
-        .and_then(|factory| decode(&factory, &bytes))
+        .and_then(|factory| decode(&factory, &bytes, 0.))
         .ok();
         CoUninitialize();
         result
@@ -99,10 +144,12 @@ impl Pixels {
     }
 }
 struct Job {
+    scale: f32,
     id: String,
     bytes: Arc<[u8]>,
 }
 struct Entry {
+    reduced: bool,
     bytes: Arc<[u8]>,
     bitmap: Option<ID2D1Bitmap>,
     pixels: u64,
@@ -151,7 +198,7 @@ impl Worker {
                             };
                             job
                         };
-                        let pixels = decode(&factory, &job.bytes).ok();
+                        let pixels = decode(&factory, &job.bytes, job.scale).ok();
                         if tx.send((job, pixels)).is_err() {
                             break;
                         }
@@ -198,6 +245,7 @@ impl Drop for Worker {
 
 #[derive(Default)]
 pub(super) struct Previews {
+    scale: f32,
     worker: Option<Worker>,
     entries: HashMap<String, Entry>,
     outstanding: RefCell<HashMap<String, Arc<[u8]>>>,
@@ -247,6 +295,7 @@ impl Previews {
                     .get_mut()
                     .insert(card.id.clone(), card.preview.clone());
                 queue.pending.push_back(Job {
+                    scale: self.scale,
                     id: card.id.clone(),
                     bytes: card.preview.clone(),
                 });
@@ -266,8 +315,31 @@ impl Previews {
                 .borrow_mut()
                 .insert(card.id.clone(), card.preview.clone());
             queue.pending.push_back(Job {
+                scale: self.scale,
                 id: card.id.clone(),
                 bytes: card.preview.clone(),
+            });
+            drop(queue);
+            wake.notify_one();
+        }
+    }
+    pub(super) fn request_original(&self, id: &str, bytes: &Arc<[u8]>) {
+        if !self.entries.get(id).is_some_and(|e| e.reduced) {
+            return;
+        }
+        self.waiting.set(true);
+        let Some(worker) = &self.worker else { return };
+        let mut current = self.outstanding.borrow_mut();
+        if current.contains_key(id) {
+            return;
+        }
+        let (state, wake) = &*worker.queue;
+        if let Ok(mut queue) = state.lock() {
+            current.insert(id.into(), bytes.clone());
+            queue.pending.push_front(Job {
+                scale: 0.,
+                id: id.into(),
+                bytes: bytes.clone(),
             });
             drop(queue);
             wake.notify_one();
@@ -287,6 +359,7 @@ impl Previews {
             if !current.contains_key(id) {
                 current.insert(id.into(), bytes.clone());
                 queue.pending.push_front(Job {
+                    scale: self.scale,
                     id: id.into(),
                     bytes: bytes.clone(),
                 });
@@ -327,6 +400,16 @@ impl Previews {
                 continue;
             }
             self.outstanding.get_mut().remove(&job.id);
+            if let Some(entry) = self.entries.get_mut(&job.id) {
+                // A failed promotion still leaves a usable tile.
+                if pixels.is_none() {
+                    entry.reduced = false;
+                    continue;
+                }
+                self.pixels -= entry.pixels;
+                self.entries.remove(&job.id);
+            }
+            let reduced = pixels.as_ref().is_some_and(|p| p.reduced);
             let size = pixels
                 .as_ref()
                 .map_or(0, |p| u64::from(p.width) * u64::from(p.height));
@@ -347,6 +430,7 @@ impl Previews {
             self.entries.insert(
                 job.id,
                 Entry {
+                    reduced,
                     bitmap,
                     bytes: job.bytes,
                     pixels: size,
@@ -370,6 +454,13 @@ impl Canvas {
             .hwnd_target
             .as_ref()
             .map(|target| unsafe { target.GetHwnd().0 as isize });
+        let scale = self.scale.max(2.);
+        if self.previews.scale != scale {
+            self.previews = Previews {
+                scale,
+                ..Default::default()
+            };
+        }
         self.previews.prime(cards, columns * rows, notify);
     }
     pub fn anticipate(&self, card: &Card) {
@@ -427,6 +518,7 @@ mod tests {
         // Coordinate ramp: at 1:1 the first two BGRA channels encode x/y.
         // A non-centred crop, stretch or missing 0x42 shade changes the sample.
         let pattern = Pixels {
+            reduced: false,
             width: 80,
             height: 80,
             data: (0..80u8)
@@ -456,9 +548,20 @@ mod tests {
                         .all(|pixel| *pixel == [32, 32, 32, 255])
                 );
                 canvas.background = Some(pattern.upload(&canvas.target).unwrap());
+                canvas.library_frames(true);
                 canvas.begin(screen);
                 canvas.end().unwrap();
                 read(&mut buffer);
+                let expected_frame = buffer.clone();
+                assert!(canvas.backdrop.borrow().is_none());
+                canvas.begin(screen);
+                canvas.end().unwrap();
+                canvas.begin(screen);
+                canvas.end().unwrap();
+                read(&mut buffer);
+                assert_eq!(buffer, expected_frame);
+                canvas.library_frames(false);
+                assert!(canvas.backdrop.borrow().is_none());
                 for (x, y) in [(4, 4), (width - 5, height - 5)] {
                     let offset = ((y * width + x) * 4) as usize;
                     let dark = |p: u32| ((p * 3 * 189 + 127) / 255) as u8;
@@ -558,6 +661,52 @@ mod tests {
         unsafe {
             CoUninitialize();
         }
+    }
+
+    #[test]
+    fn tile_promotes_to_original_once_and_preserves_pixel_budget() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        {
+            let card = Card {
+                id: "tile".into(),
+                preview: data(),
+                ..Default::default()
+            };
+            let mut canvas = frame();
+            canvas.prime_window(std::slice::from_ref(&card), 820., 560.);
+            canvas.settle();
+            let previews = &canvas.previews;
+            let before = previews.pixels;
+            assert!(previews.entries["tile"].reduced);
+            previews.request_original("tile", &card.preview);
+            previews.request_original("tile", &card.preview);
+            assert_eq!(previews.outstanding.borrow().len(), 1);
+            assert!(previews.get("tile", &card.preview).is_some());
+            canvas.settle();
+            let previews = &canvas.previews;
+            assert!(!previews.entries["tile"].reduced);
+            assert!(previews.pixels > before);
+            assert_eq!(previews.pixels, previews.entries["tile"].pixels);
+            previews.request_original("tile", &card.preview);
+            assert!(!canvas.publishing());
+            canvas.prime(&[]);
+            assert_eq!(canvas.previews.pixels, 0);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn tile_respects_physical_size_and_aspect_ratio() {
+        assert_eq!(tile_divisor(1280, 720, 2.), 2);
+        assert_eq!(tile_divisor(960, 540, 2.), 2);
+        assert_eq!(tile_divisor(960, 540, 2.5), 1);
+        assert_eq!(tile_divisor(2560, 1440, 2.), 4);
+        assert_eq!(tile_divisor(2560, 1369, 2.), 4);
+        assert_eq!(tile_divisor(2560, 1440, 0.), 1);
     }
 
     #[test]
