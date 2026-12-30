@@ -6,6 +6,7 @@ on:
       - Rust/**
       - .github/workflows/rust-audit.yml
       - tools/Test-RustKernelAudit.ps1
+      - tools/Test-RustVolumeMove.ps1
       - tools/RustKernelAudit/**
   workflow_call:
   workflow_dispatch:
@@ -25,6 +26,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build the local-only configuration for an empty installation
+        id: local-build
         shell: pwsh
         working-directory: Rust
         run: |
@@ -47,3 +49,10 @@ jobs:
         run: |
           $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\LANMinecraft.exe'
           & ./tools/Test-RustKernelAudit.ps1 -ExecutablePath $exe -TaskName rust-migration
+      - name: Verify the synthetic profile after relocation to another volume
+        if: always() && !cancelled() && steps.local-build.outcome == 'success'
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\LANMinecraft.exe'
+          & ./tools/Test-RustVolumeMove.ps1 -ExecutablePath $exe -TaskName rust-migration
