@@ -51,6 +51,27 @@ public sealed class KernelAuditReader {
     static readonly Guid registryIo = new("ae53722e-c863-11d2-8659-00c04fa321a1");
     readonly Dictionary<long,string> kcb = new();
     readonly Dictionary<long,string> openedKeys = new();
+    readonly Dictionary<long,int> pendingKcb = new();
+    readonly Dictionary<string,int> pendingKeyNames = new();
+    readonly Dictionary<string,HashSet<string>> rundown = new();
+    public Dictionary<string,int> PagingMatches {
+        get {
+            var result=new Dictionary<string,int>();
+            // Both FileObject and FileKey can have *the same* rundown
+            // entry. Count each origin request only once, also on conflict.
+            foreach (var pair in subjectPaging) {
+                var families=new HashSet<string>();
+                if (rundown.TryGetValue(pair.Key.Item1,out var a)) families.UnionWith(a);
+                if (rundown.TryGetValue(pair.Key.Item2,out var b)) families.UnionWith(b);
+                string label=families.Count switch {
+                    0 => "unmatched", 1 => families.First(), _ => "ambiguous"
+                };
+                Add(result,label,pair.Value);
+            }
+            return result;
+        }
+    }
+    public int PendingKcb => pendingKcb.Values.Sum();
     readonly HashSet<string> evidence = new();
     volatile bool primaryDrained;
     public void PrepareRundown() {
@@ -88,21 +109,26 @@ public sealed class KernelAuditReader {
                 var family=MetadataCategory(PayloadName(buffer,length,8));
                 MatchedMetadata++;
                 Add(ContextCounts,"rundown/"+family);
-                foreach (var pair in subjectPaging)
-                    if (pair.Key.Item2==observed || pair.Key.Item1==observed)
-                        Add(ContextCounts,"paging-requests/"+family,pair.Value);
+                if (!rundown.TryGetValue(observed,out var knownFamilies)) rundown[observed]=knownFamilies=new();
+                knownFamilies.Add(family);
                 return;
             }
-            if (provider!=registryIo || Marshal.ReadInt32(record,12)!=subject ||
-                op is not (10 or 11 or 14 or 22 or 23 or 27)) return;
+            if (provider!=registryIo || op is not (10 or 11 or 14 or 22 or 23 or 24 or 25 or 27)) return;
+            int owner=Marshal.ReadInt32(record,12);
+            bool own=owner==subject;
+            // The KCB rundown can use a system header. Inspect the fixed
+            // identity only and require an earlier target SetValue before
+            // consulting such metadata. Ignore ordinary non-target activity.
+            if (!own && ((owner>0 && owner!=4 && owner!=control) ||
+                op is not (22 or 23 or 24 or 25) || pendingKcb.Count==0)) return;
             int size=(ushort)Marshal.ReadInt16(record,86);
             IntPtr data=Marshal.ReadIntPtr(record,96);
             if (size<24 || data==IntPtr.Zero || Marshal.ReadByte(record,42)!=2 ||
                 (Marshal.ReadInt16(record,4)&32)!=0) { ContextErrors++; return; }
             // Registry_TypeGroup1, version 2, native 64-bit handle.
             long id=Marshal.ReadInt64(data,16);
-            if (op==23) { kcb.Remove(id); openedKeys.Remove(id); return; }
-            if (op==27) { openedKeys.Remove(id); return; }
+            if (!own && !pendingKcb.ContainsKey(id)) return;
+            Add(ContextCounts,"registry/metadata/op-"+op);
             if (op==14) {
                 // The string field on SetValue may denote a value rather
                 // than a key. Never read it. Require a prior same-PID key.
@@ -111,15 +137,35 @@ public sealed class KernelAuditReader {
                     openedKeys.TryGetValue(id,out var b) ? "open/"+b : "unresolved";
                 if (mapped.EndsWith("/product")) ContextProduct++;
                 Add(ContextCounts,"registry/set-value/"+mapped);
+                if (id==0) Add(ContextCounts,"registry/null-kcb");
+                else if (mapped=="unresolved" || mapped.StartsWith("open/relative/"))
+                    pendingKcb[id]=pendingKcb.GetValueOrDefault(id)+1;
                 return;
             }
-            if (id==0 || (op!=22 && Marshal.ReadInt32(data,8)!=0)) return;
+            if (id==0 || (op is 10 or 11 && Marshal.ReadInt32(data,8)!=0)) return;
             string path = PayloadName(data,size,24);
-            if (!path.StartsWith(@"\registry\")) return;
+            bool absolute=path.StartsWith(@"\registry\");
             string category=Family(path);
             if ((path+"\\").Contains(@"\software\lanminecraft\") ||
                 (path+"\\").Contains(@"\software\markzamore\lanminecraft\")) category="product";
-            if (op==22) kcb[id]=category; else openedKeys[id]=category;
+            string scope=absolute ? "absolute" : path=="" ? "empty" : "relative";
+            Add(ContextCounts,"registry/name/"+scope);
+            if (pendingKcb.TryGetValue(id,out int waiting)) {
+                if (absolute && op is 22 or 23 or 24 or 25 or 27) {
+                    Add(ContextCounts,"registry/late-kcb/"+op+"/"+category,waiting);
+                    if (category=="product") ContextProduct+=waiting;
+                    pendingKcb.Remove(id);
+                } else if (op==23) {
+                    Add(ContextCounts,"registry/deleted-unresolved",waiting);
+                    pendingKcb.Remove(id);
+                }
+            }
+            if (op==23) { kcb.Remove(id); openedKeys.Remove(id); return; }
+            if (op==27) { openedKeys.Remove(id); return; }
+            if (!own || path=="") return;
+            if (op is 22 or 24 or 25) {
+                if (absolute) kcb[id]=category;
+            } else openedKeys[id]=absolute ? category : "relative/"+category;
         } catch (Exception) {ContextErrors++;}
     }
     // Fixed names only. A stack frame indicates the presence of a module
@@ -272,6 +318,7 @@ public sealed class KernelAuditReader {
             if (name=="") name=Field("FilePath");
             FileEvent(pid,id,Field("FileObject"),Field("FileKey"),name,Field("InfoClass"),Field("IOFlags"),record);
         } else {
+            if (pid==subject && id==11) Add(Diagnostics,"registry/set-info/class-"+Field("InfoClass"));
             RegistryEvent(pid,id,Field("KeyObject"),Field("KeyName"),Field("BaseName"),
                 Field("RelativeName"),pid==control && id==5 ? Field("ValueName") : "",Field("Status"),
                 Field("Disposition"),Field("BaseObject"),record);
@@ -427,6 +474,19 @@ public sealed class KernelAuditReader {
     public void RegistryEvent(int pid,int id,string obj,string path,string parent,string relative,
                               string value,string status,string disposition,string baseObj="",IntPtr record=default) {
         var handle=(pid,obj);
+        if (pid==subject && pendingKeyNames.TryGetValue(obj,out int before)) {
+            // A full KeyName on Query/Close corroborates an earlier write
+            // with the same live KeyObject. Never cross a Close or reopen.
+            if (id is not (1 or 2) && path.StartsWith(@"\registry\")) {
+                Add(Diagnostics,"registry/late-key/"+Family(path),before);
+                if ((path+"\\").Contains(@"\software\lanminecraft\") ||
+                    (path+"\\").Contains(@"\software\markzamore\lanminecraft\")) ProductOutside+=before;
+                pendingKeyNames.Remove(obj);
+            } else if (id is 1 or 2 or 13) {
+                Add(Diagnostics,"registry/late-key/unresolved",before);
+                pendingKeyNames.Remove(obj);
+            }
+        }
         if (id==13) { keys.Remove(handle); return; }
         if (id==4 || id==7) {
             // Only KeyName is useful for aliasing. Query and previous-value
@@ -476,13 +536,59 @@ public sealed class KernelAuditReader {
                 (path.StartsWith(@"\registry\user\") ? "/user" : path.StartsWith(@"\registry\machine\") ? "/machine" : "/relative"));
         Count("registry/"+category+"/"+kind);
         if (id==5 && record!=IntPtr.Zero) {
+            if (Valid(obj) && !path.StartsWith(@"\registry\"))
+                pendingKeyNames[obj]=pendingKeyNames.GetValueOrDefault(obj)+1;
             Add(Diagnostics,path=="" ? "set-value/empty" : path.StartsWith(@"\registry\") ?
                 "set-value/absolute" : "set-value/relative");
             SummarizeStack(record,"registry/"+category);
         }
         if (product) ProductOutside++; else RequiresReview++;
     }
+    void TestContext() {
+        IntPtr record=Marshal.AllocHGlobal(512);
+        try {
+            Marshal.Copy(new byte[512],0,record,512);
+            IntPtr data=record+112;
+            Marshal.WriteIntPtr(record,96,data);
+            Marshal.WriteByte(record,42,2);
+            Marshal.WriteInt32(record,12,subject);
+            Marshal.StructureToPtr(registryIo,record+24,false);
+            void Event(byte op,string text,int offset) {
+                byte[] payload=System.Text.Encoding.Unicode.GetBytes(text+"\0");
+                Marshal.WriteInt16(record,86,checked((short)(offset+payload.Length)));
+                Marshal.Copy(payload,0,data+offset,payload.Length);
+                Marshal.WriteByte(record,45,op);
+                AcceptContext(record);
+            }
+            Marshal.WriteInt64(data,16,456);
+            Event(22,@"\REGISTRY\USER\fixture\Software\Microsoft\CTF",24);
+            Event(14,@"\registry\user\fixture\software\lanminecraft",24);
+            Event(23,"",24);
+            Event(14,"",24);
+            Marshal.WriteInt32(record,12,4);
+            Event(14,"",24);
+            Event(25,@"\REGISTRY\USER\fixture\Software\Microsoft\SystemCertificates",24);
+            if (ContextCounts["registry/set-value/kcb/microsoft/ctf"]!=1 ||
+                ContextCounts["registry/late-kcb/25/microsoft/systemcertificates"]!=1 || PendingKcb!=0 ||
+                ContextCounts["registry/set-value/unresolved"]!=1 || ContextProduct!=0)
+                throw new InvalidOperationException("Registry context mismatch");
+            Marshal.StructureToPtr(fileIo,record+24,false);
+            subjectPaging[("123","456")]=7;
+            Marshal.WriteInt64(data,0,456);
+            Event(36,@"\Device\example\$Mft",8);
+            PrepareRundown();
+            Event(36,@"\Device\example\$Mft",8);
+            Marshal.WriteInt64(data,0,123);
+            Event(36,@"\Device\example\$Mft",8);
+            Marshal.WriteInt64(data,0,789);
+            Event(36,@"\Device\example\$LogFile",8);
+            if (RundownItems!=4 || MatchedMetadata!=2 || ContextErrors!=0 ||
+                PagingMatches["$mft"]!=7)
+                throw new InvalidOperationException("File context mismatch");
+        } finally { Marshal.FreeHGlobal(record); }
+    }
     public void SelfTest() {
+        TestContext();
         // A deliberately missing payload must never be accessed for other
         // processes. A caller bypassing the first filter also fails closed.
         var record = Marshal.AllocHGlobal(112);

@@ -184,6 +184,8 @@ try {
     $report.sharedPagingWrites = $reader.SharedPagingWrites
     $report.rundownItems = $reader.RundownItems
     $report.matchedMetadata = $reader.MatchedMetadata
+    $report.pagingMatches = $reader.PagingMatches
+    $report.pendingKcb = $reader.PendingKcb
     $report.contextCounts = $reader.ContextCounts
     $report.contextErrors = $reader.ContextErrors
     $report.contextProduct = $reader.ContextProduct

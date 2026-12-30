@@ -151,7 +151,7 @@ public sealed class LauncherKernelAudit : IDisposable
         Put(64,metadataOnly ? 0x02000100 : 0x100); Put(68,1); // realtime only
         // An independent, temporary SystemTraceProvider session. No process
         // census, loaded images, command lines, regular-file reads or stacks.
-        if (metadataOnly) Put(72,0x20300); // DiskIO + DiskFileIO + Registry
+        if (metadataOnly) Put(72,0x10020300); // DiskIO + DiskFileIO + Registry, no SysConfig
         Put(116,Header);
         Encoding.Unicode.GetBytes(name).CopyTo(data,Header);
         var ptr = Marshal.AllocHGlobal(data.Length);
