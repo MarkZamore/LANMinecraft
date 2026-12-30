@@ -7,10 +7,16 @@ use std::{collections::HashSet, fs::File};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct Journal {
     schema_version: u32,
+    // Retain schema 2 for 558. This bit also protects a one-entry journal
+    // whose digest fields were lost in a damaged copy.
+    verify_hashes: bool,
     operation: String,
     state: String,
     created_at_utc: String,
@@ -25,6 +31,8 @@ struct Entry {
     existed: bool,
     backup_file: String,
     last_write_utc: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_utc: Option<String>,
     attributes: u32,
     // Rust journals can be replayed after moving the portable folder.
     relative_path: Option<PathBuf>,
@@ -42,6 +50,20 @@ pub(crate) struct Tx<'a> {
 }
 const LOG: &str = "transaction.json";
 const FOLDER: &str = "Personal/ProfileTransactions";
+const MAX_FILE: u64 = 256 << 20;
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn file_digest(path: &Path) -> io::Result<Option<String>> {
+    match checked(path)? {
+        None => Ok(None),
+        Some(m) if m.is_file() && m.len() <= MAX_FILE => hash(path).map(Some),
+        Some(_) => Err(invalid("Недопустимый файл профиля")),
+    }
+}
+
 fn allowed(root: &Path, p: &Path) -> io::Result<()> {
     guard(root, p)?;
     let rel = p
@@ -89,6 +111,7 @@ impl<'a> Tx<'a> {
         let pid = std::process::id();
         let data = Journal {
             schema_version: SCHEMA_VERSION,
+            verify_hashes: true,
             operation: op.into(),
             state: "Active".into(),
             created_at_utc: now(),
@@ -107,28 +130,31 @@ impl<'a> Tx<'a> {
             active: true,
         })
     }
-    fn track(&mut self, path: &Path, expected: Option<(Option<&[u8]>, &[u8])>) -> io::Result<()> {
+    fn track(&mut self, path: &Path, before: Option<&str>, after: &str) -> io::Result<()> {
         allowed(self.root, path)?;
         if self.seen.contains(path) {
-            if expected.is_some() {
-                return Err(invalid("Повторное изменение файла в сбросе модели"));
-            }
-            return Ok(());
+            return Err(invalid(
+                "Повторное изменение файла профиля в одной транзакции",
+            ));
         }
         let name = format!("{:06}.backup", self.data.entries.len());
         let old = checked(path)?;
+        if old.is_some() != before.is_some() {
+            return Err(invalid("Файл изменился до резервного копирования"));
+        }
         let mut entry = Entry {
             path: std::path::absolute(path)?,
             existed: old.is_some(),
             backup_file: name.clone(),
             last_write_utc: "0001-01-01T00:00:00Z".into(),
+            created_utc: None,
             attributes: 0,
             relative_path: path.strip_prefix(self.root).ok().map(Path::to_owned),
-            backup_sha256: None,
-            written_sha256: None,
+            backup_sha256: before.map(str::to_owned),
+            written_sha256: Some(after.to_owned()),
         };
         if let Some(m) = old {
-            if !m.is_file() {
+            if !m.is_file() || m.len() > MAX_FILE {
                 return Err(invalid("Ожидался файл профиля"));
             }
             entry.last_write_utc = stamp(m.modified()?);
@@ -136,18 +162,13 @@ impl<'a> Tx<'a> {
             {
                 use std::os::windows::fs::MetadataExt;
                 entry.attributes = m.file_attributes();
+                entry.created_utc = m.created().ok().map(stamp);
             }
             let mut src = retry(|| File::open(path))?;
             let mut dst = File::create_new(self.folder.join(&name))?;
             io::copy(&mut src, &mut dst)?;
             dst.sync_all()?;
-        }
-        if let Some((before, after)) = expected {
-            entry.backup_sha256 = before.map(|b| format!("{:x}", Sha256::digest(b)));
-            entry.written_sha256 = Some(format!("{:x}", Sha256::digest(after)));
-            if entry.existed != before.is_some()
-                || entry.existed && Some(hash(&self.folder.join(&name))?) != entry.backup_sha256
-            {
+            if file_digest(&self.folder.join(&name))? != entry.backup_sha256 {
                 return Err(invalid("Файл изменился до резервного копирования"));
             }
         }
@@ -157,20 +178,29 @@ impl<'a> Tx<'a> {
         Ok(())
     }
     pub fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.track(path, None)?;
-        atomic(path, bytes)
+        allowed(self.root, path)?;
+        self.publish(path, file_digest(path)?, bytes)
     }
-    /// Each model-reset target is written at most once. Keep both digests so
-    /// a damaged backup or a later user edit cannot be replayed over a save.
+    /// The model reset already read the original while deciding what to change.
     pub fn replace_verified(
         &mut self,
         path: &Path,
         before: Option<&[u8]>,
         after: &[u8],
     ) -> io::Result<()> {
-        self.track(path, Some((before, after)))?;
+        self.publish(path, before.map(digest), after)
+    }
+    fn publish(&mut self, path: &Path, before: Option<String>, after: &[u8]) -> io::Result<()> {
+        if after.len() as u64 > MAX_FILE {
+            return Err(invalid("Превышен размер файла профиля"));
+        }
+        let written = digest(after);
+        self.track(path, before.as_deref(), &written)?;
+        if file_digest(path)? != before {
+            return Err(invalid("Профиль изменился до записи"));
+        }
         atomic(path, after)?;
-        if hash(path)? != format!("{:x}", Sha256::digest(after)) {
+        if hash(path)? != written {
             return Err(invalid("Изменённый профиль не прошёл проверку"));
         }
         Ok(())
@@ -192,17 +222,160 @@ impl Drop for Tx<'_> {
         }
     }
 }
+
+struct RestoreFile<'a> {
+    path: PathBuf,
+    backup: PathBuf,
+    entry: &'a Entry,
+    original: Option<String>,
+    current: Option<String>,
+}
+
+impl RestoreFile<'_> {
+    fn check_target(&self, root: &Path) -> io::Result<()> {
+        allowed(root, &self.path)?;
+        if file_digest(&self.path)? != self.current {
+            return Err(invalid("Профиль изменился во время восстановления"));
+        }
+        Ok(())
+    }
+
+    fn undo(&self, root: &Path, folder: &Path) -> io::Result<()> {
+        if self.current == self.original {
+            return Ok(());
+        }
+        let Some(sum) = &self.original else {
+            self.check_target(root)?;
+            return fs::remove_file(&self.path);
+        };
+        // level.dat's mtime determines the hosted world. Publish its original
+        // timestamps together with the bytes, never patch a live save in place.
+        // A crash before the rename leaves only a disposable journal member.
+        let staged = folder.join(format!(".{}.tmp", Uuid::new_v4().simple()));
+        let out = File::create_new(&staged)?;
+        let result = (|| {
+            self.stage(&staged, out)?;
+            if hash(&staged)? != *sum {
+                return Err(invalid("Резервная копия профиля изменилась"));
+            }
+            if let Some(parent) = self.path.parent() {
+                guard(root, parent)?;
+                fs::create_dir_all(parent)?;
+            }
+            retry(|| {
+                self.check_target(root)?;
+                if self.current.is_some() {
+                    fs::rename(&staged, &self.path)
+                } else {
+                    rename_new(&staged, &self.path)
+                }
+            })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&staged);
+        }
+        result?;
+        if hash(&self.path)? != *sum {
+            return Err(invalid("Восстановленный профиль не прошёл проверку"));
+        }
+        Ok(())
+    }
+
+    fn stage(&self, path: &Path, mut out: File) -> io::Result<()> {
+        use std::io::Read;
+        let e = self.entry;
+        checked(&self.backup)?;
+        let mut source = File::open(&self.backup)?.take(MAX_FILE + 1);
+        if io::copy(&mut source, &mut out)? > MAX_FILE {
+            return Err(invalid("Превышен размер резервной копии профиля"));
+        }
+        let times =
+            fs::FileTimes::new().set_modified(SystemTime::from(parse_time(&e.last_write_utc)?));
+        #[cfg(windows)]
+        let times = if let Some(created) = &e.created_utc {
+            use std::os::windows::fs::FileTimesExt;
+            times.set_created(SystemTime::from(parse_time(created)?))
+        } else {
+            times
+        };
+        out.set_times(times)?;
+        out.sync_all()?;
+        drop(out);
+        #[cfg(windows)]
+        if e.attributes != 0 {
+            use std::os::windows::ffi::OsStrExt;
+            let wide = fs::canonicalize(path)?
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>();
+            // SAFETY: wide contains a NUL-terminated Win32 path and is alive for this call.
+            if unsafe {
+                windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+                    wide.as_ptr(),
+                    e.attributes,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+// 558 did not record digests. Preserve the files we are about to displace
+// and its original path mapping, even if an interrupted rollback is retried.
+fn preserve_legacy(root: &Path, folder: &Path, files: &[RestoreFile<'_>]) -> io::Result<()> {
+    let dir = checked_join(
+        root,
+        &format!("Personal/Backups/ProfileRecovery/{}", filename(folder)?),
+    )?;
+    let keep = |name: &str, source: &Path, expected: &str| -> io::Result<()> {
+        let destination = checked_join(&dir, name)?;
+        if checked(&destination)?.is_none() {
+            let bytes = limited_read(source, MAX_FILE)?;
+            if digest(&bytes) != expected {
+                return Err(invalid("Профиль изменился при резервном копировании"));
+            }
+            atomic(&destination, &bytes)?;
+        }
+        if hash(&destination)? != expected {
+            return Err(invalid("Конфликт резервной копии профиля 558"));
+        }
+        Ok(())
+    };
+    let log = folder.join(LOG);
+    keep(LOG, &log, &hash(&log)?)?;
+    for file in files {
+        if file.current != file.original
+            && let Some(sum) = &file.current
+        {
+            keep(&file.entry.backup_file, &file.path, sum)?;
+        }
+    }
+    Ok(())
+}
+
 fn restore(root: &Path, folder: &Path, data: &Journal, check_locks: bool) -> io::Result<()> {
     let mut work = Vec::new();
     let mut worlds = HashSet::new();
+    let mut paths = HashSet::new();
     for (index, e) in data.entries.iter().enumerate() {
+        if let Some(rel) = &e.relative_path
+            && (rel.is_absolute() || !e.path.ends_with(rel))
+        {
+            return Err(invalid("Несогласованные пути журнала профиля"));
+        }
         let p = e
             .relative_path
             .as_ref()
             .map(|rel| root.join(rel))
             .unwrap_or_else(|| e.path.clone());
         allowed(root, &p)?;
-        if e.backup_file != format!("{index:06}.backup") {
+        if e.backup_file != format!("{index:06}.backup")
+            || !paths.insert(p.to_string_lossy().to_uppercase())
+        {
             return Err(invalid("Повреждён журнал резервных копий"));
         }
         let backup = folder.join(&e.backup_file);
@@ -211,6 +384,9 @@ fn restore(root: &Path, folder: &Path, data: &Journal, check_locks: bool) -> io:
                 return Err(invalid("Нет резервной копии для восстановления"));
             }
             parse_time(&e.last_write_utc)?;
+            if let Some(created) = &e.created_utc {
+                parse_time(created)?;
+            }
         }
         if check_locks {
             let mut dir = p.parent().ok_or_else(|| invalid("Нет каталога профиля"))?;
@@ -222,7 +398,13 @@ fn restore(root: &Path, folder: &Path, data: &Journal, check_locks: bool) -> io:
             }
             worlds.insert(dir.to_owned());
         }
-        work.push((p, backup, e));
+        work.push(RestoreFile {
+            path: p,
+            backup,
+            entry: e,
+            original: None,
+            current: None,
+        });
     }
     let mut locks = Vec::new();
     let mut reset_locks = Vec::new();
@@ -237,57 +419,45 @@ fn restore(root: &Path, folder: &Path, data: &Journal, check_locks: bool) -> io:
                 .push(lock_closed(&dir).map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, e))?);
         }
     }
-    // Validate every entry before undoing any member of a multi-file reset.
-    if data.operation == model_reset::OPERATION {
-        for (path, backup, e) in &work {
+    // Validate the entire set before touching the first target. A file can
+    // still have its old bytes after a crash between logging and publication,
+    // or after a previous interrupted rollback.
+    let verified = data.verify_hashes
+        || data.operation == model_reset::OPERATION
+        || data
+            .entries
+            .iter()
+            .any(|e| e.written_sha256.is_some() || e.backup_sha256.is_some());
+    for file in &mut work {
+        let e = file.entry;
+        file.original = file_digest(&file.backup)?;
+        file.current = file_digest(&file.path)?;
+        if e.existed != file.original.is_some() {
+            return Err(invalid("Неверное состояние резервной копии"));
+        }
+        if verified {
             let next = e
                 .written_sha256
                 .as_ref()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                 .ok_or_else(|| invalid("Нет контрольной суммы профиля"))?;
-            if e.existed != e.backup_sha256.is_some()
-                || e.existed && Some(hash(backup)?) != e.backup_sha256
-            {
-                return Err(invalid("Резервная копия модели не прошла проверку"));
+            if file.original != e.backup_sha256 {
+                return Err(invalid("Резервная копия профиля не прошла проверку"));
             }
-            let current = checked(path)?.map(|_| hash(path)).transpose()?;
-            if current != e.backup_sha256 && current.as_ref() != Some(next) {
-                return Err(invalid("Профиль изменился после сброса модели"));
+            if file.current != file.original && file.current.as_ref() != Some(next) {
+                return Err(invalid("Профиль изменился после прерывания записи"));
             }
         }
     }
-    for (p, backup, e) in work.into_iter().rev() {
-        if e.existed {
-            atomic(&p, &limited_read(&backup, 256 << 20)?)?;
-            if let Some(sum) = &e.backup_sha256
-                && hash(&p)? != *sum
-            {
-                return Err(invalid("Восстановленный профиль не прошёл проверку"));
-            }
-            let f = File::options().write(true).open(&p)?;
-            f.set_modified(SystemTime::from(parse_time(&e.last_write_utc)?))?;
-            drop(f);
-            #[cfg(windows)]
-            if e.attributes != 0 {
-                use std::os::windows::ffi::OsStrExt;
-                let wide = fs::canonicalize(&p)?
-                    .as_os_str()
-                    .encode_wide()
-                    .chain([0])
-                    .collect::<Vec<_>>();
-                // SAFETY: wide contains a NUL-terminated Win32 path and is alive for this call.
-                if unsafe {
-                    windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
-                        wide.as_ptr(),
-                        e.attributes,
-                    )
-                } == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-        } else if checked(&p)?.is_some() {
-            fs::remove_file(&p)?
-        }
+    if !verified
+        && work
+            .iter()
+            .any(|f| f.current.is_some() && f.current != f.original)
+    {
+        preserve_legacy(root, folder, &work)?;
+    }
+    for file in work.into_iter().rev() {
+        file.undo(root, folder)?;
     }
     Ok(())
 }
@@ -354,6 +524,7 @@ fn live(j: &Journal) -> bool {
     if j.owner_process_id == 0 {
         return false;
     }
+    #[cfg(not(windows))]
     if j.owner_process_id == std::process::id() {
         return true;
     }
@@ -381,7 +552,9 @@ fn replay(root: &Path, path: &Path) -> io::Result<()> {
             return Err(invalid("Журнал профилей устарел"));
         }
         restore(root, path, &j, true).map_err(|e| {
-            if j.operation == model_reset::OPERATION && e.kind() != io::ErrorKind::InvalidData {
+            // A transient sharing or disk error can interrupt a rollback.
+            // Retain a valid journal to finish the remaining entries on retry.
+            if e.kind() != io::ErrorKind::InvalidData {
                 io::Error::new(io::ErrorKind::WouldBlock, e)
             } else {
                 e

@@ -322,11 +322,9 @@ pub async fn install(
     Ok(())
 }
 
-async fn base_profile(ctx: &Preparation<'_>, path: &Path, verified: bool) -> Result<Value> {
-    if verified
-        && let Ok(v) = json_file(path, 8 << 20)
-        && v["id"] == ctx.desc.game
-        && v["downloads"]["client"].is_object()
+async fn base_profile(ctx: &Preparation<'_>, path: &Path, old: &Value) -> Result<Value> {
+    if !old.is_null()
+        && let Ok(v) = receipts::cached_profile(ctx, path, old)
     {
         return Ok(v);
     }
@@ -641,7 +639,7 @@ pub async fn prepare(
     let (mirrors, source_key) = receipts::sources(&ctx.request.pack)?;
     let old = receipts::read(ctx, &source_key)?;
     let base_path = profile_path(&ctx.shared, game)?;
-    let base = base_profile(ctx, &base_path, !old.is_null()).await?;
+    let base = base_profile(ctx, &base_path, &old).await?;
     let mut paths = BTreeSet::from([base_path]);
     let dest = safe_join(
         &ctx.shared,

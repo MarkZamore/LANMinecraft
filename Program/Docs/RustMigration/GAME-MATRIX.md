@@ -1,30 +1,30 @@
 # Вход, сохранение и повторное открытие мира
 
-В реестре подтверждены две отдельные сессии для **7 из 25** ревизий [закреплённого каталога](PACK-MATRIX-SHA256.json). Каждая строка с числами соответствует двум запускам игры на Java с реальными модами. Столбцы показывают игровое время из сохранённого уровня в тиках. Прочерк означает отсутствие двух подтверждённых сохранений именно на указанной ревизии. [Проверки установки и ремонта](PACK-MATRIX.md) учитываются отдельно.
+В реестре подтверждены две отдельные сессии для **13 из 25** ревизий [закреплённого каталога](PACK-MATRIX-SHA256.json). Каждая строка с числами соответствует двум запускам игры на Java с реальными модами. Столбцы показывают игровое время из сохранённого уровня в тиках. Прочерк означает отсутствие двух подтверждённых сохранений именно на указанной ревизии. [Проверки установки и ремонта](PACK-MATRIX.md) учитываются отдельно.
 
 | ID | Сборка | Вход | После выхода | После повторного входа и выхода |
 |---:|---|---|---:|---:|
 | 1 | All the Mods 10 | — | — | — |
 | 5 | All the Mods 9 | — | — | — |
 | 6 | All the Mods 9 Modified | — | — | — |
-| 27 | Adventure in Orbit | — | — | — |
+| 27 | Adventure in Orbit | QuickPlay | 6 | 8 |
 | 7 | Awakening Of The Titans | QuickPlay | 242 | 472 |
-| 4 | Caves and Dungeons | — | — | — |
+| 4 | Caves and Dungeons | QuickPlay | 165 | 284 |
 | 23 | Fear Nightfall | — | — | — |
 | 17 | Antimatter Chemistry Reforged | — | — | — |
 | 22 | Clayblock | QuickPlay | 234 | 451 |
 | 19 | Desolate Planet | — | — | — |
 | 20 | Escape The End | — | — | — |
-| 12 | FTB Inferno | — | — | — |
+| 12 | FTB Inferno | forge118 | 133 | 274 |
 | 15 | Liminal Industries | — | — | — |
 | 21 | Reclamation | — | — | — |
 | 18 | UniversIO | forge118 | 90 | 140 |
-| 8 | Better Than Wolves | — | — | — |
-| 24 | Nuclear Tech Reborn | — | — | — |
+| 8 | Better Than Wolves | btw | 16 | 32 |
+| 24 | Nuclear Tech Reborn | forge112 | 59 | 178 |
 | 2 | TerraFirma Rebirth 2 | QuickPlay | 314 | 560 |
 | 25 | Better Vanilla | QuickPlay | 212 | 375 |
 | 11 | Hide and Hunt | QuickPlay | 212 | 424 |
-| 3 | Minecraft Java Edition | — | — | — |
+| 3 | Minecraft Java Edition | QuickPlay | 205 | 415 |
 | 26 | Sweetie Pack | — | — | — |
 | 14 | All in One | forge165 | 66 | 137 |
 | 13 | All the Mods 10 To the Sky | — | — | — |

@@ -572,9 +572,9 @@ class Probe {
 }
 
 async fn check(source: &Path, mc: &Path, mode: &str) -> Result<()> {
-    if mode == "verify" || mode == "repair-vanilla" {
+    if matches!(mode, "verify" | "verify-26" | "repair-vanilla") {
         ensure!(std::env::var("LM_RUNTIME_REUSE").as_deref() == Ok("1"));
-        return verify_installed(mc, mode == "repair-vanilla").await;
+        return verify_installed(mc, mode).await;
     }
     let name = if qa_matrix::enabled() {
         ensure!(mode == "matrix" && qa_world::enabled());
@@ -731,12 +731,20 @@ async fn check(source: &Path, mc: &Path, mode: &str) -> Result<()> {
 
 /// Recheck staged profiles only. The repair case targets the synthetic
 /// Vanilla fixture after reseeding a different profile from a 558 receipt.
-async fn verify_installed(mc: &Path, repair_vanilla: bool) -> Result<()> {
+async fn verify_installed(mc: &Path, mode: &str) -> Result<()> {
+    use crate::receipts::base_checks;
+    let repair_vanilla = mode == "repair-vanilla";
+    if mode == "verify-26" {
+        base_checks::staged(mc, false)?;
+    }
     let mut checked = 0;
     let mut errors = Vec::new();
     for entry in fs::read_dir(safe_join(mc, Path::new("Packs"))?)? {
         let name = entry?.file_name();
         let label = name.to_str().context("Unknown pack path")?;
+        if mode == "verify-26" && !base_checks::INSTANCES.contains(&label) {
+            continue;
+        }
         let pack = safe_join(mc, &Path::new("Packs").join(&name))?;
         let instance = safe_join(mc, &Path::new("Personal/Instances").join(&name))?;
         if !pack.is_dir() || !instance.is_dir() || repair_vanilla && label != "Проверка vanilla"
@@ -794,6 +802,10 @@ async fn verify_installed(mc: &Path, repair_vanilla: bool) -> Result<()> {
         checked += 1;
     }
     ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    if mode == "verify-26" {
+        ensure!(checked == base_checks::INSTANCES.len());
+        base_checks::staged(mc, true)?;
+    }
     ensure!(checked > 0);
     eprintln!("Offline profiles checked: {checked}");
     Ok(())
@@ -813,8 +825,15 @@ async fn launch(mut prepared: PreparedGame, mc: &Path) -> Result<()> {
                 qa_modpack::verify_version_mods(&path, &prepared.request.pack)?;
                 continue;
             }
+            if qa_modpack::enabled() && name == ".gitkeep" {
+                qa_modpack::verify_placeholder(&path, &prepared.request.pack)?;
+                continue;
+            }
             let file = name.to_string_lossy().to_ascii_lowercase();
-            ensure!(path.is_file() && file.ends_with(".jar"));
+            ensure!(
+                path.is_file() && file.ends_with(".jar"),
+                "Unexpected mods entry {file}"
+            );
             if qa_modpack::enabled() && !file.starts_with("e4steam-") {
                 continue;
             }
@@ -876,6 +895,14 @@ fn offline_game_window() -> Result<()> {
                 )
     );
     ensure!(!clean_fml() || matches!(mode.as_str(), "forge" | "neoforge"));
+    if mode == "verify-base" {
+        let path = safe_join(&parent, Path::new("Игра QA"))?;
+        ensure!(fs::read(path.join(".runtime-qa"))? == b"lm-runtime-qa");
+        return crate::receipts::base_checks::staged(
+            &safe_join(&path, Path::new("Minecraft"))?,
+            false,
+        );
+    }
     fs::create_dir_all(&parent)?;
     let scratch = if std::env::var("LM_RUNTIME_REUSE").as_deref() == Ok("1") {
         let path = safe_join(&parent, Path::new("Игра QA"))?;

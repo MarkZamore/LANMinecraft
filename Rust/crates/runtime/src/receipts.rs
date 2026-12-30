@@ -97,11 +97,109 @@ fn verified(ctx: &Preparation<'_>, files: &Value, rel: &str) -> bool {
         && safe_join(&ctx.launcher, Path::new(rel))
             .is_ok_and(|p| matches(&p, Some(size), Some(hash)))
 }
-fn prove(ctx: &Preparation<'_>, state: &Value, id: &str) -> bool {
+// Mojang sometimes updates a version JSON without replacing the client JAR.
+// Only another installed pack's *verified* schema-6 receipt can attest to
+// that new base. The receiving pack must still prove its own loader.
+struct SharedBase {
+    profile: String,
+    client: String,
+    pins: BTreeMap<String, Value>,
+}
+impl SharedBase {
+    fn from_pack(ctx: &Preparation<'_>, donor: &Value) -> Result<Self> {
+        let game = &ctx.desc.game;
+        let profile = format!("Shared/versions/{game}/{game}.json");
+        let client = format!("Shared/versions/{game}/{game}.jar");
+        let files = &donor["files"];
+        let base = cached_profile(ctx, &safe_join(&ctx.launcher, Path::new(&profile))?, donor)?;
+        let jar = safe_join(&ctx.launcher, Path::new(&client))?;
+        let artifact = crate::game::artifact(jar, &base["downloads"]["client"])?;
+        ensure!(
+            matches!(
+                url(&artifact.source)?.host_str(),
+                Some("piston-data.mojang.com" | "launcher.mojang.com")
+            ) && verified(ctx, files, &client)
+                && artifact.valid(),
+            "Непроверенный общий клиент Minecraft"
+        );
+        let mut pins = BTreeMap::from([
+            (profile.clone(), files[&profile].clone()),
+            (client.clone(), files[&client].clone()),
+        ]);
+        let id = segment(text(&base["assetIndex"], "id")?)?;
+        let index = format!("Shared/assets/indexes/{id}.json");
+        // This may be a derived 558 index. Never inherit one from a
+        // different base nor trust a new index just because the ID matches.
+        if verified(ctx, files, &index) {
+            pins.insert(index.clone(), files[&index].clone());
+        }
+        Ok(Self {
+            profile,
+            client,
+            pins,
+        })
+    }
+
+    fn same_client(&self, files: &Value) -> bool {
+        let old = &files[&self.profile];
+        let client = &self.pins[&self.client];
+        old["sha256"]
+            .as_str()
+            .is_some_and(|s| verify_hex(s, 64).is_ok())
+            && old["sizeBytes"].as_u64().is_some_and(|n| n > 0)
+            && !same_digest(old, &self.pins[&self.profile])
+            && same_digest(&files[&self.client], client)
+            && files[&self.client]["sizeBytes"] == client["sizeBytes"]
+    }
+
+    fn bind(self, mut row: Value) -> Result<Value> {
+        if row.is_null() {
+            // A new pack can reuse the base only. No descriptor or schema
+            // here, so loaders::prepare will not accept a local child JSON.
+            return Ok(json!({"files":self.pins}));
+        }
+        let files = row["files"]
+            .as_object_mut()
+            .context("Квитанция без проверенных файлов")?;
+        files.retain(|key, _| !key.starts_with("Shared/assets/indexes/"));
+        files.extend(self.pins);
+        // The merged receipt must actually be persisted on success.
+        row["javaRuntimeId"] = Value::Null;
+        Ok(row)
+    }
+}
+
+fn same_digest(a: &Value, b: &Value) -> bool {
+    a["sha256"]
+        .as_str()
+        .zip(b["sha256"].as_str())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Check the bytes actually parsed, including on a normal cached launch.
+pub fn cached_profile(ctx: &Preparation<'_>, path: &Path, row: &Value) -> Result<Value> {
+    let game = &ctx.desc.game;
+    let pin = &row["files"][format!("Shared/versions/{game}/{game}.json")];
+    let bytes = crate::store::read(path, 8 << 20)?;
+    ensure!(
+        pin["sizeBytes"] == bytes.len()
+            && text(pin, "sha256")?.eq_ignore_ascii_case(&sha256(&bytes))
+    );
+    let base: Value =
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
+    ensure!(base["id"] == *game && base["downloads"]["client"].is_object());
+    Ok(base)
+}
+
+fn prove(ctx: &Preparation<'_>, state: &Value, id: &str, base: Option<&SharedBase>) -> bool {
     let files = &state["files"];
     let game = &ctx.desc.game;
-    if !verified(ctx, files, &format!("Shared/versions/{game}/{game}.json"))
-        || !verified(ctx, files, &format!("Shared/versions/{id}/{id}.json"))
+    let valid_base = match base {
+        Some(b) => b.same_client(files),
+        None => verified(ctx, files, &format!("Shared/versions/{game}/{game}.json")),
+    };
+    if !valid_base
+        || id != game && !verified(ctx, files, &format!("Shared/versions/{id}/{id}.json"))
     {
         return false;
     }
@@ -121,7 +219,12 @@ fn prove(ctx: &Preparation<'_>, state: &Value, id: &str) -> bool {
 fn shared_path(shared: &Path, id: &str, name: &str) -> Result<PathBuf> {
     safe_join(shared, &Path::new("versions").join(segment(id)?).join(name))
 }
-fn read_pack(ctx: &Preparation<'_>, folder: &Path, d: &Descriptor) -> Result<Value> {
+fn read_pack(
+    ctx: &Preparation<'_>,
+    folder: &Path,
+    d: &Descriptor,
+    base: Option<&SharedBase>,
+) -> Result<Value> {
     let row = json_file(
         &safe_join(folder, Path::new(".portable-runtime.json"))?,
         32 << 20,
@@ -131,14 +234,14 @@ fn read_pack(ctx: &Preparation<'_>, folder: &Path, d: &Descriptor) -> Result<Val
         row["schemaVersion"] == 6
             && row["descriptorHash"] == d.hash
             && profiles(d).iter().any(|s| s == id)
-            && prove(ctx, &row, id),
+            && prove(ctx, &row, id, base),
         "Нет проверенной квитанции сборки"
     );
     Ok(row)
 }
-pub fn read(ctx: &Preparation<'_>, source: &str) -> Result<Value> {
+fn linked(ctx: &Preparation<'_>, source: &str, base: Option<&SharedBase>) -> Result<Value> {
     let desc = &ctx.desc;
-    if let Ok(old) = read_pack(ctx, &ctx.runtime, desc)
+    if let Ok(old) = read_pack(ctx, &ctx.runtime, desc, base)
         && old["librarySourceKey"].as_str().unwrap_or_default() == source
     {
         return Ok(old);
@@ -154,7 +257,7 @@ pub fn read(ctx: &Preparation<'_>, source: &str) -> Result<Value> {
                 || row["identity"] != identity(desc)
                 || row["librarySourceKey"] != source
                 || !row["loaderFiles"].is_array()
-                || !prove(ctx, &row, &id)
+                || !prove(ctx, &row, &id, base)
             {
                 continue;
             }
@@ -163,9 +266,16 @@ pub fn read(ctx: &Preparation<'_>, source: &str) -> Result<Value> {
             return Ok(row);
         }
     }
-    if !source.is_empty() {
-        return Ok(Value::Null);
+    Ok(Value::Null)
+}
+
+pub fn read(ctx: &Preparation<'_>, source: &str) -> Result<Value> {
+    let desc = &ctx.desc;
+    let direct = linked(ctx, source, None)?;
+    if !direct.is_null() || !source.is_empty() {
+        return Ok(direct);
     }
+    let mut base = None;
     for folder in ["PackRuntimes", "Runtimes"] {
         let root = safe_join(&ctx.launcher, Path::new(folder))?;
         if !root.is_dir() {
@@ -187,20 +297,35 @@ pub fn read(ctx: &Preparation<'_>, source: &str) -> Result<Value> {
             let Ok(d) = Descriptor::read(&pack) else {
                 continue;
             };
-            if identity(&d) != identity(desc)
-                || !sources(&pack).is_ok_and(|(_, key)| key.is_empty())
-            {
+            if d.game != desc.game || !sources(&pack).is_ok_and(|(_, key)| key.is_empty()) {
                 continue;
             }
-            if let Ok(mut row) = read_pack(ctx, &dir, &d) {
+            let Ok(mut row) = read_pack(ctx, &dir, &d, None) else {
+                continue;
+            };
+            if !row["librarySourceKey"].is_null() && row["librarySourceKey"] != "" {
+                continue;
+            }
+            if identity(&d) == identity(desc) {
                 row["descriptorHash"] = json!(desc.hash);
                 row["javaRuntimeId"] = Value::Null;
                 return Ok(row);
             }
+            if base.is_none() {
+                base = SharedBase::from_pack(ctx, &row).ok();
+            }
         }
+    }
+    if let Some(base) = base {
+        let row = linked(ctx, source, Some(&base))?;
+        return base.bind(row);
     }
     Ok(Value::Null)
 }
+
+#[cfg(test)]
+#[path = "base_checks.rs"]
+pub(crate) mod base_checks;
 
 pub fn write(ctx: &Preparation<'_>, state: &Value, key: &str) -> Result<()> {
     let id = text(state, "profileId")?;

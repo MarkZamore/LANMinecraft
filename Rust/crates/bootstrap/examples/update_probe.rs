@@ -36,6 +36,8 @@ fn main() -> Result<()> {
         let mut bytes = fs::read(&exe)?;
         bytes.extend_from_slice(b"lm-test-new");
         let sha = format!("{:x}", Sha256::digest(&bytes));
+        // Use the same release floor as Store::current, even in future CI runs.
+        let next_release = env!("LAUNCHER_RELEASE").parse::<u32>()? + 1;
         let dir = root.join("Minecraft/Personal/Updates/Ready");
         ensure!(!dir.exists(), "Existing update");
         fs::create_dir_all(&dir)?;
@@ -44,8 +46,8 @@ fn main() -> Result<()> {
             dir.join("update.json"),
             serde_json::to_vec(&update::Manifest {
                 asset_name: "LANMinecraft.exe".into(),
-                release_number: 560,
-                version: "560".into(),
+                release_number: next_release,
+                version: next_release.to_string(),
                 published_at_utc: "2026-12-30T10:00:00Z".into(),
                 schema_version: 2,
                 commit_sha: second.clone(),

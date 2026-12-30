@@ -204,8 +204,12 @@ def reuse_staged(key, pin, targets, world, prior):
     owned_targets(targets)
     plain(targets[0] / ".portable-pack-sync.json")
     plain(targets[1] / ".portable-instance.json")
-    require(not any(plain(world).iterdir()), "The prior run left a world")
-    for directory in (*targets, world):
+    plain(world.parent)
+    directories = list(targets)
+    if os.path.lexists(world):
+        require(not any(plain(world).iterdir()), "The prior run left a world")
+        directories.append(world)
+    for directory in directories:
         require(log.stat().st_birthtime_ns <= directory.stat().st_birthtime_ns <= log.stat().st_mtime_ns,
                 "Earlier run does not own this directory")
 

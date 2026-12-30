@@ -1,4 +1,43 @@
 {
+  "minecraft-27": {
+    "id": "minecraft-27",
+    "name": "Adventure in Orbit",
+    "sha256": "D216EBFF035F505DC9769E45192C80BF7BC6AB8105169315FFA400B75CB9EE40",
+    "revision": "9b6054da92d312f4f08becab4e3deff3761bbf19",
+    "profile": "release",
+    "packHash": "b563b81d3956bb3c195cbd210a282d318bf2952f2c36d331330aee65ed0a908d",
+    "seconds": 165.39,
+    "heapGiB": 6,
+    "worlds": [
+      {
+        "durationMs": 79355,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "f95ca81bf7fdf27f7be49ddbc38cfb9765c97b06856080edf9755fdd67682d5a",
+        "ticks": 6,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 61730,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "ce50153832bdb154e0202a5c9bd6edae8bc61bf935d0f30a80a398d3bf0d9062",
+        "ticks": 8,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "19dcb1c643cb4e1a046396ed711bb819f7bd5877f1bba2527bf66d0ddbbaf19f",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
   "minecraft-7": {
     "id": "minecraft-7",
     "name": "Awakening Of The Titans",
@@ -26,6 +65,45 @@
     ],
     "logSHA256": "563b4c071aa66c3b2bdbb432d8910038b41e48547a869682e46db5536bc0647a",
     "profile": "debug"
+  },
+  "minecraft-4": {
+    "id": "minecraft-4",
+    "name": "Caves and Dungeons",
+    "sha256": "D216EBFF035F505DC9769E45192C80BF7BC6AB8105169315FFA400B75CB9EE40",
+    "revision": "68a6c68a87f56c33b69d397edddb674424f55480",
+    "profile": "release",
+    "packHash": "835996f220553736c1991cd532c2dacd40d2d65833dd37916fc9428669f6f7c5",
+    "seconds": 258.61,
+    "heapGiB": 6,
+    "worlds": [
+      {
+        "durationMs": 102888,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "93f85e31d827bd2b5ffbf9521c4931a2b6d73137fe55148d8089d77d82ed7b0a",
+        "ticks": 165,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 91356,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "effbe8dae1bb2854d99f236df1457ab65770ebfd333f36b6f8a5c26b2414a249",
+        "ticks": 284,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "6269d0a38ed47f49f4c6ec20f825741c05339a3be0ae4fc1a7967c584298c7c4",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
   },
   "minecraft-22": {
     "id": "minecraft-22",
@@ -64,6 +142,45 @@
       }
     ]
   },
+  "minecraft-12": {
+    "id": "minecraft-12",
+    "name": "FTB Inferno",
+    "sha256": "D216EBFF035F505DC9769E45192C80BF7BC6AB8105169315FFA400B75CB9EE40",
+    "revision": "ad94a41fe01607c3c0e98945ee0c8922e68faf5f",
+    "profile": "release",
+    "packHash": "0c5781c9f3f9329276396ace9efb48866d6c09cd668dea7b3cb2042664d54461",
+    "seconds": 389.61,
+    "heapGiB": 6,
+    "worlds": [
+      {
+        "durationMs": 203816,
+        "mode": "forge118",
+        "pass": 1,
+        "sha256": "e201e369a233739029924683970b211cd697368a708e597516fd02108ba26198",
+        "ticks": 133,
+        "world": "LanMcWorldQa118"
+      },
+      {
+        "durationMs": 165404,
+        "mode": "forge118",
+        "pass": 2,
+        "sha256": "78aecbc82ccd8cdfc8d1d5a19994200aa1c52f9c9620b287b3c8e473c9277c42",
+        "ticks": 274,
+        "world": "LanMcWorldQa118"
+      }
+    ],
+    "logSHA256": "78be1d8cdc34771dc9d5511de550a8b8c5065108133a81ec9cbc4557c0937e8c",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
   "minecraft-18": {
     "id": "minecraft-18",
     "name": "UniversIO",
@@ -91,6 +208,84 @@
       }
     ],
     "logSHA256": "2ec199e2bedc697576c9c20f9f15a88a5c5c2f49f9d9eee6344f684984f87a95",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-8": {
+    "id": "minecraft-8",
+    "name": "Better Than Wolves",
+    "sha256": "D216EBFF035F505DC9769E45192C80BF7BC6AB8105169315FFA400B75CB9EE40",
+    "revision": "c0f2a3a29170eb0d8cbebd690ace6a28c0f862a3",
+    "profile": "release",
+    "packHash": "6f8de22e64b5e95b47854c514a6b706c56967d5eced126e9e25131202295f3c8",
+    "seconds": 90.55,
+    "heapGiB": 4,
+    "worlds": [
+      {
+        "durationMs": 30838,
+        "mode": "btw",
+        "pass": 1,
+        "sha256": "bbb7bb15f9ebb6e1cc44f4edb6e2c2ea67ec9495911e90a45d45fb2124383cc9",
+        "ticks": 16,
+        "world": "LanMcWorldQa164"
+      },
+      {
+        "durationMs": 26717,
+        "mode": "btw",
+        "pass": 2,
+        "sha256": "a771244beb7f39f27ff257023e385dbdd4926abcb16b05d359eaf7340053a7fb",
+        "ticks": 32,
+        "world": "LanMcWorldQa164"
+      }
+    ],
+    "logSHA256": "cb195f8b28913c47edd4d60321b494653279e4035335a5cb799ecc4360b6cdef",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-24": {
+    "id": "minecraft-24",
+    "name": "Nuclear Tech Reborn",
+    "sha256": "6C78C286BC8C8D60626A6808AAE4955109CFCA6B056346253AB7210BEFCD8F46",
+    "revision": "8496ec85b40dbbbcdfb12e43e1c308c3d43641b9",
+    "profile": "release",
+    "packHash": "c8f4b35233ae14dee63e9575648cab5a8268837965e8f29cd83f5b131aadb682",
+    "seconds": 230.61,
+    "heapGiB": 4,
+    "worlds": [
+      {
+        "durationMs": 123241,
+        "mode": "forge112",
+        "pass": 1,
+        "sha256": "8f2f0fa0e1edcb0a89f6805043ebd13c8e0f750d6bc791cf01ecdbca06404f59",
+        "ticks": 59,
+        "world": "LanMcWorldQa112"
+      },
+      {
+        "durationMs": 98169,
+        "mode": "forge112",
+        "pass": 2,
+        "sha256": "d7172e0a66db928abc3cdedc5dccb6c6e929e7939fe9a398481fc1791035a464",
+        "ticks": 178,
+        "world": "LanMcWorldQa112"
+      }
+    ],
+    "logSHA256": "88d5a1a4d0624ca01ec3bf7453ba148bd4efd63e2ee6c471caaae7324769f62e",
     "shutdown": [
       {
         "Saving players": 1,
@@ -205,6 +400,45 @@
       }
     ],
     "logSHA256": "e0ff42d7fe04192f306dff053ed0549056c6a63a34932b33231709388440235c",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-3": {
+    "id": "minecraft-3",
+    "name": "Minecraft Java Edition",
+    "sha256": "5728DA83DF3DB3F2E97F2F9CAE033DD2EAF2CC29D4DFDB4328CAAB503306F867",
+    "revision": "a34b2c07857c6294f1fa9f8ad4d1419af727c7d1",
+    "profile": "release",
+    "packHash": "0ba868a6afcc5160de6e236b19e13fcbf33b44efe825cf55267545bbb79edc53",
+    "seconds": 68.7,
+    "heapGiB": 4,
+    "worlds": [
+      {
+        "durationMs": 30646,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "b524d3ff2fecf00de94d22f1f7c87ee1f791d5050de98ea1db67a871870f4f7c",
+        "ticks": 205,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 26412,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "c324e3734bc267f3b13cadd6c909595927cf583683b6a8a3a13c536fc97958de",
+        "ticks": 415,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "ff6e02513fb07781162655f86d0b546403c2438317312a87ac488a2cfd69829f",
     "shutdown": [
       {
         "Saving players": 1,

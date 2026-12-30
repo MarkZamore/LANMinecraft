@@ -267,7 +267,9 @@ fn prepare_one(
                 meta.pack_hash = c.pack_hash.clone()
             }
         }
-        if original.as_ref() != Some(&meta) {
+        // Legacy adds the host after exporting Player. Journal its final
+        // metadata once so an interrupted write has only two valid states.
+        if storage != PlayerStorage::Legacy && original.as_ref() != Some(&meta) {
             tx.json(&world.join(METADATA), &meta)?;
         }
     }

@@ -7,6 +7,44 @@ pub(super) fn enabled() -> bool {
     qa_matrix::enabled() || std::env::var("LM_RUNTIME_PACK").is_ok_and(|id| !id.is_empty())
 }
 
+pub(super) fn verify_placeholder(file: &Path, pack: &Path) -> Result<()> {
+    let receipt = json_file(
+        &safe_join(pack, Path::new(".portable-pack-sync.json"))?,
+        16 << 20,
+    )?;
+    let pin = &receipt["files"]["mods/.gitkeep"];
+    ensure!(
+        file.file_name().and_then(|n| n.to_str()) == Some(".gitkeep")
+            && file.is_file()
+            && pin["sizeBytes"] == 0
+            && pin["sha256"] == sha256(&[])
+            && matches(file, Some(0), Some(text(pin, "sha256")?)),
+        "Unverified file in the test instance"
+    );
+    Ok(())
+}
+
+#[test]
+fn only_an_empty_pinned_placeholder_is_accepted() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let pack = OwnedPath::directory(exe.parent().unwrap(), "placeholder")?;
+    let file = pack.0.join("mods/.gitkeep");
+    let receipt = pack.0.join(".portable-pack-sync.json");
+    lm_io::write_atomic(&file, b"")?;
+    write_json(&receipt, &serde_json::json!({"files":{}}))?;
+    ensure!(verify_placeholder(&file, &pack.0).is_err());
+    write_json(
+        &receipt,
+        &serde_json::json!({
+            "files":{"mods/.gitkeep":{"sizeBytes":0,"sha256":sha256(&[])}}
+        }),
+    )?;
+    verify_placeholder(&file, &pack.0)?;
+    fs::write(&file, b"untrusted")?;
+    ensure!(verify_placeholder(&file, &pack.0).is_err());
+    Ok(())
+}
+
 // Old Forge also scans mods/<minecraft-version>. Permit only the pinned
 // package JARs there and fail closed if a transport is nested.
 pub(super) fn verify_version_mods(dir: &Path, pack: &Path) -> Result<()> {
@@ -91,12 +129,14 @@ pub(super) fn disable_voice(instance: &Path) -> Result<()> {
     } else {
         vec![]
     };
-    let tail = b"\n\ndisabled=true\nmuted=true\n";
+    // Simple Voice Chat 2.6.22 can still initialise its local channel with
+    // muted and disabled set. Keep the single-player voice server off too.
+    let tail = b"\n\ndisabled=true\nmuted=true\nrun_local_server=false\n";
     if !body.ends_with(tail) {
         body.extend_from_slice(tail);
         lm_io::write_atomic(&prefs, &body)?;
     }
-    eprintln!("QA Simple Voice Chat disabled=true muted=true");
+    eprintln!("QA Simple Voice Chat disabled=true muted=true run_local_server=false");
     Ok(())
 }
 
@@ -109,13 +149,16 @@ fn voice_is_disabled_only_in_test_instances_with_the_mod() -> Result<()> {
     ensure!(!prefs.exists());
     lm_io::write_atomic(&game.0.join("mods/voicechat-fabric-1.21.1.jar"), b"sample")?;
     disable_voice(&game.0)?;
-    ensure!(fs::read(&prefs)?.ends_with(b"disabled=true\nmuted=true\n"));
-    fs::write(&prefs, b"other=\xff\ndisabled=false\nmuted=false")?;
+    ensure!(fs::read(&prefs)?.ends_with(b"disabled=true\nmuted=true\nrun_local_server=false\n"));
+    fs::write(
+        &prefs,
+        b"other=\xff\ndisabled=false\nmuted=false\nrun_local_server=true",
+    )?;
     disable_voice(&game.0)?;
     let once = fs::read(&prefs)?;
     disable_voice(&game.0)?;
     ensure!(once == fs::read(&prefs)? && once.starts_with(b"other=\xff"));
-    ensure!(once.ends_with(b"disabled=true\nmuted=true\n"));
+    ensure!(once.ends_with(b"disabled=true\nmuted=true\nrun_local_server=false\n"));
     Ok(())
 }
 

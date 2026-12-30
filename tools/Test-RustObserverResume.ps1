@@ -3,7 +3,9 @@
 param(
     [Parameter(Mandatory)][string]$ExecutablePath,
     [Parameter(Mandatory)][ValidatePattern('^[\da-fA-F]{64}$')][string]$Sha256,
-    [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$TaskName
+    [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$TaskName,
+    [ValidateRange(1,2147483647)][int]$QaJavaPid,
+    [ValidatePattern('^[\da-fA-F]{64}$')][string]$QaRunnerSha256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -76,12 +78,57 @@ function Assert-Elapsed([long]$Recorded, [ulong]$Start, [ulong]$Signal) {
     $max = [math]::Ceiling(([ObserverTestWindow]::Now() - $Start) / 10000)
     if ($Recorded -lt $min -or $Recorded -gt $max) { throw "$Recorded ms outside $min..$max ms" }
 }
+function Measure-QAObserver {
+    # The JVM is owned by play_matrix.py. It is only queried here, never
+    # registered in our child list, sent window messages or terminated.
+    $subject = Get-Process -Id $QaJavaPid
+    $javaRoot = Join-Path $task 'runtime\Игра QA\Minecraft\Launcher\JavaRuntimes\'
+    $runner = $subject.Parent
+    $expected = Join-Path $task 'target\x86_64-pc-windows-msvc\release\deps'
+    if (!$QaRunnerSha256 -or $subject.ProcessName -ne 'javaw' -or
+        !$subject.Path.StartsWith($javaRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        $runner.ProcessName -notmatch '^lm_runtime-[a-f0-9]{16}$' -or
+        (Split-Path -Parent $runner.Path) -ine $expected -or
+        (Get-FileHash -LiteralPath $runner.Path).Hash -ine $QaRunnerSha256 -or
+        $subject.HasExited -or $runner.HasExited) { throw 'Expected a pinned play_matrix JVM' }
+    $birth = $subject.StartTime.ToFileTimeUtc()
+    $start = [ObserverTestWindow]::Now()
+    $watch = Start-ObserverFixture $exe "--track-playtime $QaJavaPid $birth $start QA-Repo"
+    $timeout = [Diagnostics.Stopwatch]::StartNew()
+    while (!(Get-Content -LiteralPath $file -Raw | ConvertFrom-Json -AsHashtable).ContainsKey('QA-Repo')) {
+        if ($watch.HasExited -or $timeout.Elapsed.TotalSeconds -gt 8) { throw 'Missing checkpoint' }
+        Start-Sleep -Milliseconds 50
+    }
+    $initial = $watch.TotalProcessorTime.TotalMilliseconds
+    $samples = foreach ($i in 1..20) {
+        Start-Sleep -Milliseconds 500
+        $watch.Refresh()
+        if ($subject.HasExited -or $watch.HasExited) { throw 'Measurement interval interrupted' }
+        [pscustomobject]@{rss=$watch.WorkingSet64; privateBytes=$watch.PrivateMemorySize64; threads=$watch.Threads.Count}
+    }
+    $cpu = $watch.TotalProcessorTime.TotalMilliseconds - $initial
+    $signal = [ObserverTestWindow]::Now()
+    [ObserverTestWindow]::Finish($watch.Id)
+    Assert-ObserverExit $watch 0
+    $recorded = Read-ObservedDuration
+    Assert-Elapsed $recorded $start $signal
+    [ordered]@{sha256=$Sha256; runner=$QaRunnerSha256; measuredMs=$timeout.ElapsedMilliseconds;
+        recordedMs=$recorded; samples=$samples.Count; idleCpuMs=$cpu;
+        totalCpuMs=$watch.TotalProcessorTime.TotalMilliseconds;
+        peakRss=($samples | Measure-Object rss -Maximum).Maximum;
+        peakPrivate=($samples | Measure-Object privateBytes -Maximum).Maximum;
+        peakThreads=($samples | Measure-Object threads -Maximum).Maximum} | ConvertTo-Json -Compress
+}
 if (Test-Path -LiteralPath $root) { throw 'Stand already exists' }
 try {
     $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $file))
     [IO.File]::Copy($source, $exe, $false)
     if ((Get-FileHash -LiteralPath $exe).Hash -ine $Sha256) { throw 'Copy failed verification' }
     [IO.File]::WriteAllText($file,'{"Untouched":123456}')
+    if ($PSBoundParameters.ContainsKey('QaJavaPid')) {
+        Measure-QAObserver
+        return
+    }
     $game = Start-ObserverFixture "$PSHOME\pwsh.exe" '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 90'
     $command = "--track-playtime $($game.Id) $($game.StartTime.ToFileTimeUtc())"
     $t1 = [ObserverTestWindow]::Now()
