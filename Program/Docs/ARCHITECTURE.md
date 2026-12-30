@@ -33,7 +33,17 @@ pwsh -NoProfile -File ./graphify/Update-Graphify.ps1 -ReleaseArtifact -Check
 graphify query "PlayLaunchCoordinator" --graph graphify/release/graph.json --budget 800
 ```
 
-Для карты рабочей копии установите `uv tool install graphifyy==0.9.111` и выполните команды ниже. В карту входят текущее содержимое отслеживаемых файлов из `Program`, `Program.Tests`, `tools`, `.github` и новые неигнорируемые файлы из `Program` и `Program.Tests`. Каталоги обеих карт игнорируются Git.
+Для карты рабочей копии установите `uv tool install graphifyy==0.9.111`. В карту входят отслеживаемые файлы из `Program`, `Program.Tests`, `tools`, `.github` и новые неигнорируемые файлы из `Program` и `Program.Tests`. В любом каталоге исходников дополнительно учитываются `*.rs`, `Cargo.toml` и `Cargo.lock`, включая новые файлы до коммита. Релизная карта использует только файлы коммита. Данные игроков, артефакты, LocalSources, вывод Graphify и каталоги target исключены.
+
+На Windows для автоматической пересборки установите `python -m pip install watchfiles==1.3.0` и запустите из корня рабочей копии:
+
+```powershell
+Start-Process -FilePath (Get-Command python.exe).Source -ArgumentList '-B','graphify/watch_graphify.py' -WorkingDirectory (Get-Location).Path -WindowStyle Hidden
+```
+
+Наблюдатель сверяет карту при старте, после изменений файлов, коммитов и переключения веток. Через шесть секунд без правок он запускает проверку и при расхождении пересобирает локальную карту целиком. При правке во время сборки скрипт отклоняет устаревший результат. Журнал ограничен по размеру и хранится в `graphify/local/watch.log`. Остановка после текущего прохода — `python -B graphify/watch_graphify.py --stop`. Повторный запуск защищён блокировкой. После перезагрузки ПК запустите наблюдатель снова. Проверка фильтров — `python -B graphify/test_watch_graphify.py`.
+
+Команды ручной пересборки, сверки и поиска:
 
 ```powershell
 pwsh -NoProfile -File ./graphify/Update-Graphify.ps1 -WorkingTree

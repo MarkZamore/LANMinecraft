@@ -17,6 +17,9 @@
 /Program.Tests/obj/
 /tools/**/bin/
 /tools/**/obj/
+# Rust workspaces and Cargo binary sources
+**/target/
+!**/src/bin/
 __pycache__/
 *.pyc
 
@@ -71,5 +74,7 @@ server.jar
 # Track the published project map. Working-tree maps and release bundles are generated separately.
 /graphify/*
 !/graphify/Update-Graphify.ps1
+!/graphify/watch_graphify.py
+!/graphify/test_watch_graphify.py
 !/graphify/graph.json
 !/graphify/source.json

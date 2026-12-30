@@ -5,6 +5,8 @@ $ErrorActionPreference = 'Stop'
 if ($WorkingTree -and $ReleaseArtifact) { throw '-WorkingTree and -ReleaseArtifact cannot be used together.' }
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $scope = @('Program', 'Program.Tests', 'tools', '.github')
+$rustFiles = @('*.rs', 'Cargo.toml', '*/Cargo.toml', 'Cargo.lock', '*/Cargo.lock')
+$excluded = '^(?:artifacts|Minecraft|LocalSources|graphify)/|(?:^|/)(?:target|node_modules|\.venv|__pycache__|obj|TestResults)/'
 $output = if ($WorkingTree) { Join-Path $PSScriptRoot 'local' }
     elseif ($ReleaseArtifact) { Join-Path $PSScriptRoot 'release' }
     else { $PSScriptRoot }
@@ -17,10 +19,13 @@ function Invoke-Git([string[]]$GitArgs) {
 }
 
 function Read-Inventory([string]$Revision) {
-    $records = (Invoke-Git (@('ls-tree', '-rz', '--full-tree', $Revision, '--') + $scope)) -join "`n"
+    $records = (Invoke-Git @('ls-tree', '-rz', '--full-tree', $Revision)) -join "`n"
     $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $codeEntries = [Collections.Generic.List[string]]::new()
     foreach ($record in $records.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)) {
+        $relative = $record.Split("`t", 2)[1]
+        if ($relative -match $excluded -or ($relative.Split('/')[0] -cnotin $scope -and
+            $relative -cnotmatch '(?:\.rs|(?:^|/)Cargo\.(?:toml|lock))$')) { continue }
         $entry = [regex]::Match($record, '^100(?:644|755) blob [a-f0-9]+\t([^\r\n]+)$')
         if (!$entry.Success) {
             throw 'The source snapshot contains a link, submodule, or unsupported Git path.'
@@ -62,16 +67,17 @@ function Find-WorkingFile([string]$RelativePath, [Collections.Generic.HashSet[st
 }
 
 function Read-NewLauncherSources {
-    (Invoke-Git @('ls-files', '-z', '--others', '--exclude-standard', '--', 'Program', 'Program.Tests')) -join "`n"
+    $files = (Invoke-Git (@('ls-files', '-z', '--others', '--exclude-standard', '--', 'Program', 'Program.Tests') + $rustFiles)) -join "`n"
+    ($files.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries) -notmatch $excluded) -join "`0"
 }
 
 function Read-WorkingInventory([string]$Snapshot) {
     # Include new launcher/test files and exclude unrelated local tools and data.
-    $tracked = (Invoke-Git (@('ls-files', '-z', '--cached', '--') + $scope)) -join "`n"
+    $tracked = (Invoke-Git (@('ls-files', '-z', '--cached', '--') + $scope + $rustFiles)) -join "`n"
     $newSources = Read-NewLauncherSources
     $candidates = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     foreach ($path in (($tracked + [char]0 + $newSources).Split([char]0, [StringSplitOptions]::RemoveEmptyEntries))) {
-        [void]$candidates.Add($path)
+        if ($path -notmatch $excluded) { [void]$candidates.Add($path) }
     }
 
     Assert-OrdinaryPath $repo
@@ -111,11 +117,11 @@ if ($Check) {
         $head = Invoke-Git @('rev-parse', 'HEAD')
         $current = Read-Inventory $head
         if ($ReleaseArtifact) {
-            & git -C $repo diff --quiet HEAD -- @scope
+            & git -C $repo diff --quiet HEAD -- @scope @rustFiles
             $matches = $LASTEXITCODE -eq 0 -and !(Read-NewLauncherSources) -and $saved.sourceCommit -ceq $head
         }
         else {
-            & git -C $repo diff --quiet HEAD -- @scope ':(exclude)Program/Changelog.md'
+            & git -C $repo diff --quiet HEAD -- @scope @rustFiles ':(exclude)Program/Changelog.md'
             $matches = $LASTEXITCODE -eq 0
         }
     }
@@ -152,7 +158,11 @@ $revision = if ($WorkingTree -or $ReleaseArtifact) { Invoke-Git @('rev-parse', '
 $trees = [ordered]@{}
 if (!$WorkingTree) {
     $inventory = Read-Inventory $revision
-    foreach ($directory in $scope) { $trees[$directory] = Invoke-Git @('rev-parse', "${revision}:$directory") }
+    foreach ($directory in $scope) {
+        if (Invoke-Git @('ls-tree', '--name-only', $revision, '--', $directory)) {
+            $trees[$directory] = Invoke-Git @('rev-parse', "${revision}:$directory")
+        }
+    }
 }
 
 & python (Join-Path $repo 'tools/workspace_storage.py') --check | Out-Null
@@ -182,9 +192,21 @@ try {
     if ($WorkingTree) { $inventory = Read-WorkingInventory $snapshot }
     else {
         $archive = Join-Path $stage 'sources.tar'
-        Invoke-Git (@('archive', '--format=tar', "--output=$archive", $revision, '--') + $scope)
-        & tar -xf $archive -C $snapshot
-        if ($LASTEXITCODE -ne 0) { throw 'Could not unpack the Git source snapshot.' }
+        # Export only verified paths. Bound each command line for Windows.
+        $batch = [Collections.Generic.List[string]]::new()
+        $length = 0
+        $remaining = $inventory.Paths.Count
+        foreach ($file in $inventory.Paths) {
+            $batch.Add($file)
+            $length += $file.Length + 3
+            $remaining--
+            if ($length -lt 20000 -and $remaining -gt 0) { continue }
+            Invoke-Git (@('--literal-pathspecs', 'archive', '--format=tar', "--output=$archive", $revision, '--') + $batch.ToArray())
+            & tar -xf $archive -C $snapshot
+            if ($LASTEXITCODE -ne 0) { throw 'Could not unpack the Git source snapshot.' }
+            $batch.Clear()
+            $length = 0
+        }
     }
 
     $env:GRAPHIFY_OUT = $null
