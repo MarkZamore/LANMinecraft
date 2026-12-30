@@ -13,17 +13,6 @@
       "requirementsLevel": "high"
     },
     {
-      "id": "caves-and-dungeons",
-      "relativePath": "Caves and Dungeons",
-      "source": {
-        "owner": "MarkZamore",
-        "repo": "Caves-and-Dungeons",
-        "tag": "pack-latest"
-      },
-      "libraryGroup": "Приключения и кампании",
-      "requirementsLevel": "low"
-    },
-    {
       "id": "terrafirma-rebirth",
       "relativePath": "TerraFirma Rebirth",
       "source": {
@@ -32,8 +21,19 @@
         "tag": "pack-latest"
       },
       "sourcePath": "TerraFirma Rebirth 2",
-      "libraryGroup": "Хардкор и технологии",
+      "libraryGroup": "Глобальные сборки",
       "requirementsLevel": "high"
+    },
+    {
+      "id": "caves-and-dungeons",
+      "relativePath": "Caves and Dungeons",
+      "source": {
+        "owner": "MarkZamore",
+        "repo": "Caves-and-Dungeons",
+        "tag": "pack-latest"
+      },
+      "libraryGroup": "Сюжетные сборки",
+      "requirementsLevel": "low"
     },
     {
       "id": "minecraft-26-2",
