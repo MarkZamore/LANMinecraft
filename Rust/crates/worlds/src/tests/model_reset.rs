@@ -5,6 +5,21 @@ const TOKEN: &str = "Packs/Pack/launcher/player-model-reset.txt";
 const MARKER: &str = ".player-model-reset";
 const CHILD: &str = "LM_WORLD_RESET_CRASH";
 
+#[cfg(windows)]
+#[test]
+fn model_reset_pins_playerdata_independently_of_session_lock() {
+    let root = Sandbox::new();
+    let world = standard_with_manifest(&root);
+    let data = world.join("playerdata");
+    let moved = world.join("relocated");
+    let lease = crate::model_reset::lease(&root, &world).unwrap();
+    assert!(fs::rename(&data, &moved).is_err());
+    drop(lease);
+    fs::rename(&data, &moved).unwrap();
+    fs::rename(&moved, &data).unwrap();
+    assert!(player_file(&world).is_file());
+}
+
 fn foreign(root: &Path, version: &str, name: &str) -> PathBuf {
     let c = ctx(17, version);
     let path = world(root, &c, name);

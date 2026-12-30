@@ -13,8 +13,8 @@ use std::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
-    FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
 };
 
 fn ordinary(path: &Path) -> Result<()> {
@@ -70,37 +70,97 @@ pub fn safe_join(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-// Keep all directory names stable during the operation. Windows denies a rename
-// while an ancestor handle without FILE_SHARE_DELETE remains open.
+fn directory(dir: &Path, access: u32) -> io::Result<File> {
+    let handle = OpenOptions::new()
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let m = handle.metadata()?;
+    if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Небезопасный каталог {}", dir.display()),
+        ));
+    }
+    Ok(handle)
+}
+
+/// Hold an existing directory inside the portable data tree. A metadata-only
+/// handle (access 0) does not participate in Windows' rename sharing checks.
+pub fn guard_directory(dir: &Path) -> io::Result<File> {
+    directory(dir, FILE_LIST_DIRECTORY)
+}
+
+fn same_root(dir: &Path, root: &Path) -> bool {
+    if dir == root {
+        return true;
+    }
+    if !dir
+        .file_name()
+        .zip(root.file_name())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return false;
+    }
+    // Match the complete install path, not the first/last directory called
+    // Minecraft. The updater can supply the equivalent extended Win32 path.
+    fn normalized(path: &Path) -> Option<String> {
+        let text = path.to_str()?.replace('/', "\\");
+        let plain = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        if let Some(share) = plain.strip_prefix(r"UNC\") {
+            return Some(format!(r"\\{share}"));
+        }
+        Some(plain.to_owned())
+    }
+    normalized(dir)
+        .zip(normalized(root))
+        .is_some_and(|(left, right)| {
+            left.chars().count() == right.chars().count()
+                && left
+                    .chars()
+                    .zip(right.chars())
+                    .all(|(a, b)| a.to_uppercase().eq(b.to_uppercase()))
+        })
+}
+
 pub fn parents(path: &Path) -> Result<Vec<File>> {
+    static ROOT: std::sync::LazyLock<io::Result<PathBuf>> =
+        std::sync::LazyLock::new(|| std::env::current_exe().map(|p| p.with_file_name("Minecraft")));
+    parents_in(ROOT.as_ref()?, path, true)
+}
+
+/// Maintenance must not recreate directories that disappeared during a sweep.
+pub fn guard_existing_parents(root: &Path, path: &Path) -> Result<Vec<File>> {
+    parents_in(root, path, false)
+}
+
+fn parents_in(root: &Path, path: &Path, create: bool) -> Result<Vec<File>> {
     let absolute = std::path::absolute(path)?;
     let parent = absolute.parent().context("Не задан каталог файла")?;
     let mut result = Vec::new();
+    let mut protected = false;
     for dir in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
         if dir.parent().is_none() {
             continue;
         }
-        if !dir.try_exists()? {
+        protected = protected || same_root(dir, root);
+        if create && !dir.try_exists()? {
             match fs::create_dir(dir) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(e) => return Err(e.into()),
             }
         }
-        let handle = OpenOptions::new()
-            .access_mode(0)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(dir)
-            .with_context(|| format!("Защита каталога {}", dir.display()))?;
-        let m = handle.metadata()?;
-        ensure!(
-            m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            "Небезопасный каталог {}",
-            dir.display()
-        );
+        let handle = if protected {
+            guard_directory(dir)
+        } else {
+            directory(dir, 0)
+        }
+        .with_context(|| format!("Защита каталога {}", dir.display()))?;
         result.push(handle);
     }
+    ensure!(create || protected, "Файл вне защищаемой папки");
     ordinary(&absolute)?;
     Ok(result)
 }
@@ -269,6 +329,55 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compare_portable_roots_as_complete_paths() {
+        for (a, b) in [
+            (r"C:\Игра\Minecraft", r"\\?\c:\ИГРА\minecraft"),
+            (r"\\share\dir\Minecraft", r"\\?\UNC\Share\Dir\MINECRAFT"),
+        ] {
+            assert!(same_root(Path::new(a), Path::new(b)));
+        }
+        assert!(!same_root(
+            Path::new(r"D:\Minecraft"),
+            Path::new(r"D:\Minecraft\Minecraft")
+        ));
+    }
+
+    #[test]
+    fn pin_only_the_portable_tree_and_release_after_use() -> Result<()> {
+        let base = std::env::current_exe()?
+            .parent()
+            .unwrap()
+            .join(format!("io-tree-{}", std::process::id()));
+        let outer = base.join("Minecraft");
+        let install = outer.join("Игра");
+        let mc = install.join("MiNeCrAfT");
+        let inner = mc.join("Minecraft");
+        let file = inner.join("new.bin");
+        fs::create_dir_all(&install)?;
+        // This ancestor cannot be listed by another handle. A metadata-only
+        // open is still permitted. No ACLs are modified.
+        let external = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&outer)?;
+        assert!(guard_directory(&outer).is_err());
+        let root = install.join("Minecraft");
+        let leases = parents_in(&root, &file, true)?;
+        let moved = install.join("moved");
+        assert!(fs::rename(&inner, &moved).is_err());
+        assert!(fs::rename(&mc, &moved).is_err());
+        drop(leases);
+        fs::rename(&mc, &moved)?;
+        fs::remove_dir(moved.join("Minecraft"))?;
+        fs::remove_dir(moved)?;
+        drop(external);
+        fs::remove_dir(install)?;
+        fs::remove_dir(outer)?;
+        fs::remove_dir(base)?;
+        Ok(())
+    }
     #[test]
     fn publish_beyond_max_path() -> Result<()> {
         let dir = std::env::current_exe()?

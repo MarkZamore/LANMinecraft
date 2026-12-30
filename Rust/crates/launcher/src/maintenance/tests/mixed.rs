@@ -230,7 +230,7 @@ fn verify_custom_skin(s: &Stand) {
 fn mixed_layout_preserves_files_and_recovery_state() {
     let root = qa_root();
     let cross = std::env::var_os("LM_SWEEP_558").is_some();
-    let _parents = cross.then(|| parents(&root).unwrap());
+    let _parents = cross.then(|| parents(root.parent().unwrap(), &root).unwrap());
     for legacy_first in [false, true] {
         if legacy_first && !cross {
             break;

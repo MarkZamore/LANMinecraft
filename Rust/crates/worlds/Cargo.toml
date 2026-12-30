@@ -16,4 +16,5 @@ zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 junction = "1"
+lm-io = { path = "../io" }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Globalization"] }

@@ -862,6 +862,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "junction",
+ "lm-io",
  "lm-steam",
  "serde",
  "serde_json",

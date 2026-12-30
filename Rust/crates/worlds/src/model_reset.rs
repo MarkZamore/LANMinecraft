@@ -56,8 +56,6 @@ pub(super) fn lease(root: &Path, world: &Path) -> io::Result<Vec<File>> {
     let mut handles = Vec::new();
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::*;
         for dir in world
             .ancestors()
             .take_while(|p| p.starts_with(root))
@@ -70,16 +68,7 @@ pub(super) fn lease(root: &Path, world: &Path) -> io::Result<Vec<File>> {
             if checked(&dir)?.is_none() && dir == world.join("playerdata") {
                 continue;
             }
-            let f = OpenOptions::new()
-                .access_mode(0)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-                .open(dir)?;
-            let m = f.metadata()?;
-            if !m.is_dir() || is_link(&m) {
-                return Err(invalid("Обнаружена ссылка вместо папки мира"));
-            }
-            handles.push(f);
+            handles.push(lm_io::guard_directory(&dir)?);
         }
     }
     let path = checked_join(world, "session.lock")?;

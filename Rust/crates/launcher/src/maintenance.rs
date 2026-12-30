@@ -3,7 +3,7 @@
 //! recognizable directory name in Packs or an untrusted path in a receipt.
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
-use lm_io::{safe_join, write_atomic};
+use lm_io::{guard_directory as guard, guard_existing_parents as parents, safe_join, write_atomic};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -20,8 +20,8 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
-    MoveFileExW, SetFileInformationByHandle,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FileDispositionInfo, MoveFileExW,
+    SetFileInformationByHandle,
 };
 
 const SCHEMA: &str = "Launcher/.storage-layout.json";
@@ -56,32 +56,6 @@ fn protect(name: &str) -> bool {
 fn regular(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
-fn guard(dir: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .access_mode(0)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(TEMP_FLAGS)
-        .open(dir)?;
-    let meta = file.metadata()?;
-    ensure!(
-        regular(&meta) && meta.is_dir(),
-        "Перенаправленный или недоступный каталог"
-    );
-    Ok(file)
-}
-fn parents(path: &Path) -> Result<Vec<File>> {
-    let absolute = std::path::absolute(path)?;
-    absolute
-        .parent()
-        .context("Отсутствует каталог")?
-        .ancestors()
-        .filter(|d| d.parent().is_some())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(guard)
-        .collect()
-}
 fn named_lock(path: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
@@ -109,12 +83,12 @@ fn fresh() -> String {
     let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("{:08x}{instant:016x}{sequence:08x}", std::process::id())
 }
-fn rename_new(from: &Path, to: &Path) -> Result<()> {
+fn rename_new(mc: &Path, from: &Path, to: &Path) -> Result<()> {
     ensure!(
         from.parent() == to.parent(),
         "Переезд между разными каталогами запрещён"
     );
-    let _guard = parents(from)?;
+    let _guard = parents(mc, from)?;
     ensure!(
         regular(&fs::symlink_metadata(from)?) && !to.try_exists()?,
         "Путь изменился"
@@ -168,7 +142,7 @@ fn remove(mc: &Path, file: &Path, meta: &fs::Metadata) -> Result<()> {
             .all(|c| c.as_os_str().to_str().is_some_and(|s| !protect(s))),
         "Защищённый путь"
     );
-    let _guards = parents(file)?;
+    let _guards = parents(mc, file)?;
     let owned = exclusive(&safe_join(mc, rel)?, meta.is_dir())?;
     ensure!(
         stamp(&owned.metadata()?) == stamp(meta),
@@ -202,14 +176,14 @@ fn current(mc: &Path) -> Result<bool> {
 }
 fn mark_current(mc: &Path) -> Result<()> {
     let dest = under(mc, SCHEMA)?;
-    let _guard = parents(&dest)?;
+    let _guard = parents(mc, &dest)?;
     let tmp = dest.with_file_name(format!("..storage-layout.json.{}.tmp", fresh()));
     let mut f = File::create_new(&tmp)?;
     let result = (|| {
         f.write_all(br#"{"schemaVersion":1}"#)?;
         f.sync_all()?;
         drop(f);
-        rename_new(&tmp, &dest)
+        rename_new(mc, &tmp, &dest)
     })();
     if result.is_err()
         && let Ok(m) = fs::symlink_metadata(&tmp)
@@ -263,7 +237,7 @@ fn check_layout_tree(root: &Path, launcher: bool) -> Result<()> {
 fn adopt(mc: &Path, old: &str, new: &str, launcher: bool) -> Result<()> {
     let from = under(mc, &format!("Launcher/{old}"))?;
     let to = under(mc, &format!("Launcher/{new}"))?;
-    let _guard = parents(&from)?;
+    let _guard = parents(mc, &from)?;
     if to.try_exists()? {
         guard(&to)?;
     }
@@ -284,7 +258,7 @@ fn adopt(mc: &Path, old: &str, new: &str, launcher: bool) -> Result<()> {
     if to.try_exists()? {
         remove(mc, &to, &fs::symlink_metadata(&to)?)?;
     }
-    rename_new(&from, &to)
+    rename_new(mc, &from, &to)
 }
 fn idle(mc: &Path) -> Result<()> {
     let sessions = under(mc, "Personal/ClientSessions")?;
@@ -348,7 +322,7 @@ fn rotate(mc: &Path) -> Result<()> {
     if target.try_exists()? {
         target = log.with_file_name(format!("{name}-{}.log", fresh()));
     }
-    rename_new(&log, &target)
+    rename_new(mc, &log, &target)
 }
 
 pub fn prestart(mc: &Path) -> Result<()> {
@@ -435,7 +409,7 @@ impl Sweep<'_> {
         if !logs.try_exists()? {
             return Ok(());
         }
-        let _guards = parents(&logs.join("debug.log"))?;
+        let _guards = parents(self.mc, &logs.join("debug.log"))?;
         let mut list = self
             .entries(logs)?
             .into_iter()
@@ -650,7 +624,7 @@ impl Sweep<'_> {
             self.check()?;
             ensure!(inventory.len() < 65536 && p.strip_prefix(base)?.components().count() <= 96);
             ensure!(label(&p).is_some_and(|name| !protect(name)));
-            let _guard = parents(&p)?;
+            let _guard = parents(self.mc, &p)?;
             let m = fs::symlink_metadata(&p)?;
             ensure!(regular(&m), "Перенаправленный элемент");
             if m.is_dir() {
@@ -982,6 +956,24 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn maintenance_guards_do_not_recreate_or_pin_after_release() -> Result<()> {
+        let s = Stand::new();
+        let path = s.mc.join("Personal/Logs/logs.log");
+        assert!(parents(&s.mc, &path).is_err());
+        assert!(!s.mc.join("Personal").exists());
+        s.put("Personal/Logs/logs.log", b"saved");
+        let folder = path.parent().unwrap();
+        let moved = s.mc.join("Personal/relocated");
+        let leases = parents(&s.mc, &path)?;
+        assert!(fs::rename(folder, &moved).is_err());
+        assert_eq!(fs::read(&path)?, b"saved");
+        drop(leases);
+        fs::rename(folder, &moved)?;
+        assert_eq!(fs::read(moved.join("logs.log"))?, b"saved");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn play_priority_protects_the_shared_runtime_during_handoff() -> Result<()> {
         let s = Stand::new();
