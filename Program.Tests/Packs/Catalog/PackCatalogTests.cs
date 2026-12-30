@@ -258,7 +258,7 @@ public sealed class PackCatalogTests : IDisposable
         var service = new PackCatalogService(_paths, _logger, host.Client);
         await service.RefreshOnceAsync();
         Assert.Null(service.Find("My Custom Pack"));
-        Assert.Equal(5, service.Packs.Count);
+        AssertOfflineCards(service.Packs);
         var sync = new PortablePackSyncService(_paths, _logger, host.Client) { Catalog = service };
         Assert.Equal(host.Source, sync.TryResolveSource("My Custom Pack"));
         Assert.Contains("revision", service.SessionManifest(host.Source), StringComparison.Ordinal);
@@ -272,7 +272,7 @@ public sealed class PackCatalogTests : IDisposable
         await service.RefreshOnceAsync(new CancellationToken(true));
         var count = host.Requests.Count;
         Assert.True(service.IsReady);
-        Assert.Equal(5, service.Packs.Count);
+        AssertOfflineCards(service.Packs);
         await service.RefreshOnceAsync();
         Assert.Equal(count, host.Requests.Count);
     }
@@ -316,11 +316,33 @@ public sealed class PackCatalogTests : IDisposable
         using var host = new CatalogHost { InvalidIndex = true };
         var service = new PackCatalogService(_paths, _logger, host.Client);
         await service.RefreshOnceAsync();
-        Assert.Equal(5, service.Packs.Count);
-        Assert.Equal(2, service.Packs.Count(pack => pack.VersionLabel.Contains(" Forge (", StringComparison.Ordinal)));
-        Assert.Equal(3, service.Packs.Count(pack => pack.VersionLabel.Contains(" NeoForge (", StringComparison.Ordinal)));
+        AssertOfflineCards(service.Packs);
         Assert.DoesNotContain(service.Sources, p => p.RelativePath.Contains("..", StringComparison.Ordinal));
         Assert.False(PackCatalogService.ValidFolder("../escape"));
+    }
+
+    private static void AssertOfflineCards(IEnumerable<CatalogPack> cards)
+    {
+        var expected = PackCatalogService.SeedSources().ToArray();
+        Assert.NotEmpty(expected);
+        var actual = cards.ToDictionary(card => card.Entry.StorageId);
+        Assert.Equal(expected.Length, actual.Count);
+        foreach (var source in expected)
+        {
+            var card = actual[source.StorageId];
+            Assert.Equal(source.RelativePath, card.Entry.RelativePath);
+            using var archive = OfflineCatalogSeed.Open(source.StorageId);
+            Assert.NotNull(archive);
+            using var zip = new ZipArchive(archive, ZipArchiveMode.Read);
+            using var stream = zip.GetEntry("library.json")!.Open();
+            using var data = JsonDocument.Parse(stream);
+            var loader = data.RootElement.GetProperty("loader").GetString();
+            if (loader?.ToLowerInvariant() is "forge" or "neoforge")
+            {
+                var name = loader.Equals("forge", StringComparison.OrdinalIgnoreCase) ? "Forge" : "NeoForge";
+                Assert.Contains($" {name} (", card.VersionLabel, StringComparison.Ordinal);
+            }
+        }
     }
 
     private static void AssertMatchingCardContour(CornerRadius radius, double dpi)
@@ -404,7 +426,7 @@ public sealed class PackCatalogTests : IDisposable
             Assert.Equal(new Thickness(0, 0, -20, 0), view.Margin);
             AssertLibraryScrollGutter(list);
             var cards = CardRows();
-            Assert.Equal(5, cards.Length);
+            AssertOfflineCards(cards.Select(row => (CatalogPack)row.Content));
             Assert.All(cards, card =>
             {
                 Assert.Equal(240, card.ActualWidth, 3);
