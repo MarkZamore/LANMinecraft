@@ -35,20 +35,19 @@ graphify query "PlayLaunchCoordinator" --graph graphify/release/graph.json --bud
 
 Для карты рабочей копии установите `uv tool install graphifyy==0.9.111`. В карту входят отслеживаемые файлы из `Program`, `Program.Tests`, `tools`, `.github` и новые неигнорируемые файлы из `Program` и `Program.Tests`. В любом каталоге исходников дополнительно учитываются `*.rs`, `Cargo.toml` и `Cargo.lock`, включая новые файлы до коммита. Релизная карта использует только файлы коммита. Данные игроков, артефакты, LocalSources, вывод Graphify и каталоги target исключены.
 
-На Windows для автоматической пересборки установите `python -m pip install watchfiles==1.3.0` и запустите из корня рабочей копии:
+Для каждого поиска по рабочей копии выполняйте из корня проекта команду
 
 ```powershell
-Start-Process -FilePath (Get-Command python.exe).Source -ArgumentList '-B','graphify/watch_graphify.py' -WorkingDirectory (Get-Location).Path -WindowStyle Hidden
+pwsh -NoProfile -File ./graphify/Query-Graphify.ps1 "PlayLaunchCoordinator" -Budget 800
 ```
 
-Наблюдатель сверяет карту при старте, после изменений файлов, коммитов и переключения веток. Через шесть секунд без правок он запускает проверку и при расхождении пересобирает локальную карту целиком. При правке во время сборки скрипт отклоняет устаревший результат. Журнал ограничен по размеру и хранится в `graphify/local/watch.log`. Остановка после текущего прохода — `python -B graphify/watch_graphify.py --stop`. Повторный запуск защищён блокировкой. После перезагрузки ПК запустите наблюдатель снова. Проверка фильтров — `python -B graphify/test_watch_graphify.py`.
+Перед запросом скрипт сверяет исходники и контрольную сумму карты. Если карта отсутствует, повреждена или устарела, скрипт пересобирает её и повторяет проверку. При ошибке запрос не выполняется. Одновременные запросы из одной рабочей копии выполняются по очереди. Между запросами фоновых процессов нет.
 
-Команды ручной пересборки, сверки и поиска:
+Для ручной пересборки используйте первую команду, для проверки без изменений — вторую.
 
 ```powershell
 pwsh -NoProfile -File ./graphify/Update-Graphify.ps1 -WorkingTree
 pwsh -NoProfile -File ./graphify/Update-Graphify.ps1 -WorkingTree -Check
-graphify query "PlayLaunchCoordinator" --graph graphify/local/graph.json --budget 800
 ```
 
 Команда без дополнительных параметров пересобирает отслеживаемый снимок `graphify/graph.json` из `origin/main`. Во всех режимах перепроверяйте найденные вызовы по коду. Если проверка карты не прошла, используйте `rg` по исходникам.

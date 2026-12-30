@@ -74,7 +74,6 @@ server.jar
 # Track the published project map. Working-tree maps and release bundles are generated separately.
 /graphify/*
 !/graphify/Update-Graphify.ps1
-!/graphify/watch_graphify.py
-!/graphify/test_watch_graphify.py
+!/graphify/Query-Graphify.ps1
 !/graphify/graph.json
 !/graphify/source.json
