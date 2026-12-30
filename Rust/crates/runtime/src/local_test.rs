@@ -5,8 +5,12 @@ use serde_json::Value;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
+#[path = "qa_agent.rs"]
+mod qa_agent;
 #[path = "qa_exit.rs"]
 mod qa_exit;
+#[path = "qa_matrix.rs"]
+mod qa_matrix;
 #[path = "qa_modpack.rs"]
 mod qa_modpack;
 #[path = "qa_world.rs"]
@@ -21,6 +25,7 @@ fn historic_forge(mode: &str) -> Option<(&'static str, &'static str, u32)> {
         "forge12" => Some(("1.12.2", "14.23.5.2859", 8)),
         "forge16" => Some(("1.16.5", "36.2.34", 8)),
         "forge18" => Some(("1.18.2", "40.2.34", 17)),
+        "forge19" => Some(("1.19.2", "43.2.10", 17)),
         _ => None,
     }
 }
@@ -28,6 +33,7 @@ fn historic_forge(mode: &str) -> Option<(&'static str, &'static str, u32)> {
 fn seed(source: &Path, root: &Path, mode: &str) -> Result<()> {
     let launcher = root.join("Launcher");
     let pack = root.join(format!("Packs/Проверка {mode}"));
+    let mode = if mode == "hide" { "fabric" } else { mode };
     if let Some((game, loader, major)) = historic_forge(mode) {
         return write_json(
             &pack.join("portable-pack.json"),
@@ -228,9 +234,23 @@ async fn close_game(game: &mut RunningGame, mc: &Path) -> Result<()> {
     let started = Instant::now();
     let mut appeared = None;
     let profile = std::env::var("LM_RUNTIME_PROFILE").unwrap_or_default();
+    let entry_timeout = if qa_matrix::enabled()
+        && (std::env::var("LM_RUNTIME_ATM9").as_deref() == Ok("1")
+            || matches!(
+                std::env::var("LM_RUNTIME_MATRIX_HEAP").as_deref(),
+                Ok("6" | "8")
+            )) {
+        600
+    } else if qa_modpack::enabled() {
+        300
+    } else {
+        180
+    };
     // Historical Forge brings up the GLFW window early, while worker threads
     // still modify the resources. Avoid requesting shutdown during bootstrap.
-    let visible_for = if historic_forge(&profile).is_some() {
+    let visible_for = if profile == "forge19" {
+        55
+    } else if historic_forge(&profile).is_some() {
         35
     } else {
         10
@@ -242,6 +262,13 @@ async fn close_game(game: &mut RunningGame, mc: &Path) -> Result<()> {
     game.mark_playtime_ready("local-runtime-test")?;
     ensure!(live_sessions(mc)?.iter().any(|s| s.process_id == game.id()
         && s.playtime_repository.as_deref() == Some("local-runtime-test")));
+    if qa_agent::enabled() {
+        // The isolated fixture exits the JVM itself after returning to the title.
+        let status = tokio::time::timeout(Duration::from_secs(720), game.child.wait()).await??;
+        ensure!(status.success(), "Exit {status}");
+        eprintln!("Agent client exited normally after {:?}", started.elapsed());
+        return Ok(());
+    }
     loop {
         if let Some(exit) = game.child.try_wait()? {
             bail!("Early JVM exit {exit}")
@@ -263,6 +290,11 @@ async fn close_game(game: &mut RunningGame, mc: &Path) -> Result<()> {
                         return line.contains("ExamplePlayer joined the game")
                             || (line.contains("ExamplePlayer")
                                 && line.contains("logged in with entity id"));
+                    }
+                    if profile == "forge19" {
+                        return line.contains("Render thread")
+                            && (line.contains("Sound engine started")
+                                || line.contains("minecraft:textures/atlas/paintings.png"));
                     }
                     line.contains("[Render thread/INFO]")
                         && if qa_modpack::enabled() {
@@ -328,6 +360,34 @@ async fn close_game(game: &mut RunningGame, mc: &Path) -> Result<()> {
                                 }
                             } else {
                                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                                // The pinned UniversIO distribution asks for confirmation
+                                // via QuitConfirmScreen. Direct messages go only to the
+                                // already-owned synthetic client, never the foreground app.
+                                if name == "GLFW30"
+                                    && std::env::var("LM_RUNTIME_PACK").as_deref()
+                                        == Ok("universio")
+                                {
+                                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                                        GetWindowTextW, WM_KEYDOWN, WM_KEYUP,
+                                    };
+                                    std::thread::sleep(Duration::from_secs(2));
+                                    for (key, scan) in [(9, 15), (13, 28)] {
+                                        // Tab, Enter
+                                        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 128)
+                                            .clamp(0, 128)
+                                            as usize;
+                                        if String::from_utf16_lossy(&buf[..n]) != "Проверка forge19"
+                                            || GetWindowThreadProcessId(hwnd, &mut actual) == 0
+                                            || actual != expected as u32
+                                        {
+                                            break;
+                                        }
+                                        let flags = 1 + (scan << 16);
+                                        PostMessageW(hwnd, WM_KEYDOWN, key, flags);
+                                        PostMessageW(hwnd, WM_KEYUP, key, flags | 0xc000_0000);
+                                        std::thread::sleep(Duration::from_millis(350));
+                                    }
+                                }
                             }
                         }
                     }
@@ -346,7 +406,13 @@ async fn close_game(game: &mut RunningGame, mc: &Path) -> Result<()> {
                 }
             })
             .await?;
-            let deadline = if qa_world::enabled() { 60 } else { 20 };
+            let deadline = if qa_modpack::enabled() {
+                120
+            } else if qa_world::enabled() {
+                60
+            } else {
+                20
+            };
             let status =
                 tokio::time::timeout(Duration::from_secs(deadline), game.child.wait()).await??;
             ensure!(status.success(), "Exit {status}");
@@ -354,11 +420,95 @@ async fn close_game(game: &mut RunningGame, mc: &Path) -> Result<()> {
             return Ok(());
         }
         ensure!(
-            started.elapsed() < Duration::from_secs(180),
+            started.elapsed() < Duration::from_secs(entry_timeout),
             "No visible game window"
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+}
+
+/// Compare LWJGL 2's native OpenAL loader with two spellings of the same
+/// verified DLL directory. No game, Steam or audio playback is involved.
+fn probe_openal(prepared: &PreparedGame) -> Result<()> {
+    ensure!(prepared.java_major == 8);
+    let instance = &prepared.request.instance;
+    let dir = OwnedPath::directory(instance, "audio-probe")?;
+    let home = dir.0.join("Home");
+    let temp = dir.0.join("Temp");
+    let command = |name: &str| -> Result<std::process::Command> {
+        let java = safe_join(prepared.javaw.parent().unwrap(), Path::new(name))?;
+        let mut cmd = std::process::Command::new(java);
+        crate::java::configure(&mut cmd, &temp, &home)?;
+        cmd.current_dir(instance);
+        Ok(cmd)
+    };
+    let libs = prepared.request.minecraft.join("Launcher/Shared/libraries");
+    let jar = safe_join(
+        &libs,
+        Path::new("org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar"),
+    )?;
+    let file = dir.0.join("AudioProbe.java");
+    fs::write(
+        &file,
+        r#"public class AudioProbe {
+        public static void main(String[] args) throws Exception {
+            org.lwjgl.openal.AL.create();
+            if (!org.lwjgl.openal.AL.isCreated()) throw new IllegalStateException();
+            org.lwjgl.openal.AL.destroy();
+        }
+    }"#,
+    )?;
+    let compile = command("javac.exe")?
+        .arg(format!("-J-Duser.home={}", home.display()))
+        .arg(format!("-J-Djava.io.tmpdir={}", temp.display()))
+        .args(["-J-XX:-UsePerfData", "-proc:none", "-cp"])
+        .arg(&jar)
+        .arg(&file)
+        .output()?;
+    ensure!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let natives = safe_join(
+        &prepared.request.minecraft,
+        Path::new("Launcher/Shared/versions/1.12.2-forge-14.23.5.2859/natives"),
+    )?;
+    let actual: Vec<_> = prepared
+        .command
+        .get_args()
+        .filter_map(|arg| arg.to_str()?.strip_prefix("-Djava.library.path="))
+        .collect();
+    ensure!(actual.len() == 1 && actual[0].is_ascii());
+    let aliases: Vec<_> = std::env::split_paths(actual[0]).collect();
+    ensure!(aliases.len() == 1 && aliases[0].is_relative());
+    ensure!(fs::canonicalize(&natives)? == fs::canonicalize(instance.join(&aliases[0]))?);
+    for (label, path) in [
+        ("default", natives.display().to_string()),
+        ("absolute", natives.display().to_string()),
+        ("relative", actual[0].to_owned()),
+    ] {
+        let mut java = command("java.exe")?;
+        if label != "default" {
+            java.arg("-Dfile.encoding=UTF-8");
+        }
+        let outcome = java
+            .arg("-XX:-UsePerfData")
+            .arg(format!("-Duser.home={}", home.display()))
+            .arg(format!("-Djava.io.tmpdir={}", temp.display()))
+            .arg(format!("-Djava.library.path={path}"))
+            .arg("-cp")
+            .arg(std::env::join_paths([&jar, &dir.0])?)
+            .arg("AudioProbe")
+            .output()?;
+        eprintln!(
+            "OpenAL {label} {} {}",
+            outcome.status,
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        ensure!(label != "relative" || outcome.status.success());
+    }
+    Ok(())
 }
 
 /// Exercise the real JVM and our child handle without starting Minecraft or
@@ -422,8 +572,17 @@ class Probe {
 }
 
 async fn check(source: &Path, mc: &Path, mode: &str) -> Result<()> {
-    seed(source, mc, mode)?;
-    let name = format!("Проверка {mode}");
+    if mode == "verify" || mode == "repair-vanilla" {
+        ensure!(std::env::var("LM_RUNTIME_REUSE").as_deref() == Ok("1"));
+        return verify_installed(mc, mode == "repair-vanilla").await;
+    }
+    let name = if qa_matrix::enabled() {
+        ensure!(mode == "matrix" && qa_world::enabled());
+        qa_matrix::name()?
+    } else {
+        seed(source, mc, mode)?;
+        format!("Проверка {mode}")
+    };
     let _saves = if qa_modpack::enabled() {
         Some(qa_modpack::SavesLink::new(mc, &name)?)
     } else {
@@ -434,7 +593,7 @@ async fn check(source: &Path, mc: &Path, mode: &str) -> Result<()> {
     } else {
         None
     };
-    let instance = mc.join(format!("Personal/Instances/Проверка {mode}"));
+    let instance = mc.join("Personal/Instances").join(&name);
     ensure!(pack.as_ref().is_none_or(|p| p.instance_dir == instance));
     fs::create_dir_all(&instance)?;
     let options = safe_join(&instance, Path::new("options.txt"))?;
@@ -452,15 +611,24 @@ async fn check(source: &Path, mc: &Path, mode: &str) -> Result<()> {
     }
     text.push_str("guiScale:1\nmusic:0.0\nsound:0.0\nsoundCategory_master:0.0\n");
     fs::write(options, text)?;
+    let heap = if qa_matrix::enabled() {
+        let gb = std::env::var("LM_RUNTIME_MATRIX_HEAP").map_or(Ok(4), |s| s.parse::<u32>())?;
+        ensure!(matches!(gb, 4 | 6 | 8), "Unexpected QA heap size");
+        gb
+    } else if pack.is_some() {
+        4
+    } else {
+        2
+    };
     let request = || {
         let mut r = LaunchRequest::new(
             mc,
-            mc.join(format!("Packs/Проверка {mode}")),
+            mc.join("Packs").join(&name),
             &instance,
             "ExamplePlayer",
             "12345678-1234-4234-8234-123456789012",
             0,
-            if pack.is_some() { 4 } else { 2 },
+            heap,
         );
         r.offline = historic_forge(mode).is_none()
             && !clean_fml()
@@ -477,7 +645,8 @@ async fn check(source: &Path, mc: &Path, mode: &str) -> Result<()> {
     let before = Instant::now();
     let prepared = prepare(request(), |p| {
         if p.label == "Проверка адаптера"
-            || (clean_fml() || historic_forge(mode).is_some()) && p.done == 0
+            || (clean_fml() || qa_matrix::enabled() || historic_forge(mode).is_some())
+                && p.done == 0
         {
             eprintln!("{} {}/{}", p.label, p.done, p.total);
         }
@@ -485,7 +654,13 @@ async fn check(source: &Path, mc: &Path, mode: &str) -> Result<()> {
     .await?;
     eprintln!("Java {} {}", prepared.java_major, prepared.profile_id);
     eprintln!("Initial prepare {:?}", before.elapsed());
-    if clean_fml() || historic_forge(mode).is_some() {
+    if clean_fml()
+        || historic_forge(mode).is_some()
+        || qa_matrix::enabled()
+            && pack
+                .as_ref()
+                .is_some_and(|p| matches!(p.descriptor.loader.kind.as_str(), "neoforge" | "forge"))
+    {
         let shared = mc.join("Launcher/Shared");
         ensure!(!shared.join("launcher_profiles.json").exists());
         let dir = shared.join("versions").join(&prepared.profile_id);
@@ -501,29 +676,32 @@ async fn check(source: &Path, mc: &Path, mode: &str) -> Result<()> {
         );
     }
     drop(prepared);
+    if qa_agent::enabled() {
+        return qa_agent::play(mc, &instance, request).await;
+    }
+    let game_request = || -> Result<LaunchRequest> {
+        let mut req = request();
+        if let Some(pack) = &pack
+            && pack.reserve_memory_mb() != 0
+        {
+            qa_matrix::configure_ai(&mut req, pack)?;
+        }
+        Ok(req)
+    };
     let before = Instant::now();
-    let mut next = request();
+    let mut next = game_request()?;
     next.offline = true;
     let mut prepared = prepare(next, |_| {}).await?;
     eprintln!("Repeat prepare {:?}", before.elapsed());
     if let Ok(kind) = std::env::var("LM_RUNTIME_CHILD_PROBE") {
+        if kind == "openal" {
+            ensure!(mode == "forge12");
+            return probe_openal(&prepared);
+        }
         ensure!(mode == "legacyfabric");
         probe_child(prepared, &kind).await?;
         ensure!(live_sessions(mc)?.is_empty());
         return Ok(());
-    }
-    let mods = instance.join("mods");
-    // Deliberately exclude the Steam transport from this UI-only smoke test.
-    if mods.exists() {
-        for entry in fs::read_dir(&mods)? {
-            let name = entry?.file_name();
-            if pack.is_some() && !name.to_string_lossy().starts_with("e4steam-") {
-                ensure!(name.to_string_lossy().ends_with(".jar"));
-                continue;
-            }
-            ensure!(name.to_string_lossy().starts_with("e4steam-"));
-            fs::remove_file(safe_join(&mods, Path::new(&name))?)?;
-        }
     }
     if mode == "legacyfabric" && std::env::var("LM_RUNTIME_SKIP_OVERLAY").as_deref() == Ok("1") {
         use std::os::windows::process::CommandExt;
@@ -546,13 +724,106 @@ async fn check(source: &Path, mc: &Path, mode: &str) -> Result<()> {
         eprintln!("Differential control without the overlay agent");
     }
     if qa_world::enabled() {
-        return qa_world::play(mc, &instance, prepared, request).await;
+        return qa_world::play(mc, &instance, prepared, game_request).await;
     }
     launch(prepared, mc).await
 }
 
+/// Recheck staged profiles only. The repair case targets the synthetic
+/// Vanilla fixture after reseeding a different profile from a 558 receipt.
+async fn verify_installed(mc: &Path, repair_vanilla: bool) -> Result<()> {
+    let mut checked = 0;
+    let mut errors = Vec::new();
+    for entry in fs::read_dir(safe_join(mc, Path::new("Packs"))?)? {
+        let name = entry?.file_name();
+        let label = name.to_str().context("Unknown pack path")?;
+        let pack = safe_join(mc, &Path::new("Packs").join(&name))?;
+        let instance = safe_join(mc, &Path::new("Personal/Instances").join(&name))?;
+        if !pack.is_dir() || !instance.is_dir() || repair_vanilla && label != "Проверка vanilla"
+        {
+            continue;
+        }
+        let desc = crate::Descriptor::read(&pack)?;
+        let request = || {
+            LaunchRequest::new(
+                mc,
+                &pack,
+                &instance,
+                "ExamplePlayer",
+                "12345678-1234-4234-8234-123456789012",
+                0,
+                4,
+            )
+        };
+        if repair_vanilla {
+            ensure!(desc.loader == "vanilla" && desc.game == "26.3");
+            let profile = mc.join("Launcher/Shared/versions/26.3/26.3.json");
+            eprintln!("Vanilla before {}", hash_file(&profile, false)?);
+            drop(prepare(request(), |_| {}).await?);
+            eprintln!("Vanilla after {}", hash_file(&profile, false)?);
+        }
+        let mut req = request();
+        req.offline = true;
+        let release = req.release;
+        let prepared = match prepare(req, |_| {}).await {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(format!("{label}: {e:#}"));
+                continue;
+            }
+        };
+        let steam = crate::cached_steam_catalog(mc, release).context("Missing Steam catalogue")?;
+        let transport = crate::catalog::transport(
+            &steam,
+            &desc.game,
+            &desc.loader,
+            desc.sharing && prepared.java_major == 8,
+        );
+        if let Some(pin) = transport {
+            let file = text(pin, "fileName")?;
+            let path = safe_join(&instance, &Path::new("mods").join(file))?;
+            ensure!(matches(
+                &path,
+                pin["sizeBytes"].as_u64(),
+                Some(text(pin, "sha256")?)
+            ));
+            eprintln!("Verified {label} {} {file}", prepared.profile_id);
+        } else {
+            eprintln!("Verified {label} {} without Steam mod", prepared.profile_id);
+        }
+        checked += 1;
+    }
+    ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    ensure!(checked > 0);
+    eprintln!("Offline profiles checked: {checked}");
+    Ok(())
+}
+
 async fn launch(mut prepared: PreparedGame, mc: &Path) -> Result<()> {
+    // Repeat before every JVM start, including when reopening a test world.
+    if qa_modpack::enabled() {
+        qa_modpack::disable_voice(&prepared.request.instance)?;
+    }
+    let mods = safe_join(&prepared.request.instance, Path::new("mods"))?;
+    if mods.exists() {
+        for entry in fs::read_dir(&mods)? {
+            let name = entry?.file_name();
+            let path = safe_join(&mods, Path::new(&name))?;
+            if qa_modpack::enabled() && path.is_dir() {
+                qa_modpack::verify_version_mods(&path, &prepared.request.pack)?;
+                continue;
+            }
+            let file = name.to_string_lossy().to_ascii_lowercase();
+            ensure!(path.is_file() && file.ends_with(".jar"));
+            if qa_modpack::enabled() && !file.starts_with("e4steam-") {
+                continue;
+            }
+            ensure!(file.starts_with("e4steam-"));
+            fs::remove_file(path)?;
+        }
+    }
     let _trace = qa_exit::trace(&mut prepared.command);
+    let endpoint = qa_matrix::check_ai(&prepared)?;
     let mut game = prepared.start().await?;
     let outcome = close_game(&mut game, mc).await;
     if outcome.is_err() {
@@ -560,6 +831,9 @@ async fn launch(mut prepared: PreparedGame, mc: &Path) -> Result<()> {
     }
     game.forget();
     outcome?;
+    if let Some(addr) = endpoint {
+        qa_matrix::released(addr).await?;
+    }
     ensure!(live_sessions(mc)?.is_empty());
     Ok(())
 }
@@ -585,10 +859,22 @@ fn offline_game_window() -> Result<()> {
     let source = PathBuf::from(
         std::env::var_os("LM_RUNTIME_REFERENCE_SHARED").context("Missing reference path")?,
     );
-    let mode = std::env::var("LM_RUNTIME_PROFILE")?;
+    let mode = if qa_matrix::enabled() {
+        "matrix".to_owned()
+    } else {
+        std::env::var("LM_RUNTIME_PROFILE")?
+    };
     segment(&mode)?;
-    ensure!(!qa_modpack::enabled() || mode == "fabric");
-    ensure!(!qa_world::enabled() || mode == "vanilla");
+    ensure!(!qa_agent::enabled() || qa_matrix::enabled() && qa_world::enabled());
+    ensure!(
+        !qa_world::enabled()
+            || mode == "vanilla"
+            || qa_modpack::enabled()
+                && matches!(
+                    mode.as_str(),
+                    "hide" | "neoforge" | "forge" | "fabric" | "matrix"
+                )
+    );
     ensure!(!clean_fml() || matches!(mode.as_str(), "forge" | "neoforge"));
     fs::create_dir_all(&parent)?;
     let scratch = if std::env::var("LM_RUNTIME_REUSE").as_deref() == Ok("1") {
@@ -609,15 +895,25 @@ fn offline_game_window() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let started = std::time::SystemTime::now();
     let result = runtime.block_on(check(
         source.parent().context("Missing Launcher")?,
         &mc,
         &mode,
     ));
+    let log_name = if qa_matrix::enabled() {
+        qa_matrix::name()?
+    } else {
+        format!("Проверка {mode}")
+    };
+    let log_path = mc
+        .join("Personal/Instances")
+        .join(log_name)
+        .join("logs/launcher-console.log");
     if result.is_err()
-        && let Ok(log) = fs::read_to_string(mc.join(format!(
-            "Personal/Instances/Проверка {mode}/logs/launcher-console.log"
-        )))
+        && let Ok(stamp) = log_path.metadata().and_then(|m| m.modified())
+        && stamp >= started
+        && let Ok(log) = fs::read_to_string(log_path)
     {
         for line in log
             .lines()
@@ -630,7 +926,11 @@ fn offline_game_window() -> Result<()> {
             eprintln!("{line}");
         }
     }
-    if let Ok(log) = fs::read(mc.join("java-error.log")) {
+    let error_path = mc.join("java-error.log");
+    if let Ok(stamp) = error_path.metadata().and_then(|m| m.modified())
+        && stamp >= started
+        && let Ok(log) = read(&error_path, 4 << 20)
+    {
         for line in String::from_utf8_lossy(&log).lines().take(14) {
             eprintln!("{line}");
         }

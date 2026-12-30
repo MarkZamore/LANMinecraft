@@ -1,0 +1,33 @@
+{
+  "rustLogs": [
+    {
+      "logSha256": "8b732fc5e2f5e1ae2cf497c3f652f539ce18a454c824fcb850a1f637b8643881",
+      "allDimensionsSaved": true,
+      "allChunksSaved": true,
+      "soulUnloadAfterSave": true
+    },
+    {
+      "logSha256": "c7c822bf5c6c54306fc3d188ffd3b1c0d8e23673a6c538bb792dbf0a1f2a188b",
+      "allDimensionsSaved": true,
+      "allChunksSaved": true,
+      "soulUnloadAfterSave": true
+    }
+  ],
+  "bytes": 1475031924,
+  "seedSha256": "b34acda7e3f6e516e8b8d181e68d4da92e08739fad32cd98506f903db0e360b1",
+  "packRevision": "5b4424749afe2684dea52fc138ba262933fa80aa",
+  "mods": 100,
+  "soulSha256": "37d2bb5ccce5f77dc5a640b2c3cf264775b1e2829834786edcf803b6e9136822",
+  "publicDllSha256": "12c95a99774a32b86b987eb42ddb6ca5a425f3d472e1857c46be10288c8d8c15",
+  "argc": 91,
+  "argFile": false,
+  "pathsVerified": true,
+  "reference": {
+    "logSha256": "2bcc1fbba777c53087dadc71e4f5ba2200f6bd4ed447a56c14a9b0c92f8e541a",
+    "allDimensionsSaved": true,
+    "allChunksSaved": true,
+    "soulUnloadAfterSave": true,
+    "exitCode": 0,
+    "levelSha256": "803a0d29045c89130bdf1c6f36225b2cfa9c22c892e847b0e80c162f2e24a070"
+  }
+}

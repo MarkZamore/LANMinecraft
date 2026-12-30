@@ -1,0 +1,257 @@
+{
+  "minecraft-7": {
+    "id": "minecraft-7",
+    "name": "Awakening Of The Titans",
+    "sha256": "d7e10f05dc95b67173a3d94836a46c488f8e138286f66da701e99cd39f8c45c9",
+    "revision": "fc910adfc388b8564107be1505d87ba2bab394c1",
+    "packHash": "883215b8d0e75ff7ac6827a1e4f70f00ac36908539fd7bd964f783c586fe85bd",
+    "seconds": 241.84,
+    "worlds": [
+      {
+        "durationMs": 72844,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "cb1f7219c463279c2938998807b2d59cb65228f4b179cf8a1c5b3c445a801138",
+        "ticks": 242,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 51384,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "40be25a082830d214cd862c4ff8ca185416d5ebb5dfcfd1edb06c992fac3ca16",
+        "ticks": 472,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "563b4c071aa66c3b2bdbb432d8910038b41e48547a869682e46db5536bc0647a",
+    "profile": "debug"
+  },
+  "minecraft-22": {
+    "id": "minecraft-22",
+    "name": "Clayblock",
+    "sha256": "70b2dfdc1969ec4137ac78eb7f202c8b8d78b627f309e031bf244aaed2135234",
+    "revision": "5b4424749afe2684dea52fc138ba262933fa80aa",
+    "packHash": "b045dc8f222645fd851b09423488a954ae1aa595f4d6714c5f568b4dd147affb",
+    "worlds": [
+      {
+        "mode": "quickplay",
+        "world": "QuickPlay-QA",
+        "ticks": 234,
+        "sha256": "7dab0952a8b30fd7d2100ce53faa4f69112d835267e8b495cc8ad38e1c58981a",
+        "pass": 1
+      },
+      {
+        "mode": "quickplay",
+        "world": "QuickPlay-QA",
+        "ticks": 451,
+        "sha256": "3235b581696a92826c55f343b808ad7e5f380535374c4933cb4fc87ee1bfbb9d",
+        "pass": 2
+      }
+    ],
+    "shutdown": [
+      {
+        "logSha256": "8b732fc5e2f5e1ae2cf497c3f652f539ce18a454c824fcb850a1f637b8643881",
+        "allDimensionsSaved": true,
+        "allChunksSaved": true,
+        "soulUnloadAfterSave": true
+      },
+      {
+        "logSha256": "c7c822bf5c6c54306fc3d188ffd3b1c0d8e23673a6c538bb792dbf0a1f2a188b",
+        "allDimensionsSaved": true,
+        "allChunksSaved": true,
+        "soulUnloadAfterSave": true
+      }
+    ]
+  },
+  "minecraft-18": {
+    "id": "minecraft-18",
+    "name": "UniversIO",
+    "sha256": "A2FC806CF36CE1EEB0B84EFB0FF0FAC1C6A3BDBCA67120D702F4F4BA4E4032C1",
+    "revision": "fc70c7a0965f7cb0ad54fd4764513fd8ca38ea2c",
+    "profile": "release",
+    "packHash": "8c5279814ea70c0fd6e4c3dcf69dd11b66f6a75b638c57e98795b3ca88ddcadd",
+    "seconds": 474.69,
+    "worlds": [
+      {
+        "durationMs": 96951,
+        "mode": "forge118",
+        "pass": 1,
+        "sha256": "5c12a8c48ccc86cb0d2756898c9261f330e5c7c19471705e02e6820d6dcec869",
+        "ticks": 90,
+        "world": "LanMcWorldQa119"
+      },
+      {
+        "durationMs": 268077,
+        "mode": "forge118",
+        "pass": 2,
+        "sha256": "7bb3eb7566b745b420e135e54c9e17d572598d2e8662ba30e40b9762a23eef6e",
+        "ticks": 140,
+        "world": "LanMcWorldQa119"
+      }
+    ],
+    "logSHA256": "2ec199e2bedc697576c9c20f9f15a88a5c5c2f49f9d9eee6344f684984f87a95",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-2": {
+    "id": "minecraft-2",
+    "name": "TerraFirma Rebirth 2",
+    "sha256": "A2FC806CF36CE1EEB0B84EFB0FF0FAC1C6A3BDBCA67120D702F4F4BA4E4032C1",
+    "revision": "e1560afab723d12787073af28588446577be3688",
+    "profile": "release",
+    "packHash": "f22ab027df8d6f88b80be370ef9d9bab4a8c112bb74615d2b564f3a9e40df733",
+    "seconds": 345.22,
+    "worlds": [
+      {
+        "durationMs": 151609,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "c3abfb8203c0ee7edc6d859032d2e372d49c25aa0f5bc68e937c102b1e28a5a8",
+        "ticks": 314,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 121889,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "4bc9cec1bbb2c5a18043b8ca0f4202f0e5bedc92b2aaa826e15df2e0721e47cd",
+        "ticks": 560,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "fb71c0c94318d23c60b1345f206736ca47aa6d5b5ec626615725a92f52dab8f1",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-25": {
+    "id": "minecraft-25",
+    "name": "Better Vanilla",
+    "sha256": "A2FC806CF36CE1EEB0B84EFB0FF0FAC1C6A3BDBCA67120D702F4F4BA4E4032C1",
+    "revision": "5ff322ba5521562b92d50e82f5bdc12baafb9663",
+    "profile": "release",
+    "packHash": "8bea6fbcdd5d7484a5665f547952b16390377e4a875291be7002e224824d67d9",
+    "seconds": 112.95,
+    "worlds": [
+      {
+        "durationMs": 50234,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "54566bc934298f74a6a9a544024064521c219cd44f8bdee6829ad8acc50cdc62",
+        "ticks": 212,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 43950,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "39b009c80b8d6a9ec5a20260a222b708bd8ed0d3a10ed9d7450201327450f1b1",
+        "ticks": 375,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "2a79839b4b61d45d852549e30a74890f845f382347e8236230b98a19ee0d289d",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-11": {
+    "id": "minecraft-11",
+    "name": "Hide and Hunt",
+    "sha256": "A2FC806CF36CE1EEB0B84EFB0FF0FAC1C6A3BDBCA67120D702F4F4BA4E4032C1",
+    "revision": "5ed940ead2de88f1c3756f3a03a34df102113c2b",
+    "profile": "release",
+    "packHash": "478886982531b3079f7a2100a3ba8e4619f63cb7b28de5285faf16525570343e",
+    "seconds": 69.67,
+    "worlds": [
+      {
+        "durationMs": 32275,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "889ccf0d52f199139761438cacbcb0fd40db7cdc33d6f6ecd0a8c6b5fb130100",
+        "ticks": 212,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 26141,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "3bd2050204ac4e61c4db1930cff845aab3b0da778d5a1e27f4f6aacbe476b49c",
+        "ticks": 424,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "e0ff42d7fe04192f306dff053ed0549056c6a63a34932b33231709388440235c",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-14": {
+    "id": "minecraft-14",
+    "name": "All in One",
+    "sha256": "A2FC806CF36CE1EEB0B84EFB0FF0FAC1C6A3BDBCA67120D702F4F4BA4E4032C1",
+    "revision": "e1b3f916809e9fd54a701b05afab9fed29c43b0b",
+    "profile": "release",
+    "packHash": "083796bdff0362d25fff5d8162191631a21cffa3cdfe8590dac025c2950f953d",
+    "seconds": 343.28,
+    "worlds": [
+      {
+        "durationMs": 142533,
+        "mode": "forge165",
+        "pass": 1,
+        "sha256": "6d8624e9935f5dc0f526fa18b70d25fe4b464ec54299caa7925a3d3ffc051ebe",
+        "ticks": 66,
+        "world": "LanMcWorldQa165"
+      },
+      {
+        "durationMs": 132083,
+        "mode": "forge165",
+        "pass": 2,
+        "sha256": "12506320440b5eee3f936b6d9585c2208313d35691ab389e73407b06c3935d12",
+        "ticks": 137,
+        "world": "LanMcWorldQa165"
+      }
+    ],
+    "logSHA256": "89d965d3edb31448ca78e19b4eb180fee34e8ae01965e28f8643b2e66e9741b8",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  }
+}

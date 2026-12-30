@@ -1,6 +1,6 @@
 use super::*;
 use futures_util::{StreamExt, stream};
-use std::{collections::BTreeSet, sync::atomic::AtomicU64, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 
 pub(super) async fn fetch(source: &Source, http: &Http, cancel: &AtomicBool) -> Result<Manifest> {
     let mut last = None;
@@ -254,6 +254,64 @@ pub(super) fn unpack(
     Ok(())
 }
 
+const REPAIRING: &str = "Восстановление сборки";
+
+/// The HTTP callback gives deltas for a single response body. A failed
+/// download or extraction must withdraw only that file's contribution.
+struct Batch {
+    retained: Vec<u64>,
+    bytes: u64,
+}
+impl Batch {
+    fn new(count: usize) -> Self {
+        Self {
+            retained: vec![0; count],
+            bytes: 0,
+        }
+    }
+    fn update(&mut self, index: usize, size: u64, delta: Option<u64>) -> u64 {
+        let previous = self.retained[index];
+        let current = delta.map_or(0, |n| previous.saturating_add(n).min(size));
+        self.retained[index] = current;
+        self.bytes = self.bytes.saturating_sub(previous).saturating_add(current);
+        self.bytes
+    }
+}
+
+fn report_download(out: Reporter<'_>, total: u64, retained: u64, verified: bool) {
+    if total == 0 {
+        return;
+    }
+    // Even the final byte still needs a digest check. For totals above 2^53
+    // the unverified fraction could otherwise round up to exactly 1.0.
+    let downloaded = if verified {
+        total
+    } else {
+        retained.min(total - 1)
+    };
+    let fraction = if verified {
+        1.0
+    } else {
+        (downloaded as f64 / total as f64).min(1.0_f64.next_down())
+    };
+    out(Progress {
+        message: "Загрузка сборки".into(),
+        fraction: Some(fraction),
+        downloaded,
+        total,
+    });
+}
+
+fn report_repair(out: Reporter<'_>, step: usize, steps: usize) {
+    if step.is_multiple_of(64) || step >= steps - 1 {
+        out(Progress {
+            message: REPAIRING.into(),
+            fraction: Some(step as f64 / steps as f64),
+            ..Default::default()
+        });
+    }
+}
+
 pub(super) struct Job<'a> {
     pub source: &'a Source,
     pub http: &'a Http,
@@ -310,17 +368,26 @@ impl Job<'_> {
         fs::create_dir_all(&dest)?;
         let width = self.http.limits().width().clamp(1, 8);
         let failed = AtomicBool::new(false);
-        let mut jobs = stream::iter(assets.iter().copied())
+        let batch = Mutex::new(Batch::new(assets.len()));
+        let mut jobs = stream::iter(assets.iter().copied().enumerate())
             .take_while(|_| futures_util::future::ready(!failed.load(Ordering::Acquire)))
-            .map(|asset| {
+            .map(|(index, asset)| {
                 let files = &files;
                 let dest = &dest;
+                let batch = &batch;
                 async move {
                     check(self.cancel)?;
                     let jar = under(stage, &format!("{}.download", sha(asset.name.as_bytes())))?;
                     let url = self.source.url(&asset.name)?;
-                    self.fetch_asset(&url, &jar, asset, progress)
+                    let report = |delta| {
+                        // Serialize publication with accounting so concurrent
+                        // producers cannot deliver an older snapshot last.
+                        let mut batch = batch.lock().unwrap_or_else(|e| e.into_inner());
+                        progress(batch.update(index, asset.size_bytes, delta));
+                    };
+                    self.fetch_asset(&url, &jar, asset, &|n| report(Some(n)))
                         .await
+                        .inspect_err(|_| report(None))
                         .map_err(|err| {
                             let reason = err.to_string();
                             if reason.contains("404")
@@ -351,6 +418,7 @@ impl Job<'_> {
                         Ok(())
                     })
                     .await
+                    .inspect_err(|_| report(None))
                 }
             })
             .buffer_unordered(width);
@@ -375,6 +443,16 @@ impl Job<'_> {
         root: &Path,
         old: &Receipt,
     ) -> Result<(Receipt, Option<String>, Option<ai::Plan>)> {
+        let repairing = under(root, PENDING)?.try_exists()?;
+        (self.progress)(Progress {
+            message: if repairing {
+                REPAIRING
+            } else {
+                "Проверка сборки"
+            }
+            .into(),
+            ..Default::default()
+        });
         let manifest = fetch(self.source, self.http, self.cancel).await?;
         let diff = Diff::compare(root, &manifest, old, self.http, self.cancel).await?;
         // ComputeDiff just read every listed file, including same-size files
@@ -424,32 +502,26 @@ impl Job<'_> {
         let download_stage = maintenance::DownloadStage::new(library)?;
         let stage = &download_stage.stage;
         let payload_root = under(&stage.0, "payload")?;
-        let completed = AtomicU64::new(0);
-        self.download(&stage.0, &manifest, &small, &|n| {
-            completed.fetch_add(n, Ordering::Relaxed);
-        })
-        .await?;
+        let pack_total = total;
+        let prefetched: u64 = small.iter().map(|asset| asset.size_bytes).sum();
+        self.download(&stage.0, &manifest, &small, &|_| {}).await?;
         let plan = ai::Plan::read(library, &manifest.files, root, Some(&payload_root))?;
         if let Some(ai) = &plan {
             total = total
                 .checked_add(ai.pending()?)
                 .context("Слишком большая загрузка")?;
         }
-        let tick = |n| {
-            let bytes = (completed.fetch_add(n, Ordering::Relaxed) + n).min(total);
-            (self.progress)(Progress {
-                message: "Загрузка сборки".into(),
-                fraction: Some(bytes as f64 / total.max(1) as f64),
-                downloaded: bytes,
-                total,
-            });
-        };
-        if total > 0 {
-            tick(0)
-        }
-        self.download(&stage.0, &manifest, &big, &tick).await?;
+        let tick = |position| report_download(self.progress, total, position, false);
+        tick(prefetched);
+        self.download(&stage.0, &manifest, &big, &|position| {
+            tick(prefetched.saturating_add(position))
+        })
+        .await?;
         if let Some(ai) = &plan {
-            ai.ensure(self.http, self.cancel, &tick).await?;
+            ai.ensure(self.http, self.cancel, &|position| {
+                tick(pack_total.saturating_add(position))
+            })
+            .await?;
         }
         check(self.cancel)?;
         (self.progress)(Progress {
@@ -463,18 +535,26 @@ impl Job<'_> {
         let _cpu = self.http.limits().cpu().await;
         fs::create_dir_all(root)?;
         let pending = under(root, PENDING)?;
+        let steps = diff.changed.len() + diff.extras.len() + 1;
+        let repair = |step: usize| {
+            if repairing {
+                report_repair(self.progress, step, steps);
+            }
+        };
+        repair(0);
         if !diff.changed.is_empty() || !diff.extras.is_empty() {
             save(
                 &pending,
                 &json!({"schemaVersion":1,"revision":manifest.revision}),
             )?;
         }
-        for path in &diff.changed {
+        for (i, path) in diff.changed.iter().enumerate() {
             check(self.cancel)?;
             instance::preserve_archive(root, path, old)?;
             replace_file(&under(&payload_root, path)?, &under(root, path)?, false)?;
+            repair(i + 1);
         }
-        for path in &diff.extras {
+        for (i, path) in diff.extras.iter().enumerate() {
             check(self.cancel)?;
             instance::preserve_archive(root, path, old)?;
             let real = under(root, path)?;
@@ -484,6 +564,7 @@ impl Job<'_> {
                     break;
                 }
             }
+            repair(diff.changed.len() + i + 1);
         }
         let mut receipt = Receipt {
             schema_version: 1,
@@ -514,6 +595,8 @@ impl Job<'_> {
         if ordinary(&pending)? {
             fs::remove_file(pending)?;
         }
+        repair(steps);
+        report_download(self.progress, total, total, true);
         Ok((receipt, removed(old, &manifest), plan))
     }
 }
@@ -555,10 +638,6 @@ impl Library {
         };
         let mut warning = None;
         let mut ai = None;
-        progress(Progress {
-            message: "Проверка сборки".into(),
-            ..Default::default()
-        });
         if let Some(src) = &source {
             let job = Job {
                 source: src,
@@ -599,6 +678,10 @@ impl Library {
                 }
             }
         } else {
+            progress(Progress {
+                message: "Проверка сборки".into(),
+                ..Default::default()
+            });
             ensure!(
                 !under(&root, PENDING)?.try_exists()?,
                 "Не завершено обновление сборки."
@@ -652,5 +735,72 @@ impl Library {
             ai,
             _lease: lease,
         })
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn rejected_asset_withdraws_only_its_own_credit() {
+        let mut batch = Batch::new(3);
+        assert_eq!(batch.update(0, 100, Some(60)), 60);
+        assert_eq!(batch.update(1, 200, Some(100)), 160);
+        assert_eq!(batch.update(1, 200, None), 60);
+        assert_eq!(batch.update(1, 200, Some(20)), 80);
+        assert_eq!(batch.update(2, 50, Some(u64::MAX)), 130);
+        assert_eq!(batch.update(2, 50, Some(50)), 130);
+        assert_eq!(batch.update(1, 200, None), 110);
+    }
+
+    #[test]
+    fn retained_model_position_can_repeat_or_fall_before_verification() {
+        let rows = Mutex::new(Vec::new());
+        let publish = |p: Progress| rows.lock().unwrap().push(p);
+        let pack = 100;
+        for position in [100, 100, 20, 900] {
+            report_download(&publish, 1000, pack + position, false);
+        }
+        report_download(&publish, 1000, 1000, true);
+        let rows = rows.into_inner().unwrap();
+        assert_eq!(rows.len(), 5);
+        for (row, n) in rows.iter().zip([200, 200, 120, 999, 1000]) {
+            assert_eq!((row.downloaded, row.total), (n, 1000));
+            assert_eq!(row.fraction, Some(n as f64 / 1000.));
+        }
+    }
+
+    #[test]
+    fn empty_and_very_large_downloads_do_not_finish_early() {
+        for verified in [false, true] {
+            report_download(&|_| panic!("no transferred bytes"), 0, 0, verified);
+        }
+        report_download(
+            &|row| {
+                assert_eq!(row.downloaded, u64::MAX - 1);
+                assert!(row.fraction.unwrap() < 1.0);
+            },
+            u64::MAX,
+            u64::MAX,
+            false,
+        );
+    }
+
+    #[test]
+    fn repair_reports_file_steps_and_reserves_the_final_receipt() {
+        let steps = Mutex::new(Vec::new());
+        for i in 0..=66 {
+            report_repair(
+                &|row| {
+                    assert_eq!(row.message, "Восстановление сборки");
+                    assert_eq!((row.downloaded, row.total), (0, 0));
+                    steps.lock().unwrap().push(row.fraction.unwrap());
+                },
+                i,
+                66,
+            );
+        }
+        assert_eq!(steps.into_inner().unwrap(), [0., 64. / 66., 65. / 66., 1.]);
     }
 }

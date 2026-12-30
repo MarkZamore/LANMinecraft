@@ -319,7 +319,11 @@ fn loader_recipe_includes_the_universal_module_but_not_server_or_other_versions(
     assert!(companions(&root.0, &json!({"libraries":libraries}), "1.20.1-47.4.29").is_err());
     Ok(())
 }
-async fn verify_modules(ctx: &Preparation<'_>, paths: &mut BTreeSet<PathBuf>) -> Result<()> {
+async fn verify_modules(
+    ctx: &Preparation<'_>,
+    paths: &mut BTreeSet<PathBuf>,
+    label: &str,
+) -> Result<()> {
     let d = &ctx.desc;
     let name = &d.loader;
     let version = if name == "forge" && !d.version.starts_with(&format!("{}-", d.game)) {
@@ -383,7 +387,7 @@ async fn verify_modules(ctx: &Preparation<'_>, paths: &mut BTreeSet<PathBuf>) ->
         );
         write_atomic(&module.dest, &bytes)?;
     }
-    game::install(ctx, &modules, d.loader_name(), &Value::Null).await?;
+    game::install(ctx, &modules, label, &Value::Null).await?;
     paths.extend(modules.into_iter().map(|m| m.dest));
     paths.extend(outputs(ctx, &info)?);
     Ok(())
@@ -506,6 +510,7 @@ async fn forge(
     java: &Path,
     base: &Value,
     paths: &mut BTreeSet<PathBuf>,
+    label: &str,
 ) -> Result<Value> {
     let d = &ctx.desc;
     let (family, version, repository, option) = if d.loader == "forge" {
@@ -549,7 +554,7 @@ async fn forge(
         size: None,
         digest: Some(checksum.into()),
     };
-    spec.ensure(ctx, d.loader_name()).await?;
+    spec.ensure(ctx, label).await?;
     write_atomic(
         &installer.with_file_name(format!("{file}.verified-sha1")),
         checksum.as_bytes(),
@@ -560,9 +565,7 @@ async fn forge(
         let profile = client_profile(&installer)?;
         if profile["inheritsFrom"] == d.game {
             let libs = pinned_client_libraries(&ctx.shared, &profile)?;
-            maven_error = game::install(ctx, &libs, d.loader_name(), &Value::Null)
-                .await
-                .err();
+            maven_error = game::install(ctx, &libs, label, &Value::Null).await.err();
             ctx.request.check()?;
         }
     }
@@ -623,10 +626,10 @@ pub async fn prepare(
     base: &Value,
     old: &Value,
     paths: &mut BTreeSet<PathBuf>,
-) -> Result<Value> {
+) -> Result<(Value, String)> {
     let d = &ctx.desc;
     if d.loader == "vanilla" {
-        return Ok(Value::Null);
+        return Ok((Value::Null, "Minecraft".into()));
     }
     let expected = d.profile_id();
     let linked = old["schemaVersion"] == 6 && old["descriptorHash"] == d.hash;
@@ -663,12 +666,14 @@ pub async fn prepare(
             }
         }
     }
+    let installing = existing.is_none();
+    let [installer, files] = crate::stage_labels(d.loader_name(), installing);
     let mut profile = if let Some(doc) = existing {
         doc
     } else {
-        ctx.report(d.loader_name(), 0, 0);
+        ctx.report(&installer, 0, 0);
         if family {
-            forge(ctx, components, java, base, paths).await?
+            forge(ctx, components, java, base, paths, &installer).await?
         } else {
             knot(ctx, base).await?
         }
@@ -677,8 +682,11 @@ pub async fn prepare(
         profile["inheritsFrom"] == d.game,
         "Загрузчик для другой версии Minecraft"
     );
+    if installing {
+        ctx.report(&files, 0, 0);
+    }
     if family {
-        verify_modules(ctx, paths).await?;
+        verify_modules(ctx, paths, &files).await?;
     }
     if d.loader == "legacyfabric" {
         profile["id"] = json!(expected);
@@ -701,7 +709,7 @@ pub async fn prepare(
         write_json(&path, &profile)?;
     }
     paths.insert(path);
-    Ok(profile)
+    Ok((profile, files))
 }
 
 #[cfg(test)]

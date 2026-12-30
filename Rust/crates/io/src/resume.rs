@@ -3,13 +3,18 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, BufWriter};
 
+enum Progress<'a> {
+    Delta(&'a (dyn Fn(u64) + Send + Sync)),
+    Position(&'a (dyn Fn(u64) + Send + Sync)),
+}
+
 struct Transfer<'a> {
     http: &'a Http,
     source: Url,
     size: u64,
     hash: &'a str,
     cancel: &'a AtomicBool,
-    progress: &'a (dyn Fn(u64) + Send + Sync),
+    progress: Progress<'a>,
     reported: u64,
 }
 
@@ -29,6 +34,49 @@ impl Http {
                 .download(url, destination, size, digest, cancel, progress)
                 .await;
         };
+        self.resume_pinned(
+            url,
+            destination,
+            size,
+            hash,
+            cancel,
+            Progress::Delta(progress),
+        )
+        .await
+    }
+
+    /// Reports absolute retained bytes for one pinned object. The position
+    /// can fall when a refused range or a failed hash discards a partial file.
+    /// Only a successful return confirms the digest and final publication.
+    pub async fn download_resumable_position(
+        &self,
+        url: &str,
+        destination: &Path,
+        size: u64,
+        hash: &str,
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<()> {
+        self.resume_pinned(
+            url,
+            destination,
+            size,
+            hash,
+            cancel,
+            Progress::Position(progress),
+        )
+        .await
+    }
+
+    async fn resume_pinned(
+        &self,
+        url: &str,
+        destination: &Path,
+        size: u64,
+        hash: &str,
+        cancel: &AtomicBool,
+        progress: Progress<'_>,
+    ) -> Result<()> {
         let source = Url::parse(url)?;
         ensure!(https(&source), "Ожидался защищённый источник");
         Transfer {
@@ -47,10 +95,12 @@ impl Http {
 
 impl Transfer<'_> {
     fn report(&mut self, bytes: u64) {
-        if bytes > self.reported {
-            (self.progress)(bytes - self.reported);
-            self.reported = bytes;
-        }
+        match self.progress {
+            Progress::Delta(f) if bytes > self.reported => f(bytes - self.reported),
+            Progress::Position(f) if bytes != self.reported => f(bytes),
+            _ => return,
+        };
+        self.reported = bytes;
     }
     async fn run(mut self, destination: &Path) -> Result<()> {
         cancelled(self.cancel)?;
@@ -70,6 +120,7 @@ impl Transfer<'_> {
             let mut offset = file.metadata().await?.len();
             if offset > self.size {
                 file.set_len(0).await?;
+                self.report(0);
                 offset = 0;
             }
             let result = async {
@@ -128,6 +179,7 @@ impl Transfer<'_> {
         slot.congested = response.status().is_server_error() || status == 429;
         if status == 416 && offset > 0 {
             file.set_len(0).await?;
+            self.report(0);
             bail!("Сервер отклонил диапазон. Повтор с начала.")
         }
         ensure!(
@@ -150,6 +202,7 @@ impl Transfer<'_> {
                     || ranges.next().is_some()
                 {
                     file.set_len(0).await?;
+                    self.report(0);
                     bail!("Получен неверный диапазон байтов")
                 }
                 offset
@@ -164,6 +217,7 @@ impl Transfer<'_> {
         );
         if start == 0 {
             file.set_len(0).await?;
+            self.report(0);
         }
         file.seek(std::io::SeekFrom::Start(start)).await?;
         self.report(start);
@@ -198,11 +252,12 @@ impl Transfer<'_> {
             // An invalid trailer or excess byte after an otherwise complete
             // body must not become a local success on the next attempt.
             output.get_mut().set_len(0).await?;
+            self.report(0);
         }
         received?;
         Ok(api)
     }
-    async fn verify(&self, file: &mut tokio::fs::File, api: Option<&Identity>) -> Result<()> {
+    async fn verify(&mut self, file: &mut tokio::fs::File, api: Option<&Identity>) -> Result<()> {
         let (_disk, _cpu) = interruptible(self.cancel, async {
             Ok((self.http.limits.disk().await, self.http.limits.cpu().await))
         })
@@ -226,6 +281,7 @@ impl Transfer<'_> {
         ensure!(total == self.size, "Неполный файл");
         if let Err(e) = digest.verify(Some(self.hash), api) {
             file.set_len(0).await?;
+            self.report(0);
             return Err(e);
         }
         Ok(())
@@ -315,6 +371,15 @@ mod tests {
         cancel: &AtomicBool,
         progress: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<()> {
+        exercise_progress(s, sequence, cancel, Progress::Delta(progress)).await
+    }
+
+    async fn exercise_progress(
+        s: &Sandbox,
+        sequence: Vec<Exchange>,
+        cancel: &AtomicBool,
+        progress: Progress<'_>,
+    ) -> Result<()> {
         let (source, server) = fixture(sequence).await?;
         // The production transport still enforces HTTPS. Only this local
         // in-process fixture is allowed to bypass it, with no proxy or redirect.
@@ -337,6 +402,41 @@ mod tests {
         .await;
         server.await??;
         result
+    }
+
+    #[tokio::test]
+    async fn retained_position_retracts_discarded_bytes_before_retry() -> Result<()> {
+        let truncated = (0, "200 OK", "", 6, "abc");
+        for (sequence, discarded) in [
+            (vec![(0, "200 OK", "", 6, "badbad"), OK], 6),
+            (vec![truncated, (3, "200 OK", "", 6, "abcdef")], 3),
+            (
+                vec![
+                    truncated,
+                    (3, "416 Range Not Satisfiable", "bytes */6", 0, ""),
+                    OK,
+                ],
+                3,
+            ),
+        ] {
+            let s = Sandbox::new()?;
+            let positions = std::sync::Mutex::new(Vec::new());
+            exercise_progress(
+                &s,
+                sequence,
+                &AtomicBool::new(false),
+                Progress::Position(&|n| positions.lock().unwrap().push(n)),
+            )
+            .await?;
+            let positions = positions.into_inner().unwrap();
+            assert!(
+                positions.windows(2).any(|pair| pair == [discarded, 0]),
+                "{positions:?}"
+            );
+            assert_eq!(positions.last(), Some(&6));
+            assert_eq!(fs::read(&s.output)?, b"abcdef");
+        }
+        Ok(())
     }
 
     #[tokio::test]

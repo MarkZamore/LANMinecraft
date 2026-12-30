@@ -119,7 +119,7 @@ async fn run(mode: usize, count: usize, wait: Duration) -> Result<()> {
                 hash: Some(&hash),
                 max_bytes: BYTES as u64,
                 size: Some(BYTES as u64),
-                progress: &|_| {},
+                progress: &|_, _| {},
             };
             let bytes = transport
                 .transfer_from(url, request, &AtomicBool::new(false))
@@ -143,7 +143,7 @@ async fn run(mode: usize, count: usize, wait: Duration) -> Result<()> {
         hash: None,
         max_bytes: 32,
         size: None,
-        progress: &|_| {},
+        progress: &|_, _| {},
     };
     let err = http
         .transfer_from(denied, request, &AtomicBool::new(false))
@@ -178,7 +178,7 @@ async fn user_cancellation_is_not_congestion() -> Result<()> {
         hash: None,
         max_bytes: 32,
         size: None,
-        progress: &|_| {},
+        progress: &|_, _| {},
     };
     let before = limits.width();
     let (result, _open_socket) = tokio::time::timeout(Duration::from_secs(5), async {

@@ -272,18 +272,21 @@ impl Plan {
         if !missing.is_empty() {
             free_space(&self.cache, pending.saturating_add(64 << 20))?;
         }
+        let mut verified = 0u64;
         for item in missing {
             check(cancel)?;
             fs::create_dir_all(item.path.parent().unwrap())?;
-            http.download_resumable(
+            http.download_resumable_position(
                 &item.url,
                 &item.path,
-                Some(item.size),
-                Some(&item.sha),
+                item.size,
+                &item.sha,
                 cancel,
-                tick,
+                &|position| tick(verified.saturating_add(position)),
             )
-            .await?;
+            .await
+            .inspect_err(|_| tick(verified))?;
+            verified = verified.saturating_add(item.size);
         }
         Ok(())
     }

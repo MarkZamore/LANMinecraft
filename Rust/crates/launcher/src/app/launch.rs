@@ -1,9 +1,11 @@
 use super::*;
+use captions::{Captions, Event};
 use lm_packs::PreparedPack;
 use lm_runtime::{GameSession, LaunchRequest, RunningGame};
 use lm_worlds::WorldSession;
-use std::sync::Mutex;
 use tokio::sync::oneshot;
+
+mod captions;
 
 /// A running Java process may belong to a pack other than the one in
 /// settings.json. Only a unique process verified by live_sessions can own
@@ -102,27 +104,14 @@ struct Job {
 }
 impl Job {
     async fn start(self) -> Result<Started> {
-        let tx = self.tx.clone();
-        let last = Mutex::new(Instant::now() - Duration::from_secs(1));
-        let emit = |caption: &str, fraction: Option<f64>| {
-            let mut time = last.lock().unwrap_or_else(|e| e.into_inner());
-            if time.elapsed() < Duration::from_millis(65) && fraction.is_some_and(|n| n < 1.) {
-                return;
-            }
-            *time = Instant::now();
-            let p = progress(caption, fraction);
-            tx.post(move |a| {
-                a.model.play = p;
-                Ok(())
-            });
-        };
+        let captions = Captions::new(self.tx.clone());
         let pack = self
             .library
             .prepare(
                 &self.catalog,
                 &self.name,
                 &self.http,
-                &|p| emit(&p.message, p.fraction),
+                &|p| captions.send(Event::Pack(p)),
                 &self.cancel,
             )
             .await?;
@@ -171,16 +160,10 @@ impl Job {
             req.http = Some(self.http.clone());
             req.cancel = self.cancel.clone();
             req.environment = pack.prepare_ai(&self.mc.join("Personal/Home"))?;
-            emit("Готовится к запуску", None);
+            captions.send(Event::Preparing);
             let runtime = self.mc.join("Launcher/.shared-runtime.lock");
             let priority = lm_packs::launch_priority(&runtime, &self.cancel).await?;
-            let prepared = lm_runtime::prepare(req, |p| {
-                emit(
-                    &p.label,
-                    (p.total > 0).then(|| p.done as f64 / p.total as f64),
-                )
-            })
-            .await?;
+            let prepared = lm_runtime::prepare(req, |p| captions.send(Event::Runtime(p))).await?;
             drop(priority);
             let (ready, confirmed) = oneshot::channel();
             let cancel = self.cancel.clone();

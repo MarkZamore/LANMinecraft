@@ -95,12 +95,47 @@ fn source_release() -> u32 {
     env!("LAUNCHER_RELEASE").parse().expect("release number")
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProgressUnit {
+    Steps,
+    Bytes,
+}
+
 #[derive(Clone, Debug)]
 pub struct Progress {
     pub label: String,
     pub done: u64,
     pub total: u64,
+    pub unit: ProgressUnit,
 }
+
+/// Number two distinct stages only when the first one actually runs.
+/// Keep the technical loader IDs unchanged in catalogs and JVM arguments.
+fn stage_labels(subject: &str, repeated: bool) -> [String; 2] {
+    let label = match subject {
+        "LegacyFabric" => "Legacy Fabric",
+        "Vanilla" => "Minecraft",
+        other => other,
+    };
+    if repeated {
+        [format!("{label} 1/2"), format!("{label} 2/2")]
+    } else {
+        [label.into(), label.into()]
+    }
+}
+
+#[test]
+fn download_progress_numbers_only_repeated_subjects() {
+    assert_eq!(stage_labels("Java", true), ["Java 1/2", "Java 2/2"]);
+    assert_eq!(stage_labels("Java", false), ["Java", "Java"]);
+    assert_eq!(stage_labels("Vanilla", false), ["Minecraft", "Minecraft"]);
+    assert_eq!(
+        stage_labels("LegacyFabric", true),
+        ["Legacy Fabric 1/2", "Legacy Fabric 2/2"]
+    );
+    assert_eq!(stage_labels("NeoForge", false), ["NeoForge", "NeoForge"]);
+}
+
 type Listener<'a> = dyn Fn(Progress) + Send + Sync + 'a;
 
 struct Preparation<'a> {
@@ -119,6 +154,15 @@ impl Preparation<'_> {
             label: label.to_owned(),
             done,
             total,
+            unit: ProgressUnit::Steps,
+        })
+    }
+    fn report_bytes(&self, label: &str, done: u64, total: u64) {
+        (self.progress)(Progress {
+            label: label.to_owned(),
+            done,
+            total,
+            unit: ProgressUnit::Bytes,
         })
     }
     async fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>> {

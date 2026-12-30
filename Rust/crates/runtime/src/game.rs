@@ -11,7 +11,7 @@ use std::{
     io::Read,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{Mutex, atomic::Ordering},
 };
 
 pub struct Profile {
@@ -185,6 +185,58 @@ pub fn libraries(shared: &Path, base: &Value, child: &Value) -> Result<Libraries
     Ok(libraries)
 }
 
+/// The contribution of a file is replaced, never added twice on retry.
+/// Parallel files keep their own progress when one mirror fails.
+struct BatchProgress {
+    files: Vec<(u64, u64)>,
+    done: u64,
+    total: u64,
+}
+impl BatchProgress {
+    fn new(sizes: impl Iterator<Item = Option<u64>>) -> Result<Self> {
+        let mut total = 0u64;
+        let mut files = Vec::new();
+        for size in sizes {
+            let size = size.unwrap_or(0);
+            total = total
+                .checked_add(size)
+                .context("Слишком большой размер установки")?;
+            files.push((0, size));
+        }
+        Ok(Self {
+            files,
+            done: 0,
+            total,
+        })
+    }
+    fn replace(&mut self, index: usize, bytes: u64, expected: Option<u64>) -> (u64, u64) {
+        let (old, size) = &mut self.files[index];
+        if let Some(n) = expected
+            && let Some(total) = (self.total - *size).checked_add(n)
+        {
+            self.total = total;
+            *size = n;
+        }
+        self.done -= *old;
+        *old = bytes.min(*size);
+        self.done += *old;
+        (self.done, self.total)
+    }
+}
+
+#[test]
+fn download_progress_replaces_a_discarded_mirror_without_losing_other_files() {
+    let mut batch = BatchProgress::new([Some(100), None].into_iter()).unwrap();
+    assert_eq!(batch.replace(0, 100, Some(100)), (100, 100));
+    assert_eq!(batch.replace(1, 50, Some(70)), (150, 170));
+    assert_eq!(batch.replace(0, 0, Some(100)), (50, 170));
+    assert_eq!(batch.replace(0, 30, Some(100)), (80, 170));
+    assert_eq!(batch.replace(0, 30, Some(100)), (80, 170));
+    assert_eq!(batch.replace(1, 0, None), (30, 170));
+    assert_eq!(batch.replace(1, 70, Some(70)), (100, 170));
+    assert_eq!(batch.replace(0, 100, Some(100)), (170, 170));
+}
+
 pub async fn install(
     ctx: &Preparation<'_>,
     files: &[FileSpec],
@@ -225,18 +277,16 @@ pub async fn install(
     if pending.is_empty() {
         return Ok(());
     }
-    let total = pending
-        .iter()
-        .try_fold(0u64, |sum, f| sum.checked_add(f.size.unwrap_or(0)))
-        .context("Слишком большой размер установки")?;
-    let bytes = AtomicU64::new(0);
-    let report = |delta| {
-        let n = bytes.fetch_add(delta, Ordering::Relaxed) + delta;
-        ctx.report(label, n.min(total), total)
-    };
-    ctx.report(label, 0, total);
-    stream::iter(&pending)
-        .map(|item| async {
+    let progress = BatchProgress::new(pending.iter().map(|item| item.size))?;
+    ctx.report_bytes(label, 0, progress.total);
+    let batch = &Mutex::new(progress);
+    stream::iter(pending.iter().enumerate())
+        .map(|(index, item)| async move {
+            let report = |done, expected| {
+                let mut batch = batch.lock().unwrap_or_else(|e| e.into_inner());
+                let (n, total) = batch.replace(index, done, expected);
+                ctx.report_bytes(label, n, total);
+            };
             if let (Some(hash), Some(size)) = (&item.digest, item.size)
                 && item.source.starts_with("https://libraries.minecraft.net/")
                 && let Some(mirror) = mirrors.get(hash)
@@ -267,7 +317,8 @@ pub async fn install(
         .buffer_unordered(ctx.http.limits().width())
         .try_collect::<Vec<_>>()
         .await?;
-    ctx.report(label, total, total);
+    let total = batch.lock().unwrap_or_else(|e| e.into_inner()).total;
+    ctx.report_bytes(label, total, total);
     Ok(())
 }
 
@@ -383,7 +434,7 @@ async fn bind_libraries(
             && !item.source.is_empty()
             && refreshed.insert(item.dest.clone())
         {
-            item.download(ctx, &|_| {}).await?;
+            item.download(ctx, &|_, _| {}).await?;
         }
     }
     Ok(())
@@ -453,21 +504,76 @@ fn write_receipt(
     )?;
     receipts::write(ctx, &state, key)
 }
+fn asset_index<'a>(shared: &Path, base: &'a Value) -> Result<(&'a str, PathBuf)> {
+    let id = segment(text(&base["assetIndex"], "id")?)?;
+    let index = safe_join(shared, Path::new(&format!("assets/indexes/{id}.json")))?;
+    Ok((id, index))
+}
+
+fn game_labels(
+    shared: &Path,
+    base: &Value,
+    client: Option<&FileSpec>,
+    files: &[FileSpec],
+) -> [String; 2] {
+    // Label planning must not do a second hash pass or require a network
+    // probe. Inconclusive metadata leaves the single Minecraft caption.
+    fn missing(file: &FileSpec) -> bool {
+        match fs::symlink_metadata(&file.dest) {
+            Ok(m) => m.is_file() && file.size.is_some_and(|size| m.len() != size),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    let split = client.is_some_and(missing)
+        && (files.iter().any(missing)
+            || asset_index(shared, base)
+                .is_ok_and(|(_, path)| matches!(path.try_exists(), Ok(false))));
+    crate::stage_labels("Minecraft", split)
+}
+
+#[test]
+fn download_progress_numbers_minecraft_only_if_the_official_client_and_files_are_missing()
+-> Result<()> {
+    let exe = std::env::current_exe()?;
+    let root = OwnedPath::directory(exe.parent().unwrap(), "game-labels")?;
+    let client = FileSpec {
+        dest: root.0.join("client.jar"),
+        source: String::new(),
+        size: Some(4),
+        digest: None,
+    };
+    let files = [FileSpec {
+        dest: root.0.join("library.jar"),
+        ..client.clone()
+    }];
+    let labels = |subject, files: &[FileSpec]| game_labels(&root.0, &Value::Null, subject, files);
+    let plain = ["Minecraft", "Minecraft"];
+    assert_eq!(labels(None, &files), plain);
+    assert_eq!(labels(Some(&client), &[]), plain);
+    assert_eq!(
+        labels(Some(&client), &files),
+        ["Minecraft 1/2", "Minecraft 2/2"]
+    );
+    fs::write(&client.dest, b"data")?;
+    assert_eq!(labels(Some(&client), &files), plain);
+    Ok(())
+}
+
 async fn assets(
     ctx: &Preparation<'_>,
     base: &Value,
     paths: &mut BTreeSet<PathBuf>,
     old: &Value,
+    label: &str,
 ) -> Result<bool> {
-    let id = segment(text(&base["assetIndex"], "id")?)?;
-    let index = safe_join(&ctx.shared, Path::new(&format!("assets/indexes/{id}.json")))?;
+    let (id, index) = asset_index(&ctx.shared, base)?;
     // 558 may have applied launcher icons to a verified index. Its receipt pins the derived bytes.
     if !old["files"][store_path(ctx, &index)?]["sha256"]
         .as_str()
         .is_some_and(|hash| matches(&index, None, Some(hash)))
     {
         artifact(index.clone(), &base["assetIndex"])?
-            .ensure(ctx, "Minecraft")
+            .ensure(ctx, label)
             .await?;
     }
     let meta = json_file(&index, 32 << 20)?;
@@ -512,7 +618,7 @@ async fn assets(
             digest: Some(hash.to_owned()),
         });
     }
-    install(ctx, &files, "Minecraft", &Value::Null).await?;
+    install(ctx, &files, label, &Value::Null).await?;
     for (src, dest, hash, size) in copies {
         ctx.request.check()?;
         if !matches(&dest, Some(size), Some(hash)) {
@@ -549,8 +655,23 @@ pub async fn prepare(
         ),
         "Неофициальный адрес клиента Minecraft"
     );
+    let mut files = libraries(&ctx.shared, &base, &Value::Null)?.files;
+    let log = &base["logging"]["client"]["file"];
+    if log.is_object() {
+        let target = safe_join(
+            &ctx.shared,
+            &Path::new("assets/log_configs").join(segment(text(log, "id")?)?),
+        )?;
+        files.push(artifact(target, log)?);
+    }
+    let [client_label, files_label] = game_labels(
+        &ctx.shared,
+        &base,
+        ctx.desc.client.is_empty().then_some(&client),
+        &files,
+    );
     if ctx.desc.client.is_empty() {
-        client.ensure(ctx, "Minecraft").await?;
+        client.ensure(ctx, &client_label).await?;
     } else {
         let source = safe_join(&ctx.request.pack, Path::new(&ctx.desc.client))?;
         ensure!(
@@ -568,19 +689,11 @@ pub async fn prepare(
         }
     }
     paths.insert(dest.clone());
-    let mut files = libraries(&ctx.shared, &base, &Value::Null)?.files;
-    let log = &base["logging"]["client"]["file"];
-    if log.is_object() {
-        let target = safe_join(
-            &ctx.shared,
-            &Path::new("assets/log_configs").join(segment(text(log, "id")?)?),
-        )?;
-        files.push(artifact(target, log)?);
-    }
-    install(ctx, &files, "Minecraft", &mirrors).await?;
+    install(ctx, &files, &files_label, &mirrors).await?;
     paths.extend(files.into_iter().map(|f| f.dest));
-    let virtual_assets = assets(ctx, &base, &mut paths, &old).await?;
-    let child = loaders::prepare(ctx, components, java, &base, &old, &mut paths).await?;
+    let virtual_assets = assets(ctx, &base, &mut paths, &old, &files_label).await?;
+    let (child, loader_files) =
+        loaders::prepare(ctx, components, java, &base, &old, &mut paths).await?;
     let id = if child.is_null() {
         game.clone()
     } else {
@@ -588,7 +701,7 @@ pub async fn prepare(
     };
     let mut libs = libraries(&ctx.shared, &base, &child)?;
     bind_libraries(ctx, &old, &mut libs.files).await?;
-    install(ctx, &libs.files, ctx.desc.loader_name(), &mirrors).await?;
+    install(ctx, &libs.files, &loader_files, &mirrors).await?;
     paths.extend(libs.files.iter().map(|f| f.dest.clone()));
     let natives = safe_join(
         &ctx.shared,

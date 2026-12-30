@@ -175,17 +175,17 @@ impl FileSpec {
         if self.valid() {
             return Ok(());
         }
-        let counter = AtomicU64::new(0);
-        self.download(ctx, &|delta| {
-            let done = counter.fetch_add(delta, Ordering::Relaxed) + delta;
-            ctx.report(label, done, self.size.unwrap_or(0))
+        self.download(ctx, &|done, expected| {
+            ctx.report_bytes(label, done, expected.unwrap_or(0))
         })
         .await
     }
+    /// Reports absolute retained bytes for this file. A discarded attempt,
+    /// including a failed mirror, relinquishes its contribution to a batch.
     pub async fn download(
         &self,
         ctx: &Preparation<'_>,
-        on_bytes: &(dyn Fn(u64) + Send + Sync),
+        on_bytes: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<()> {
         ctx.request.check()?;
         ensure!(
@@ -210,24 +210,33 @@ impl FileSpec {
         fs::create_dir_all(parent)?;
         for attempt in 0..3 {
             ctx.request.check()?;
+            let counter = AtomicU64::new(0);
+            on_bytes(0, self.size);
             match ctx
                 .http
-                .download(
+                .download_measured(
                     source.as_str(),
                     &self.dest,
                     self.size,
                     self.digest.as_deref(),
                     &ctx.request.cancel,
-                    on_bytes,
+                    &|delta, expected| {
+                        on_bytes(
+                            counter.fetch_add(delta, Ordering::Relaxed) + delta,
+                            expected,
+                        )
+                    },
                 )
                 .await
             {
                 Ok(()) => return Ok(()),
                 Err(err) if attempt == 2 => {
+                    on_bytes(0, self.size);
                     return Err(err)
                         .with_context(|| format!("Ошибка загрузки {}", self.dest.display()));
                 }
                 Err(_) => {
+                    on_bytes(0, self.size);
                     ctx.request.check()?;
                     tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
                 }

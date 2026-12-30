@@ -244,7 +244,9 @@ pub async fn ensure(ctx: &Preparation<'_>, c: &Components) -> Result<PathBuf> {
         size > 0 && size <= 1024 << 20,
         "Неизвестный размер архива Java"
     );
-    if !matches(&archive, Some(size), Some(hash)) {
+    let download = !matches(&archive, Some(size), Some(hash));
+    let [fetch, install] = crate::stage_labels("Java", download);
+    if download {
         free_space(&installs, size)?;
         let mut errors = Vec::new();
         for value in pin["downloadUris"]
@@ -261,7 +263,7 @@ pub async fn ensure(ctx: &Preparation<'_>, c: &Components) -> Result<PathBuf> {
                 "Неизвестный поставщик Java"
             );
             let spec = FileSpec::pinned(archive.clone(), uri.as_str(), size, hash)?;
-            match spec.ensure(ctx, "Java").await {
+            match spec.ensure(ctx, &fetch).await {
                 Ok(()) => break,
                 Err(e) => {
                     ctx.request.check()?;
@@ -285,7 +287,7 @@ pub async fn ensure(ctx: &Preparation<'_>, c: &Components) -> Result<PathBuf> {
         .context("Неизвестный размер Java")?;
     free_space(&installs, required)?;
     let stage = OwnedPath::directory(&installs, ".install")?;
-    ctx.report("Java", 0, 0);
+    ctx.report(&install, 0, 0);
     let cancel = ctx.request.cancel.clone();
     let prefix = prefix.to_owned();
     let disk = ctx.http.limits().disk().await;

@@ -58,20 +58,24 @@ async fn same_size_and_mtime_cannot_authorize_an_asset_or_derived_copy() -> Resu
     }});
     let base = json!({"assetIndex":{"id":"test"}});
     let mut files = BTreeSet::new();
-    assert!(assets(&ctx, &base, &mut files, &old).await?);
+    assert!(assets(&ctx, &base, &mut files, &old, "Minecraft").await?);
     let virtual_copy = ctx.shared.join("assets/virtual/test/sound/test.ogg");
     let resource_copy = ctx.shared.join("resources/sound/test.ogg");
     for p in [&virtual_copy, &resource_copy] {
         assert_eq!(fs::read(p)?, content);
         alter_without_touching_size_or_time(p)?;
     }
-    assert!(assets(&ctx, &base, &mut files, &old).await?);
+    assert!(assets(&ctx, &base, &mut files, &old, "Minecraft").await?);
     alter_without_touching_size_or_time(&object)?;
-    assert!(assets(&ctx, &base, &mut files, &old).await.is_err());
+    assert!(
+        assets(&ctx, &base, &mut files, &old, "Minecraft")
+            .await
+            .is_err()
+    );
     for p in [&virtual_copy, &resource_copy] {
         assert_eq!(fs::read(p)?, content);
     }
     write_atomic(&object, content)?;
-    assert!(assets(&ctx, &base, &mut files, &old).await?);
+    assert!(assets(&ctx, &base, &mut files, &old, "Minecraft").await?);
     Ok(())
 }

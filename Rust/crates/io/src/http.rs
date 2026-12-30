@@ -318,7 +318,7 @@ impl Http {
                 size: None,
                 hash: None,
                 path: None,
-                progress: &|_| {},
+                progress: &|_, _| {},
             },
             cancel,
         )
@@ -332,6 +332,22 @@ impl Http {
         digest: Option<&str>,
         cancel: &AtomicBool,
         progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<()> {
+        self.download_measured(url, destination, size, digest, cancel, &|delta, _| {
+            progress(delta)
+        })
+        .await
+    }
+    /// Same transfer, exposing its verified expected length on each chunk.
+    /// Profiles without a size can use the existing response's Content-Length.
+    pub async fn download_measured(
+        &self,
+        url: &str,
+        destination: &Path,
+        size: Option<u64>,
+        digest: Option<&str>,
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<()> {
         self.transfer(
             url,
@@ -431,7 +447,7 @@ impl Http {
             } else {
                 buf.extend_from_slice(&chunk)
             }
-            (options.progress)(chunk.len() as u64);
+            (options.progress)(chunk.len() as u64, expected);
         }
         ensure!(
             expected.is_none_or(|v| v == slot.bytes),
@@ -454,7 +470,7 @@ struct Request<'a> {
     size: Option<u64>,
     hash: Option<&'a str>,
     path: Option<&'a Path>,
-    progress: &'a (dyn Fn(u64) + Send + Sync),
+    progress: &'a (dyn Fn(u64, Option<u64>) + Send + Sync),
 }
 struct Proof {
     one: Option<Sha1>,

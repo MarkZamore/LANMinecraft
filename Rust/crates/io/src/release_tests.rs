@@ -114,12 +114,38 @@ impl Fixture {
                     hash: None,
                     size: None,
                     max_bytes: 1024,
-                    progress,
+                    progress: &|delta, _| progress(delta),
                 },
                 cancel,
             )
             .await
     }
+}
+
+#[tokio::test]
+async fn download_progress_exposes_the_response_size_when_the_manifest_has_none() -> Result<()> {
+    let f = Fixture::new(vec![reply("/direct", 200, b"client")]).await?;
+    let received = std::sync::atomic::AtomicU64::new(0);
+    let data = f
+        .http
+        .transfer_from(
+            f.direct.clone(),
+            Request {
+                path: None,
+                hash: None,
+                size: None,
+                max_bytes: 1024,
+                progress: &|delta, expected| {
+                    assert_eq!(expected, Some(6));
+                    received.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+                },
+            },
+            &AtomicBool::new(false),
+        )
+        .await?;
+    assert_eq!(data, b"client");
+    assert_eq!(received.into_inner(), 6);
+    f.server.await?
 }
 
 #[tokio::test]
@@ -137,7 +163,7 @@ async fn direct_http_failures_keep_codes_but_not_validation_errors() -> Result<(
                 hash: None,
                 size: None,
                 max_bytes: 2,
-                progress: &|_| {},
+                progress: &|_, _| {},
             },
             &stop,
         )
