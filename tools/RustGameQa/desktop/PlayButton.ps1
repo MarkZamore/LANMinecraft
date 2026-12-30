@@ -67,7 +67,8 @@ public static class PrivateDesktop {
         try {
             $button = Find-QANode $kind::Button $caption
             if ($button -and $button.Current.IsEnabled -eq ($Mode -ne 'Running') -and
-                (Find-QANode $kind::ComboBox 'Сборка Minecraft Java Edition') -and
+                ((Find-QANode $kind::ComboBox 'Сборка Minecraft Java Edition*') -or
+                    (Find-QANode $kind::ComboBox 'Сборка Minecraft Java Edition')) -and
                 (Find-QANode $kind::Edit 'Имя ExamplePlayer') -and (Find-QANode $kind::Edit 'Память 4 ГБ')) {
                 break
             }

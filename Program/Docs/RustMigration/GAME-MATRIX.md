@@ -1,20 +1,20 @@
 # Вход, сохранение и повторное открытие мира
 
-В реестре подтверждены две отдельные сессии для **17 из 25** ревизий [закреплённого каталога](PACK-MATRIX-SHA256.json). Каждая строка с числами соответствует двум запускам игры на Java с реальными модами. Столбцы показывают игровое время из сохранённого уровня в тиках. Прочерк означает отсутствие двух подтверждённых сохранений именно на указанной ревизии. [Проверки установки и ремонта](PACK-MATRIX.md) учитываются отдельно.
+В реестре подтверждены две отдельные сессии для **25 из 25** ревизий [закреплённого каталога](PACK-MATRIX-SHA256.json). Каждая строка с числами соответствует двум запускам игры на Java с реальными модами. Столбцы показывают игровое время из сохранённого уровня в тиках. Прочерк означает отсутствие двух подтверждённых сохранений именно на указанной ревизии. [Проверки установки и ремонта](PACK-MATRIX.md) учитываются отдельно.
 
 | ID | Сборка | Вход | После выхода | После повторного входа и выхода |
 |---:|---|---|---:|---:|
-| 1 | All the Mods 10 | — | — | — |
-| 5 | All the Mods 9 | — | — | — |
-| 6 | All the Mods 9 Modified | — | — | — |
+| 1 | All the Mods 10 | QuickPlay | 21 | 94 |
+| 5 | All the Mods 9 | QuickPlay | 270 | 521 |
+| 6 | All the Mods 9 Modified | QuickPlay | 1786 | 3412 |
 | 27 | Adventure in Orbit | QuickPlay | 6 | 8 |
 | 7 | Awakening Of The Titans | QuickPlay | 242 | 472 |
 | 4 | Caves and Dungeons | QuickPlay | 165 | 284 |
 | 23 | Fear Nightfall | QuickPlay | 429 | 960 |
 | 17 | Antimatter Chemistry Reforged | QuickPlay | 2 | 4 |
 | 22 | Clayblock | QuickPlay | 234 | 451 |
-| 19 | Desolate Planet | — | — | — |
-| 20 | Escape The End | — | — | — |
+| 19 | Desolate Planet | QuickPlay | 7 | 9 |
+| 20 | Escape The End | QuickPlay | 142 | 270 |
 | 12 | FTB Inferno | forge118 | 133 | 274 |
 | 15 | Liminal Industries | QuickPlay | 94 | 163 |
 | 21 | Reclamation | QuickPlay | 76 | 180 |
@@ -25,10 +25,10 @@
 | 25 | Better Vanilla | QuickPlay | 212 | 375 |
 | 11 | Hide and Hunt | QuickPlay | 212 | 424 |
 | 3 | Minecraft Java Edition | QuickPlay | 205 | 415 |
-| 26 | Sweetie Pack | — | — | — |
+| 26 | Sweetie Pack | QuickPlay | 29 | 32 |
 | 14 | All in One | forge165 | 66 | 137 |
-| 13 | All the Mods 10 To the Sky | — | — | — |
-| 16 | Beebeeblock | — | — | — |
+| 13 | All the Mods 10 To the Sky | QuickPlay | 3 | 6 |
+| 16 | Beebeeblock | QuickPlay | 6 | 10 |
 
 ## Метод
 

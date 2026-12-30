@@ -1,4 +1,121 @@
 {
+  "minecraft-1": {
+    "id": "minecraft-1",
+    "name": "All the Mods 10",
+    "sha256": "2f796b3562dc6db48fdebf80f1a285d2cb17cf7c3119766eebc4068d0b95a93a",
+    "revision": "2a1ad92efcef4b0ce90743005ec83f5125f380ac",
+    "profile": "release",
+    "packHash": "9068162a95e5975afe76d15f4282eb533d631cd831db3915ac5e1050b10bb42a",
+    "seconds": 664.41,
+    "heapGiB": 8,
+    "worlds": [
+      {
+        "durationMs": 315837,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "de2cd3a70274058bbcf11a01713368552fbf565562321e837992df6e4b6fd2af",
+        "ticks": 21,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 195918,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "7bb07aadc7c1f019d8c1c4714d8b6dd45e0cb72f2fe9838bdd0945ee44f9b199",
+        "ticks": 94,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "5d1542d44f3c71a9f6878372699a4f467482b8a517f798b571f25a92ea7daaa4",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-5": {
+    "id": "minecraft-5",
+    "name": "All the Mods 9",
+    "sha256": "2f796b3562dc6db48fdebf80f1a285d2cb17cf7c3119766eebc4068d0b95a93a",
+    "revision": "ab40aa7c438f27563ecb0836666f3bad62d9dd5d",
+    "profile": "release",
+    "packHash": "8cfd03fe33a8cb4904e5fdad25252bafeedd6c3c47794925262d862b8433485a",
+    "seconds": 670.09,
+    "heapGiB": 8,
+    "worlds": [
+      {
+        "durationMs": 236592,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "d6c78878763646296a2b792fede9a371ddd365b0191ae24e980a7b34d5e39d7e",
+        "ticks": 270,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 200834,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "7c7d74f42c88791c5b978065d5d2ecf8c2521ad3f1c264c7ffea15902f25bdaa",
+        "ticks": 521,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "e9eb57e93b0cde58e7539327624669c1f36cd8f55d43bf887e58c82d4039e5e1",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-6": {
+    "id": "minecraft-6",
+    "name": "All the Mods 9 Modified",
+    "sha256": "2f796b3562dc6db48fdebf80f1a285d2cb17cf7c3119766eebc4068d0b95a93a",
+    "revision": "3179444ce4b3345b72c866bcdca0405e58ce5251",
+    "profile": "release",
+    "packHash": "d727d07ce778435f80be050682cd25f4336d5f2b48bc27d8c355d45e9f63fdfa",
+    "seconds": 653.06,
+    "heapGiB": 8,
+    "worlds": [
+      {
+        "durationMs": 309910,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "e014b090adb3be573c105f94ffda6ccf418f1f713e11da3963d6fe7732fdde50",
+        "ticks": 1786,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 249652,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "510e3e43b24aa8f72f6c2d90c5df9bac08b862041f2d8a897a3471688519ab8c",
+        "ticks": 3412,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "41024de2fa6d66291c144fb639dae6115a00ab389913352b3fc1b04e29218b8d",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
   "minecraft-27": {
     "id": "minecraft-27",
     "name": "Adventure in Orbit",
@@ -217,6 +334,84 @@
         "allDimensionsSaved": true,
         "allChunksSaved": true,
         "soulUnloadAfterSave": true
+      }
+    ]
+  },
+  "minecraft-19": {
+    "id": "minecraft-19",
+    "name": "Desolate Planet",
+    "sha256": "2f796b3562dc6db48fdebf80f1a285d2cb17cf7c3119766eebc4068d0b95a93a",
+    "revision": "a7f699cff9565bfae4bff7b283843b67dd72edf2",
+    "profile": "release",
+    "packHash": "37ca38dacb0ffe1ca9437d7748ee5d0ca0ada3e7c48edcaa4767890a233f0c45",
+    "seconds": 261.3,
+    "heapGiB": 6,
+    "worlds": [
+      {
+        "durationMs": 123281,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "dd7557998b800c419eda468904c10ac4376f4fbd8bb28a801f55ac5c8efbef50",
+        "ticks": 7,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 111984,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "01096595ada47319b657048c1fb083541072925245419585ef8763060d798b7f",
+        "ticks": 9,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "f1fb3c97936c79a860aba65227eef0d883e02daa96db00b516b29db3b48dd0ad",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-20": {
+    "id": "minecraft-20",
+    "name": "Escape The End",
+    "sha256": "2f796b3562dc6db48fdebf80f1a285d2cb17cf7c3119766eebc4068d0b95a93a",
+    "revision": "56d52d97a2735b8783acf7ab7a8b8421fefbe45b",
+    "profile": "release",
+    "packHash": "251e66c743888bd093e0b9ae12b32080cc977f50d7953dc0e5b2d368f2fb8d2e",
+    "seconds": 313.8,
+    "heapGiB": 6,
+    "worlds": [
+      {
+        "durationMs": 159546,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "73d8ad5e658860da1dc4ffa41c6529f239fea9e9cffa6474668c8e79b6c84ee7",
+        "ticks": 142,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 56064,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "1c00803bf558b4c3abf46d7ad0904c943a7519432b967980119f2411ba437482",
+        "ticks": 270,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "77dd624b573d530c4a6583d9dcf047fe9894efc257ca3eed55043118c997bd02",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
       }
     ]
   },
@@ -606,6 +801,45 @@
       }
     ]
   },
+  "minecraft-26": {
+    "id": "minecraft-26",
+    "name": "Sweetie Pack",
+    "sha256": "2f796b3562dc6db48fdebf80f1a285d2cb17cf7c3119766eebc4068d0b95a93a",
+    "revision": "2faafb883635366ac63a4d46a36385aea377ce56",
+    "profile": "release",
+    "packHash": "18f9f97e3e0a9411f5e0ad86b68e9a54a175d12fe27598032032664859ee6142",
+    "seconds": 260.58,
+    "heapGiB": 6,
+    "worlds": [
+      {
+        "durationMs": 121960,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "48e1ebcfc96e8e5f7b444321e0996ef5cb0bfea5d81c79a3ce684d67761c7930",
+        "ticks": 29,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 57816,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "bf8fa1652fa8813e98a38497593d936e032caae81a6a737e70fb652a61ccd8e7",
+        "ticks": 32,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "2003589fba9596ab60813200d08703feced7853f2a2fdb1bd8165fc205c4ae8e",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
   "minecraft-14": {
     "id": "minecraft-14",
     "name": "All in One",
@@ -633,6 +867,84 @@
       }
     ],
     "logSHA256": "89d965d3edb31448ca78e19b4eb180fee34e8ae01965e28f8643b2e66e9741b8",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-13": {
+    "id": "minecraft-13",
+    "name": "All the Mods 10 To the Sky",
+    "sha256": "2f796b3562dc6db48fdebf80f1a285d2cb17cf7c3119766eebc4068d0b95a93a",
+    "revision": "312db1f7c1af2f784c683559dd40fabaf30e2e0d",
+    "profile": "release",
+    "packHash": "629118d99e65e29a11c98508007478d390852393a781f8c45b0a5d6a3033170a",
+    "seconds": 489.44,
+    "heapGiB": 8,
+    "worlds": [
+      {
+        "durationMs": 155261,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "5970f6f1a0552b92aeb850a1b5a6758ec02a9772c3ee4f8a6293f11a82535144",
+        "ticks": 3,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 129393,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "47e9a3b88d0741e6c7a6fe6297fb61fc7cb10073540ff70536c390f03b39aa1e",
+        "ticks": 6,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "6a46fb695fe92b3e2abe14cae456f2785b5801d7c3c4e061796ef639f1473029",
+    "shutdown": [
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      },
+      {
+        "Saving players": 1,
+        "Saving worlds": 1
+      }
+    ]
+  },
+  "minecraft-16": {
+    "id": "minecraft-16",
+    "name": "Beebeeblock",
+    "sha256": "2f796b3562dc6db48fdebf80f1a285d2cb17cf7c3119766eebc4068d0b95a93a",
+    "revision": "6906aa1f245338a44c1c727b485528c1bce2f784",
+    "profile": "release",
+    "packHash": "b897342688b9b73b14bb8bc39a6fe65b4de96e009e8de5ae4990abdc6fb85225",
+    "seconds": 500.0,
+    "heapGiB": 8,
+    "worlds": [
+      {
+        "durationMs": 152547,
+        "mode": "quickplay",
+        "pass": 1,
+        "sha256": "6bc7cfed1584990c22c2747ffbc9bcb851085e101e433490530289437acb222e",
+        "ticks": 6,
+        "world": "QuickPlay-QA"
+      },
+      {
+        "durationMs": 145054,
+        "mode": "quickplay",
+        "pass": 2,
+        "sha256": "9f3a9d1575f49f6251159e065d3aa3f067e5f04e5bc4bae49479785386b4df13",
+        "ticks": 10,
+        "world": "QuickPlay-QA"
+      }
+    ],
+    "logSHA256": "722b210403c3f7ff943ae0c4d535d527cd47dd83fc9b3468eddf89abd8cee39e",
     "shutdown": [
       {
         "Saving players": 1,

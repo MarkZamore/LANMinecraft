@@ -15,53 +15,94 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(test)]
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME},
+    Foundation::{ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::*,
 };
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "PascalCase")]
 pub struct GameSession {
+    #[serde(alias = "processId")]
     pub process_id: u32,
+    #[serde(alias = "startedUtc")]
     pub started_utc: DateTime<Utc>,
+    #[serde(alias = "packRelativePath")]
     pub pack_relative_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        alias = "playtimeRepository",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub playtime_repository: Option<String>,
-    #[serde(default)]
+    #[serde(alias = "componentHashes", default)]
     pub component_hashes: Vec<String>,
-    #[serde(default)]
+    #[serde(alias = "componentRevision", default)]
     pub component_revision: Option<String>,
 }
 
 fn probe(pid: u32) -> Result<Option<DateTime<Utc>>> {
+    // A monitor may keep the process object and PID after the JVM exits.
+    // Test the same handle before and after the image/time queries: the
+    // image can stop being available while the process is shutting down.
+    // SAFETY: the PID is numeric. The resulting handle is owned exactly once.
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if raw.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    // SAFETY: OpenProcess returned a non-null owned handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let exited = || -> std::io::Result<bool> {
+        // SAFETY: the process handle remains live and has SYNCHRONIZE access.
+        match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    if exited()? {
+        return Ok(None);
+    }
     let mut started = FILETIME::default();
-    let mut exited = started;
+    let mut end = started;
     let mut kernel = started;
     let mut user = started;
     let mut wide = vec![0; 32768];
     let mut count = wide.len() as u32;
-    // SAFETY: handle is used only for queries and closed once on every successful open.
+    // SAFETY: the handle and writable result buffers live through both queries.
     let valid = unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(87) {
-                return Ok(None);
-            }
-            return Err(error.into());
-        }
-        let ok = GetProcessTimes(handle, &mut started, &mut exited, &mut kernel, &mut user) != 0
-            && QueryFullProcessImageNameW(handle, 0, wide.as_mut_ptr(), &mut count) != 0;
-        CloseHandle(handle);
-        ok
+        GetProcessTimes(
+            handle.as_raw_handle(),
+            &mut started,
+            &mut end,
+            &mut kernel,
+            &mut user,
+        ) != 0
+            && QueryFullProcessImageNameW(handle.as_raw_handle(), 0, wide.as_mut_ptr(), &mut count)
+                != 0
     };
+    if exited()? {
+        return Ok(None);
+    }
     ensure!(valid, "Не удалось проверить игровой процесс");
     if !Path::new(&String::from_utf16_lossy(&wide[..count as usize]))
         .file_name()
@@ -76,6 +117,70 @@ fn probe(pid: u32) -> Result<Option<DateTime<Utc>>> {
         (unix % 10_000_000) as u32 * 100,
     ))
 }
+
+fn same_start(session: &GameSession, start: DateTime<Utc>) -> bool {
+    (session.started_utc - start)
+        .num_milliseconds()
+        .unsigned_abs()
+        < 1500
+}
+
+// 558 retired stale notes during discovery. A restarted launcher no longer
+// owns the original child handle, so recheck the exact file AND process.
+fn retire_closed(root: &Path, path: &Path, id: u32, observed: Option<DateTime<Utc>>) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ, FileDispositionInfo,
+        GetFileInformationByHandle, SetFileInformationByHandle,
+    };
+    ensure!(
+        id != 0
+            && path
+                .file_name()
+                .is_some_and(|n| n == format!("{id}.json").as_str())
+    );
+    let _parents = lm_io::guard_existing_parents(root, path)?;
+    let mut file = File::options()
+        .access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file stays open and info is writable throughout the call.
+    ensure!(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0);
+    ensure!(info.nNumberOfLinks == 1 && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0);
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.len() <= 1 << 20);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let session: GameSession =
+        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
+    segment(&session.pack_relative_path)?;
+    ensure!(
+        session.process_id == id
+            && session.started_utc.timestamp() > 0
+            && session.started_utc <= Utc::now()
+    );
+    ensure!(observed.is_none_or(|start| !same_start(&session, start)) && probe(id)? == observed);
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: delete only this verified handle, never a reopened path. The
+    // sharing mode excludes both replacement and mutation during validation.
+    ensure!(
+        unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                std::ptr::from_ref(&disposition).cast(),
+                size_of_val(&disposition) as u32,
+            )
+        } != 0
+    );
+    Ok(())
+}
+
+/// Enumerate live clients. Retire confirmed stale notes on a best-effort
+/// basis, preserving errors that prevent verification of a running game.
 pub fn live_sessions(root: &Path) -> Result<Vec<GameSession>> {
     let dir = safe_join(root, Path::new("Personal/ClientSessions"))?;
     let mut sessions = Vec::new();
@@ -84,7 +189,7 @@ pub fn live_sessions(root: &Path) -> Result<Vec<GameSession>> {
     }
     for item in fs::read_dir(&dir)? {
         let item = item?;
-        let path = safe_join(&dir, Path::new(&item.file_name()))?;
+        let path = item.path();
         if path.extension().is_none_or(|s| s != "json") {
             continue;
         }
@@ -95,20 +200,100 @@ pub fn live_sessions(root: &Path) -> Result<Vec<GameSession>> {
         else {
             continue;
         };
-        let Some(start) = probe(id)? else { continue };
+        let Some(start) = probe(id)? else {
+            let _ = retire_closed(root, &path, id, None);
+            continue;
+        };
+        let path = safe_join(&dir, Path::new(&item.file_name()))?;
         let session: GameSession = serde_json::from_value(json_file(&path, 1 << 20)?)?;
-        if id == session.process_id
-            && (session.started_utc - start)
-                .num_milliseconds()
-                .unsigned_abs()
-                < 1500
-        {
+        if id == session.process_id && same_start(&session, start) {
             segment(&session.pack_relative_path)?;
             sessions.push(session);
+        } else if id == session.process_id {
+            let _ = retire_closed(root, &path, id, Some(start));
         }
     }
     Ok(sessions)
 }
+
+#[test]
+fn exited_session_with_retained_process_handle_is_not_live() -> Result<()> {
+    use std::{os::windows::fs::OpenOptionsExt, process::Command};
+
+    const HELPER: &str = "java-session-held-test.exe";
+    let exe = std::env::current_exe()?;
+    if exe.file_name().unwrap() == HELPER {
+        // The test parent's wait closes this pipe, ending our synthetic client.
+        std::io::stdin().read_to_end(&mut Vec::new())?;
+        return Ok(());
+    }
+    let root = OwnedPath::directory(exe.parent().unwrap(), "session-probe")?;
+    let helper = root.0.join(HELPER);
+    fs::copy(exe, &helper)?;
+    let mut child = Command::new(helper)
+        .args([
+            "--exact",
+            "process::exited_session_with_retained_process_handle_is_not_live",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    let start = probe(pid)?.context("The test child is not live")?;
+    let path = root.0.join(format!("Personal/ClientSessions/{pid}.json"));
+    let record = serde_json::json!({
+        "ProcessId": pid, "StartedUtc": start, "PackRelativePath": "QA"
+    });
+    write_json(&path, &serde_json::json!({}))?;
+    assert!(live_sessions(&root.0).is_err());
+    let mut legacy = serde_json::json!({
+        "processId": pid, "startedUtc": start, "packRelativePath": "QA",
+        "playtimeRepository": "Test"
+    });
+    write_json(&path, &legacy)?;
+    assert_eq!(
+        live_sessions(&root.0)?[0].playtime_repository.as_deref(),
+        Some("Test")
+    );
+    legacy["ProcessId"] = 0.into();
+    write_json(&path, &legacy)?;
+    assert!(live_sessions(&root.0).is_err());
+    assert_eq!(json_file(&path, 1 << 20)?, legacy);
+    write_json(&path, &record)?;
+    // Simulate a fresh session being registered between the initial probe
+    // and the attempt to discard a previous note for the same PID.
+    assert!(retire_closed(&root.0, &path, pid, None).is_err());
+    assert!(retire_closed(&root.0, &path, pid, Some(start)).is_err());
+    assert_eq!(live_sessions(&root.0)?.len(), 1);
+    assert!(child.wait()?.success());
+    // SAFETY: Child still owns a process handle even after wait() returned.
+    assert_eq!(
+        unsafe { WaitForSingleObject(child.as_raw_handle(), 0) },
+        WAIT_OBJECT_0
+    );
+    let held = File::options().read(true).share_mode(1).open(&path)?;
+    assert!(live_sessions(&root.0)?.is_empty());
+    assert_eq!(json_file(&path, 1 << 20)?, record);
+    drop(held);
+    let link = path.with_extension("other");
+    fs::hard_link(&path, &link)?;
+    assert!(live_sessions(&root.0)?.is_empty() && path.exists());
+    fs::remove_file(link)?;
+    for broken in [
+        serde_json::json!({}),
+        serde_json::json!({"ProcessId":0, "StartedUtc":start, "PackRelativePath":"QA"}),
+        serde_json::json!({"ProcessId":pid, "StartedUtc":start, "PackRelativePath":".."}),
+    ] {
+        write_json(&path, &broken)?;
+        assert!(live_sessions(&root.0)?.is_empty());
+        assert_eq!(json_file(&path, 1 << 20)?, broken);
+    }
+    write_json(&path, &record)?;
+    assert!(live_sessions(&root.0)?.is_empty() && !path.exists());
+    drop(child);
+    Ok(())
+}
+
 struct Console {
     file: Option<File>,
     bytes: u64,

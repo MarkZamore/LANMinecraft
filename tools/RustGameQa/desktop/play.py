@@ -36,7 +36,9 @@ INSTANCE = PERSONAL / "Instances" / PACK
 WORLD = MC / "Worlds" / PACK / "QuickPlay-QA"
 LATEST = INSTANCE / "logs/latest.log"
 MAIN = "LANMinecraft.Rust.MainWindow"
-GAME = "GLFW30"
+# This fixture pins client 26.3. SDL creates two hidden helpers alongside
+# the one visible game window. Bind only the latter to the Java process.
+GAME = "SDL_app"
 OBSERVER = "LANMinecraft.Playtime"
 GIB = 1 << 30
 
@@ -245,7 +247,7 @@ def watch(group, app, pin, invoked):
         game.check()
         return game.window(GAME) if joined() else None
 
-    hwnd = wait(240, world_window, "no joined GLFW client")
+    hwnd = wait(240, world_window, "no joined SDL client")
     others = group.pids() - {app.pid, game.pid}
     require(len(others) == 1, "expected one playtime observer")
     observer = group.attach(others.pop(), EXE)
@@ -287,6 +289,8 @@ def exercise(group, sha, pin):
     second, window = open_launcher(group, sha)
     button(second, window, sha, "Running")
     require(session() == session_data and game.window(GAME) == client, "different game")
+    require(not document(PERSONAL / "settings.json").get("selectedWorldRelativePath"),
+            "automatic selection saved while the JVM is running")
     resumed = checkpoint(game, observer, start, recorded())
     require(group.pids() == {second.pid, game.pid, observer.pid}, "duplicate observer")
     # Bound the final checkpoint with exactly the observer's own clock.
@@ -307,8 +311,14 @@ def exercise(group, sha, pin):
     # membership disappears. Keep the bound short, never accept a live child.
     wait(5, lambda: not group.pids(), "unfinished shutdown")
     require(recorded() == total, "counter changed after shutdown")
+    settings = document(PERSONAL / "settings.json")
+    profile(settings)
+    require(settings.get("selectedWorldRelativePath") == str(WORLD.relative_to(MC / "Worlds")),
+            "missing automatic selection after exit")
+    require(not any(plain(SESSIONS).glob("*.json")), "finished session was not retired")
     return dict(result, launcherSha256=sha, javaSha256=pin, playInvocations=1,
-                resumedSameSession=True, idleAfterExit=True, detachedMs=detached,
+                resumedSameSession=True, idleAfterExit=True, worldSelectedAfterExit=True,
+                sessionRetired=True, detachedMs=detached,
                 beforeDetachedMs=prior, resumedMs=resumed, totalMs=total,
                 elapsedBoundsMs=[lower, upper])
 

@@ -421,7 +421,12 @@ impl Controller {
         Ok(())
     }
     fn reload_worlds(&mut self) -> Result<()> {
-        let worlds = lm_worlds::list_worlds(&self.mc, self.context().as_ref())?;
+        // The JVM can be between creating level.dat and taking session.lock.
+        // Keep discovery read-only until exited() reloads the final selection.
+        let idle = !self.model.running && !self.model.preparing;
+        let context = if idle { self.context() } else { None };
+        let worlds = lm_worlds::list_worlds(&self.mc, context.as_ref())
+            .context("Чтение списка миров из Worlds")?;
         if worlds != self.worlds {
             self.worlds = worlds;
             self.model.worlds = world_labels(&self.worlds, &self.model.library);
@@ -438,15 +443,24 @@ impl Controller {
             .or_else(|| ids.first())
             .map(|w| w.id.clone())
             .unwrap_or_default();
-        if self.catalog_ready
-            && !selected.is_empty()
-            && selected.to_lowercase() != saved.to_lowercase()
-        {
-            self.settings.data["selectedWorldRelativePath"] = selected.clone().into();
-            self.settings.save()?;
-        }
         self.changed |= self.model.selected_world != selected;
         self.model.selected_world = selected;
+        if idle
+            && self.catalog_ready
+            && !self.model.selected_world.is_empty()
+            && self.model.selected_world.to_lowercase() != saved.to_lowercase()
+        {
+            let prior = std::mem::replace(
+                &mut self.settings.data["selectedWorldRelativePath"],
+                self.model.selected_world.clone().into(),
+            );
+            if let Err(error) = self.settings.save() {
+                // A failed write is not a new preference. Retry from the
+                // previous on-disk selection during the next refresh.
+                self.settings.data["selectedWorldRelativePath"] = prior;
+                return Err(error).context("Сохранение выбора мира в Personal/settings.json");
+            }
+        }
         Ok(())
     }
     pub(crate) fn refresh_times(&mut self) {
@@ -679,7 +693,107 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::Profile;
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn open(profile: &Profile, running: bool) -> Result<Controller> {
+        let (mut app, _) = load_controller(
+            &profile.0,
+            &profile.0,
+            &profile.0.join("background.png"),
+            running,
+            false,
+            crate::startup::StartupTrace::begin(),
+        )?;
+        app.account = Some(Account::new(
+            lm_steam::SteamId::new(76_561_197_960_265_729).unwrap(),
+            "ExamplePlayer".into(),
+        ));
+        app.catalog_ready = true;
+        app.startup = false;
+        Ok(app)
+    }
+
+    #[tokio::test]
+    async fn running_scan_and_reopen_are_read_only_until_the_game_exits() -> Result<()> {
+        let profile = Profile::create("список при игре")?;
+        let mut app = open(&profile, true)?;
+        let world = app.mc.join("Worlds/Мой клиент/QuickPlay-QA");
+        let settings = app.mc.join("Personal/settings.json");
+        let before = fs::read(&settings)?;
+        write_atomic(&world.join("level.dat"), b"seed")?;
+        write_atomic(&world.join("session.lock"), b"game")?;
+        let game = fs::File::options()
+            .read(true)
+            .write(true)
+            .share_mode(3)
+            .open(world.join("session.lock"))?;
+        game.try_lock()?;
+        // A locked world alone stays visible without changing player metadata.
+        assert_eq!(
+            lm_worlds::list_worlds(&app.mc, app.context().as_ref())?.len(),
+            1
+        );
+        assert!(!world.join(lm_worlds::METADATA).exists());
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&settings)?;
+        app.tick();
+        drop(held);
+        assert!(app.scan_error.is_none(), "{:?}", app.scan_error);
+        let id = r"Мой клиент\QuickPlay-QA";
+        assert_eq!(app.model.selected_world, id);
+        assert_eq!(app.settings.get("selectedWorldRelativePath"), "Старый мир");
+        assert!(!world.join(lm_worlds::METADATA).exists());
+        drop(app);
+        let mut app = open(&profile, true)?;
+        app.reload()?;
+        assert_eq!(app.model.selected_world, id);
+        assert_eq!(fs::read(&settings)?, before);
+        drop(game);
+        // The JVM can still be alive between worlds, without a busy lock.
+        app.tick();
+        assert_eq!(fs::read(&settings)?, before);
+        assert!(!world.join(lm_worlds::METADATA).exists());
+        app.model.running = false;
+        app.reload()?;
+        assert_eq!(
+            Settings::open(&app.mc)?.get("selectedWorldRelativePath"),
+            id
+        );
+        assert!(world.join(lm_worlds::METADATA).exists());
+        assert_eq!(fs::read(world.join("level.dat"))?, b"seed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn locked_settings_report_failure_and_retry_automatic_world_selection() -> Result<()> {
+        let profile = Profile::create("выбор при блокировке")?;
+        let mut app = open(&profile, false)?;
+        app.reload()?;
+        let settings = app.mc.join("Personal/settings.json");
+        write_atomic(&app.mc.join("Worlds/Мой клиент/Мир/level.dat"), b"seed")?;
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&settings)?;
+        app.tick();
+        let problem = app.scan_error.as_deref().unwrap();
+        assert!(problem.contains("os error 32"), "{problem}");
+        assert_eq!(app.settings.get("selectedWorldRelativePath"), "Старый мир");
+        assert!(problem.contains("settings.json"), "{problem}");
+        drop(held);
+        app.tick();
+        assert!(app.scan_error.is_none());
+        assert_eq!(
+            Settings::open(&app.mc)?.get("selectedWorldRelativePath"),
+            r"Мой клиент\Мир"
+        );
+        Ok(())
+    }
+
     #[test]
     fn incremental_catalog_obeys_authoritative_order_and_retirements() {
         let card = |id: &str, name: &str| Card {

@@ -4,11 +4,14 @@ use std::os::windows::{
     fs::{MetadataExt, OpenOptionsExt},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME},
+    Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, GetDiskFreeSpaceExW,
     },
-    System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject,
+    },
 };
 
 pub(crate) fn segment(s: &str) -> bool {
@@ -269,36 +272,61 @@ impl Library {
             let Ok(session) = load::<Value>(&path, 1024 * 1024) else {
                 continue;
             };
-            if !session["packRelativePath"]
-                .as_str()
-                .is_some_and(|v| eq(v, name))
+            // 558 and the Rust launcher write PascalCase. Some old markers
+            // use camelCase and omit the timestamp. Never resolve an ambiguous
+            // identity by picking whichever spelling happens to appear first.
+            if !["PackRelativePath", "packRelativePath"]
+                .iter()
+                .any(|&key| session[key].as_str().is_some_and(|v| eq(v, name)))
             {
                 continue;
             }
-            let Some(pid) = session["processId"]
-                .as_u64()
-                .and_then(|id| u32::try_from(id).ok())
-            else {
-                continue;
+            let field = |key: &str, alias: &str| match (session.get(key), session.get(alias)) {
+                (Some(_), Some(_)) => bail!("Дублирующееся поле {key} в записи запущенной игры"),
+                (a, b) => Ok(a.or(b)),
             };
+            field("PackRelativePath", "packRelativePath")?;
+            let pid = field("ProcessId", "processId")?
+                .and_then(Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+                .filter(|id| *id != 0)
+                .context("Неизвестный процесс запущенной игры")?;
+            let saved = field("StartedUtc", "startedUtc")?
+                .and_then(Value::as_str)
+                .and_then(|v| {
+                    time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                });
             // SAFETY: we only query the process and close the owned handle immediately.
             let created = unsafe {
-                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                let process = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                );
                 if process.is_null() {
-                    continue;
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                        continue;
+                    }
+                    return Err(error).context("Не удалось подтвердить завершение игры.");
                 }
                 let mut start = FILETIME::default();
                 let mut end = FILETIME::default();
                 let mut kernel = FILETIME::default();
                 let mut user = FILETIME::default();
                 let ok = GetProcessTimes(process, &mut start, &mut end, &mut kernel, &mut user);
+                let state = WaitForSingleObject(process, 0);
                 CloseHandle(process);
-                ensure!(ok != 0, "Не удалось подтвердить завершение игры.");
+                if state == WAIT_OBJECT_0 {
+                    continue;
+                }
+                ensure!(
+                    ok != 0 && state == WAIT_TIMEOUT,
+                    "Не удалось подтвердить завершение игры."
+                );
                 ((start.dwHighDateTime as u64) << 32) + start.dwLowDateTime as u64
             };
-            let saved = session["startedUtc"].as_str().and_then(|v| {
-                time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339).ok()
-            });
             ensure!(
                 saved.is_some_and(|t| ((t.unix_timestamp_nanos() / 100 + 116444736000000000)
                     - i128::from(created))
@@ -309,4 +337,68 @@ impl Library {
         }
         Ok(())
     }
+}
+
+#[test]
+fn pack_guard_recognizes_558_and_legacy_session_fields() -> Result<()> {
+    let stage = Stage::new(std::env::current_exe()?.parent().unwrap())?;
+    let lib = Library::new(&stage.0)?;
+    let id = std::process::id();
+    let file = lib.dir(&format!("Personal/ClientSessions/{id}.json"))?;
+    for mut note in [
+        json!({"PackRelativePath":"Сборка", "ProcessId":id}),
+        json!({"packRelativePath":"Сборка", "processId":id}),
+    ] {
+        save(&file, &note)?;
+        assert!(lib.stopped("сборка").is_err());
+        lib.stopped("Другая")?;
+        let key = if note.get("ProcessId").is_some() {
+            "StartedUtc"
+        } else {
+            "startedUtc"
+        };
+        note[key] = "2000-01-01T00:00:00Z".into();
+        save(&file, &note)?;
+        lib.stopped("Сборка")?; // reused PID
+        for (field, value) in [
+            ("packRelativePath", json!("Другая")),
+            ("processId", json!(0)),
+            ("startedUtc", json!("2001-01-01T00:00:00Z")),
+        ] {
+            let mut conflict = note.clone();
+            let alias = if conflict.get(field).is_some() {
+                field[..1].to_uppercase() + &field[1..]
+            } else {
+                field.to_owned()
+            };
+            conflict[alias] = value;
+            save(&file, &conflict)?;
+            assert!(lib.stopped("Сборка").is_err(), "{field}");
+            assert_eq!(load::<Value>(&file, 4096)?, conflict);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pack_guard_allows_a_signalled_process_with_an_open_handle() -> Result<()> {
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe()?;
+    let stage = Stage::new(exe.parent().unwrap())?;
+    let lib = Library::new(&stage.0)?;
+    let mut child = Command::new(exe)
+        .arg("--list")
+        .stdout(Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    assert!(child.wait()?.success());
+    let file = lib.dir(&format!("Personal/ClientSessions/{pid}.json"))?;
+    save(
+        &file,
+        &json!({"PackRelativePath":"Сборка", "ProcessId":pid}),
+    )?;
+    lib.stopped("Сборка")?;
+    assert!(file.exists());
+    drop(child);
+    Ok(())
 }
