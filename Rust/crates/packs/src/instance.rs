@@ -453,6 +453,9 @@ impl Library {
                     .split_once('/')
                     .context("Вместо каталога mods найден файл")?
                     .1;
+                if receipt.is_none() {
+                    self.metadata.check(&src, name, &stamp.sha256)?;
+                }
                 if !same {
                     if let Some(hash) = &local
                         && !old.mod_files.get(name).is_some_and(|s| eq(&s.sha256, hash))

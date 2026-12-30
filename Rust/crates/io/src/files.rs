@@ -72,7 +72,7 @@ pub fn safe_join(root: &Path, relative: &Path) -> Result<PathBuf> {
 
 // Keep all directory names stable during the operation. Windows denies a rename
 // while an ancestor handle without FILE_SHARE_DELETE remains open.
-pub(crate) fn parents(path: &Path) -> Result<Vec<File>> {
+pub fn parents(path: &Path) -> Result<Vec<File>> {
     let absolute = std::path::absolute(path)?;
     let parent = absolute.parent().context("Не задан каталог файла")?;
     let mut result = Vec::new();

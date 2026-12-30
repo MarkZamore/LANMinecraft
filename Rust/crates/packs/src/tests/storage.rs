@@ -42,6 +42,53 @@ impl Drop for Sandbox {
 const PERSONAL: &str = "Моя сборка";
 const VANILLA: &[u8] =
     br#"{"schemaVersion":1,"minecraftVersion":"1.10.2","loader":{"type":"vanilla"}}"#;
+
+#[test]
+fn personal_jar_metadata_uses_full_hash_and_never_edits_the_source() -> Result<()> {
+    let library = Sandbox::new()?;
+    let root = library.pack(PERSONAL)?;
+    put(&root, DESCRIPTOR, VANILLA)?;
+    let path = "mods/Тест.JAR";
+    let jar = under(&root, path)?;
+    let write_jar = |format: &str| -> Result<()> {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        z.start_file("pack.mcmeta", options)?;
+        let text = r#"{"pack":{"description":"${mod_id}","pack_format":VALUE}}"#;
+        z.write_all(text.replace("VALUE", format).as_bytes())?;
+        put(&root, path, &z.finish()?.into_inner())
+    };
+    let placeholder = "${pack_format_number}";
+    write_jar(placeholder)?;
+    let broken = Stamp::for_file(&jar)?;
+    let original_time = jar.metadata()?.modified()?;
+    let descriptor = Descriptor::from_dir(&root)?;
+    let prepare = || library.prepare_instance(PERSONAL, &descriptor, None, &AtomicBool::new(false));
+    let error = prepare().unwrap_err().to_string();
+    assert!(error.contains("Тест.JAR") && error.contains("pack.mcmeta"));
+    assert!(broken.file(path).matches(&root)?);
+    assert!(
+        library
+            .metadata
+            .lookup(&broken.sha256, || panic!("not cached"))
+    );
+    write_jar(&format!("{:width$}", "34", width = placeholder.len()))?;
+    File::options()
+        .write(true)
+        .open(&jar)?
+        .set_modified(original_time)?;
+    let valid = Stamp::for_file(&jar)?;
+    assert_eq!(valid.size_bytes, broken.size_bytes);
+    assert_eq!(valid.last_write_utc_ticks, broken.last_write_utc_ticks);
+    assert!(valid.file(path).matches(&prepare()?)?);
+    assert!(
+        !library
+            .metadata
+            .lookup(&valid.sha256, || panic!("not cached"))
+    );
+    Ok(())
+}
 fn put(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
     let f = under(root, path)?;
     fs::create_dir_all(f.parent().unwrap())?;
@@ -367,6 +414,41 @@ fn batch_removal_uses_each_world_once_and_preserves_unrelated_data() -> Result<(
     let cache: Value = load(&library.dir("Personal/pack-hashes.json")?, LIMIT)?;
     assert_eq!(cache["packs"].as_object().unwrap().len(), 1);
     assert!(cache["packs"].get(PERSONAL.to_lowercase()).is_some());
+    Ok(())
+}
+
+#[test]
+fn partial_removal_reports_locked_pack_and_retries_without_losing_worlds() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let library = Sandbox::new()?;
+    let names = ["Мой клиент", "Второй", "МОЙ КЛИЕНТ"].map(str::to_owned);
+    for name in &names[..2] {
+        put(&library.pack(name)?, "mods/file.jar", b"mod")?;
+        let world = lm_worlds::for_build(&library.minecraft, name)?;
+        put(&world, "Мир/level.dat", name.as_bytes())?;
+    }
+    let time = library.dir("Personal/time.json")?;
+    put(&library.minecraft, "Personal/time.json", br#"{"other":99}"#)?;
+    let first = library.pack(&names[0])?;
+    let second = library.pack(&names[1])?;
+    let path = first.join("mods/file.jar");
+    let plan = RemovalPlan::new(&library, &names, false)?;
+    assert_eq!(plan.worlds(), 2);
+    assert_eq!(plan.directories().len(), 2);
+    let lock = fs::File::options().read(true).share_mode(1).open(&path)?;
+    assert_eq!(plan.remove(&library)?, vec![first.clone()]);
+    assert!(!second.exists());
+    assert_eq!(fs::read(&path)?, b"mod");
+    drop(lock);
+    assert!(plan.remove(&library).is_err());
+    let retry = RemovalPlan::new(&library, &names[..1], false)?;
+    assert!(retry.remove(&library)?.is_empty());
+    assert!(!first.exists());
+    for name in &names[..2] {
+        let world = lm_worlds::for_build(&library.minecraft, name)?;
+        assert_eq!(fs::read(world.join("Мир/level.dat"))?, name.as_bytes());
+    }
+    assert_eq!(fs::read(time)?, br#"{"other":99}"#);
     Ok(())
 }
 

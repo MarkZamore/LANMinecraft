@@ -123,6 +123,40 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn direct_http_failures_keep_codes_but_not_validation_errors() -> Result<()> {
+    let statuses = [206, 302, 400, 408, 422, 429, 451, 500, 501, 502, 503, 504];
+    let mut replies: Vec<_> = statuses.iter().map(|s| reply("/direct", *s, b"")).collect();
+    replies.extend([reply("/direct", 200, b"oversize"), reply("/direct", 0, b"")]);
+    let f = Fixture::new(replies).await?;
+    let stop = AtomicBool::new(false);
+    let get = || {
+        f.http.transfer_from(
+            f.direct.clone(),
+            Request {
+                path: None,
+                hash: None,
+                size: None,
+                max_bytes: 2,
+                progress: &|_| {},
+            },
+            &stop,
+        )
+    };
+    for code in statuses {
+        let err = get().await.unwrap_err().context("URL contains 404 and 503");
+        assert_eq!(HttpFailure::classify(&err), Some(HttpFailure::Status(code)));
+    }
+    assert_eq!(HttpFailure::classify(&get().await.unwrap_err()), None);
+    assert_eq!(
+        HttpFailure::classify(&get().await.unwrap_err()),
+        Some(HttpFailure::Transport)
+    );
+    stop.store(true, Ordering::Release);
+    assert_eq!(HttpFailure::classify(&get().await.unwrap_err()), None);
+    f.server.await?
+}
+
+#[tokio::test]
 async fn r01_interrupted_body_then_refetches_changed_json_through_fallback() -> Result<()> {
     let before = br#"{"releaseNumber":558}"#;
     let after = br#"{"releaseNumber":559}"#;

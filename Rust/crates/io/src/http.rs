@@ -114,6 +114,39 @@ fn identity(bytes: &[u8], name: &str) -> Result<Option<Identity>> {
     }))
 }
 type Metadata = Arc<Gate<Option<(Instant, Vec<u8>)>>>;
+/// Classification for endpoint-specific retry policies. Missing classification
+/// includes cancellation and local validation failures, never a network outage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpFailure {
+    Status(u16),
+    Transport,
+}
+impl std::fmt::Display for HttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(code) => match reqwest::StatusCode::from_u16(*code) {
+                Ok(status) => write!(f, "Ошибка HTTP {status}"),
+                Err(_) => write!(f, "Ошибка HTTP {code}"),
+            },
+            Self::Transport => f.write_str("Ошибка соединения"),
+        }
+    }
+}
+impl std::error::Error for HttpFailure {}
+impl HttpFailure {
+    pub fn classify(error: &anyhow::Error) -> Option<Self> {
+        if let Some(failure) = error.downcast_ref::<Self>() {
+            return Some(*failure);
+        }
+        let request = error.downcast_ref::<reqwest::Error>()?;
+        if let Some(status) = request.status() {
+            return Some(Self::Status(status.as_u16()));
+        }
+        (request.is_timeout() || request.is_connect() || request.is_request())
+            .then_some(Self::Transport)
+    }
+}
+
 #[derive(Clone)]
 pub struct Http {
     client: Client,
@@ -359,7 +392,7 @@ impl Http {
         let (mut response, id) = result?;
         if response.status() != 200 {
             slot.congested = response.status().is_server_error() || response.status() == 429;
-            bail!("Ошибка HTTP {}", response.status())
+            bail!(HttpFailure::Status(response.status().as_u16()))
         }
         let length = response.content_length();
         let mut expected = options.size;

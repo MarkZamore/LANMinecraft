@@ -269,6 +269,23 @@ impl Ui {
         ui.update(model);
         ui
     }
+    fn play_enabled(&self) -> bool {
+        self.model.can_play && !(self.editing && !self.name.is_empty())
+    }
+
+    // UI Automation must expose the caption currently shown by the window.
+    fn play_caption(&self) -> &str {
+        if self.model.running {
+            "Игра запущена"
+        } else if !self.model.preparing && !self.play_enabled() && self.model.steam_name.is_none() {
+            "Включите Steam"
+        } else if self.model.play.caption.is_empty() {
+            "Играть"
+        } else {
+            &self.model.play.caption
+        }
+    }
+
     pub fn update(&mut self, next: Model) {
         if next.pack_offers_accepted > self.model.pack_offers_accepted {
             self.deactivate();

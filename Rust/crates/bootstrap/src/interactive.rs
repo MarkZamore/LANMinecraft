@@ -874,6 +874,37 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn slow_transfer_meter_pauses_retries_and_resets_between_stages() {
+        let mut meter = Meter::new();
+        let sample = |downloaded| Progress {
+            stage: "Оформление",
+            downloaded,
+            total: 4096,
+        };
+        assert_eq!(
+            meter.sample(sample(0), false),
+            (0, "0% · 0 КБ / 4 КБ · 0 КБ/с".into())
+        );
+        // Use a controlled elapsed interval. No sleeping, network or HWND.
+        meter.at = Instant::now() - Duration::from_secs(2);
+        let (percent, text) = meter.sample(sample(2048), false);
+        assert_eq!(percent, 50);
+        assert!(text.starts_with("50% · 2 КБ / 4 КБ · "));
+        assert!(meter.speed > 0. && meter.speed <= 1024.);
+        assert_eq!(
+            meter.sample(sample(2048), true).1,
+            "50% · 2 КБ / 4 КБ · 0 КБ/с"
+        );
+        meter.at = Instant::now() - Duration::from_secs(1);
+        assert_eq!(meter.sample(sample(4096), false).0, 100);
+        assert!(meter.speed > 0.);
+        assert_eq!(meter.sample(sample(1024), false).0, 25);
+        assert_eq!(meter.speed, 0.);
+        assert_eq!(meter.sample(CHECKING, false), (-1, String::new()));
+        assert_eq!(meter.last, CHECKING.downloaded);
+    }
+
+    #[test]
     fn native_labels_and_layout_match_558() {
         assert_eq!(amount(1572864.0), "1,5 МБ");
         assert_eq!(amount(2048.0), "2 КБ");

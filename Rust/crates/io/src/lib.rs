@@ -1,8 +1,8 @@
 mod files;
 mod http;
 mod limits;
-pub use files::{safe_join, write_atomic};
-pub use http::Http;
+pub use files::{parents as guard_parents, safe_join, write_atomic};
+pub use http::{Http, HttpFailure};
 pub use limits::{Capacity, Limits};
 /// Player-owned documents and peer protocol advance together. Distribution
 /// catalogs, layout markers, pack receipts and updater manifests are independent.

@@ -40,6 +40,9 @@ fn scoped(root: &Path, group: &str, version: &str, suffix: &str) -> Result<Optio
 
 #[derive(Default)]
 struct Table {
+    // Explicitly selected only for a NeoForge client with official names
+    // and no merged mapping. A partial SRG/Tiny table never implies this.
+    official: bool,
     classes: HashMap<String, String>,
     members: HashMap<String, String>,
     hierarchy: HashMap<String, Vec<String>>,
@@ -218,7 +221,12 @@ impl Names {
                     .skip(1)
                     .find_map(|sup| table.members.get(&format!("{sup} {obf} {original}")))
             });
-            let Some(mapped) = mapped else { continue };
+            let Some(mapped) = mapped
+                .map(String::as_str)
+                .or_else(|| table.official.then_some(name))
+            else {
+                continue;
+            };
             members
                 .entry(format!("{owner} {name}"))
                 .or_default()
@@ -302,11 +310,26 @@ impl Names {
         Some(())
     }
 }
-fn data(root: &Path, game: &str, forge: bool) -> Result<Option<(PathBuf, Names)>> {
+fn data(root: &Path, game: &str, loader: &str) -> Result<Option<(PathBuf, Names)>> {
     let Some(proguard) = scoped(root, "net/minecraft/client", game, "-mappings.txt")? else {
         return Ok(None);
     };
-    let (path, data) = if forge {
+    let (path, data) = if loader == "neoforge" {
+        if let Some(path) = scoped(root, "net/neoforged/neoform", game, "-mappings-merged.txt")? {
+            let bytes = read(&path, 64 << 20)?;
+            (path, bytes)
+        } else {
+            let bytes = read(&proguard, 64 << 20)?;
+            let names = Names::compose(
+                std::str::from_utf8(&bytes)?,
+                &Table {
+                    official: true,
+                    ..Table::default()
+                },
+            );
+            return Ok(Some((proguard, names)));
+        }
+    } else if loader == "forge" {
         let Some(path) = scoped(
             root,
             "de/oceanlabs/mcp/mcp_config",
@@ -332,7 +355,7 @@ fn data(root: &Path, game: &str, forge: bool) -> Result<Option<(PathBuf, Names)>
     let mut table = Table::read(std::str::from_utf8(&data)?)?;
     let bytes = read(&proguard, 64 << 20)?;
     let source = std::str::from_utf8(&bytes)?;
-    if !forge {
+    if matches!(loader, "fabric" | "quilt") {
         let required: std::collections::HashSet<_> = include_str!("mapped.properties")
             .lines()
             .filter_map(|s| s.split_whitespace().nth(1))
@@ -361,7 +384,7 @@ pub(super) fn extend(
 ) -> Result<Option<PathBuf>> {
     let d = &ctx.desc;
     let forge = d.loader == "forge";
-    if !forge && !matches!(d.loader.as_str(), "fabric" | "quilt") {
+    if !forge && !matches!(d.loader.as_str(), "fabric" | "quilt" | "neoforge") {
         return Ok(None);
     }
     let version = if d.version.starts_with(&format!("{}-", d.game)) {
@@ -378,7 +401,25 @@ pub(super) fn extend(
         )
     };
     let mut jars = Vec::new();
-    if forge {
+    if d.loader == "neoforge" {
+        // Only use the selected patcher's output. Other versions can coexist
+        // in Shared, and the obfuscated base client alone is insufficient.
+        let release = segment(&d.version)?;
+        for (module, classifier) in [("minecraft-client-patched", ""), ("neoforge", "-client")] {
+            let path = safe_join(
+                &ctx.shared,
+                Path::new(&format!(
+                    "libraries/net/neoforged/{module}/{release}/{module}-{release}{classifier}.jar"
+                )),
+            )?;
+            if path.is_file() {
+                jars.push(path);
+            }
+        }
+        if let Some(srg) = scoped(&ctx.shared, "net/minecraft/client", &d.game, "-srg.jar")? {
+            jars.push(srg);
+        }
+    } else if forge {
         let patched = jar("client")?;
         if patched.is_file() {
             jars.push(patched);
@@ -398,7 +439,7 @@ pub(super) fn extend(
         }
     }
     jars.push(client.to_owned());
-    let Some((path, names)) = data(&ctx.shared, &d.game, forge)? else {
+    let Some((path, names)) = data(&ctx.shared, &d.game, &d.loader)? else {
         return Ok(None);
     };
     let mut wanted = Vec::new();
@@ -510,7 +551,8 @@ mod tests {
         let mut discrepancies = Vec::new();
         for (version, forge, hash) in [("1.20.1", true, "0359ca4c"), ("1.21.1", false, "ba809b3b")]
         {
-            let (_, names) = data(&shared, version, forge)?.context("Missing mapping")?;
+            let (_, names) = data(&shared, version, if forge { "forge" } else { "fabric" })?
+                .context("Missing mapping")?;
             let base = shared.parent().unwrap().join("Components/configurations");
             let path = fs::read_dir(&base)?
                 .filter_map(Result::ok)
@@ -574,6 +616,32 @@ mod tests {
             }
         }
         ensure!(discrepancies.is_empty(), "{}", discrepancies.join("\n"));
+        Ok(())
+    }
+    #[test]
+    fn official_neo_classes_do_not_inherit_fabric_or_other_games_mappings() -> Result<()> {
+        let root = OwnedPath::directory(std::env::current_exe()?.parent().unwrap(), "neo-names")?;
+        let source = "net.minecraft.client.Minecraft -> a:\n    int width -> j\n    10:11:void join(net.minecraft.Data,int) -> s\nnet.minecraft.Data -> b:\n";
+        let file = root
+            .0
+            .join("libraries/net/minecraft/client/1.21.1/client-1.21.1-mappings.txt");
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(&file, source)?;
+        let foreign = root.0.join(
+            "libraries/net/neoforged/neoform/1.21.10-99999/neoform-1.21.10-mappings-merged.txt",
+        );
+        fs::create_dir_all(foreign.parent().unwrap())?;
+        fs::write(foreign, "foreign")?;
+        let (mapping, names) =
+            data(&root.0, "1.21.1", "neoforge")?.context("Missing Mojang names")?;
+        assert_eq!(mapping, file);
+        let mut p = Properties::new();
+        names.apply("gameClasses client/Minecraft\nwidthFields client/Minecraft width\njoinMethods client/Minecraft join (net.minecraft.Data,int) descriptor",&mut p).unwrap();
+        assert_eq!(p["gameClasses"], "net/minecraft/client/Minecraft,a");
+        assert_eq!(p["widthFields"], "width,j");
+        assert_eq!(p["joinMethods"], "join,s");
+        assert_eq!(p["joinDescriptors"], "(Lnet/minecraft/Data;I)V,(Lb;I)V");
+        assert!(data(&root.0, "1.21.1", "forge")?.is_none());
         Ok(())
     }
     #[test]

@@ -350,6 +350,95 @@ mod tests {
         Canvas::offscreen(820, 560, 1., Path::new("")).unwrap().0
     }
     #[test]
+    fn centered_backdrop_shade_and_preview_revisions_survive_target_cycles() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        // Coordinate ramp: at 1:1 the first two BGRA channels encode x/y.
+        // A non-centred crop, stretch or missing 0x42 shade changes the sample.
+        let pattern = Pixels {
+            width: 80,
+            height: 80,
+            data: (0..80u8)
+                .flat_map(|y| (0..80u8).flat_map(move |x| [3 * x, 3 * y, 255, 255]))
+                .collect(),
+        };
+        let image = data();
+        for scale in [1., 1.25, 1.5, 2.] {
+            for (width, height) in [(80, 40), (40, 80)] {
+                let (mut canvas, bitmap) =
+                    Canvas::offscreen(width, height, scale, Path::new("")).unwrap();
+                let screen = rect(0., 0., width as f32 / scale, height as f32 / scale);
+                let mut buffer = vec![0; (width * height * 4) as usize];
+                let read = |buffer: &mut [u8]| unsafe {
+                    bitmap
+                        .CopyPixels(std::ptr::null(), width * 4, buffer)
+                        .unwrap()
+                };
+                canvas.begin(screen);
+                canvas.end().unwrap();
+                read(&mut buffer);
+                assert!(
+                    buffer
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| *pixel == [32, 32, 32, 255])
+                );
+                canvas.background = Some(pattern.upload(&canvas.target).unwrap());
+                canvas.begin(screen);
+                canvas.end().unwrap();
+                read(&mut buffer);
+                for (x, y) in [(4, 4), (width - 5, height - 5)] {
+                    let offset = ((y * width + x) * 4) as usize;
+                    let dark = |p: u32| ((p * 3 * 189 + 127) / 255) as u8;
+                    let expected = [
+                        dark(x + (80 - width) / 2),
+                        dark(y + (80 - height) / 2),
+                        189,
+                        255,
+                    ];
+                    assert!(
+                        buffer[offset..offset + 4]
+                            .iter()
+                            .zip(expected)
+                            .all(|(&actual, expected)| actual.abs_diff(expected) <= 1),
+                        "scale {scale}, {width}×{height} at ({x},{y}): {:?} vs {expected:?}",
+                        &buffer[offset..offset + 4]
+                    );
+                }
+                let mut cards = [Card {
+                    id: "source".into(),
+                    preview: image.clone(),
+                    ..Default::default()
+                }];
+                for generation in 0..3 {
+                    cards[0].preview = if generation == 1 {
+                        Arc::from([0_u8; 4])
+                    } else {
+                        image.clone()
+                    };
+                    canvas.prime(&cards);
+                    canvas.settle();
+                    assert_eq!(canvas.previews.entries.len(), 1);
+                    let entry = &canvas.previews.entries["source"];
+                    assert!(Arc::ptr_eq(&entry.bytes, &cards[0].preview));
+                    assert_eq!(entry.bitmap.is_some(), generation != 1);
+                    assert_eq!(canvas.previews.pixels, entry.pixels);
+                    assert!(canvas.previews.pixels <= MAX_PIXELS);
+                }
+                canvas.prime(&[]);
+                assert!(canvas.previews.entries.is_empty());
+                assert_eq!(canvas.previews.pixels, 0);
+            }
+            assert_eq!(Arc::strong_count(&image), 1);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
     fn incremental_revisions_and_target_recreation() {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();

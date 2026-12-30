@@ -5,15 +5,22 @@ use crate::{
     native::{Event, Native},
     protocol::invalid,
 };
-use chrono::Local;
+use chrono::{DateTime, Local};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, IsTerminal, Read, Write},
-    path::Path,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::System::Console::{AllocConsole, FreeConsole};
+use windows_sys::Win32::{
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, GetFileInformationByHandle,
+    },
+    System::Console::{AllocConsole, FreeConsole},
+};
 
 const CHUNK: usize = 256 * 1024;
 const MIB: u64 = 1024 * 1024;
@@ -36,19 +43,43 @@ fn payload() -> Vec<u8> {
     }
     data
 }
-fn peer_args(args: &[String]) -> io::Result<(SteamId, u64)> {
-    let peer = args
-        .get(1)
-        .ok_or_else(|| invalid("Укажите SteamID64 друга."))?
-        .parse()
-        .map_err(invalid)?;
-    let size = args
-        .get(2)
-        .map(|s| s.parse::<u32>())
-        .transpose()
-        .map_err(invalid)?
-        .unwrap_or(64);
-    Ok((peer, u64::from(size) * MIB))
+type Target = (SteamId, u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Probe,
+    Presence,
+    Direct(Option<Target>),
+    Stream(Option<Target>),
+}
+
+fn parse(args: &[String]) -> Result<Mode, &'static str> {
+    let mode = args
+        .first()
+        .map_or(String::new(), |s| s.to_ascii_lowercase());
+    let target = |command: &'static str| -> Result<Target, &'static str> {
+        let peer = args
+            .get(1)
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<SteamId>().ok())
+            .ok_or(command)?;
+        let size = args
+            .get(2)
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(64);
+        Ok((peer, size as u64 * MIB))
+    };
+    // SteamSpikeRunner handles the stream prefix first, then falls back
+    // to a relay probe for unknown non-stream commands.
+    Ok(match mode.as_str() {
+        "stream-listen" => Mode::Stream(None),
+        s if s.starts_with("stream") => Mode::Stream(Some(target("stream-connect")?)),
+        "connect" => Mode::Direct(Some(target("connect")?)),
+        "listen" => Mode::Direct(None),
+        "presence" => Mode::Presence,
+        _ => Mode::Probe,
+    })
 }
 fn progress(
     log: &mut impl Write,
@@ -68,9 +99,8 @@ fn progress(
     )
 }
 
-fn stream_test(net: PeerNetwork, args: &[String], log: &mut impl Write) -> io::Result<()> {
-    if args[0].eq_ignore_ascii_case("stream-connect") {
-        let (id, total) = peer_args(args)?;
+fn stream_test(net: PeerNetwork, outbound: Option<Target>, log: &mut impl Write) -> io::Result<()> {
+    if let Some((id, total)) = outbound {
         note(
             log,
             &format!("connecting to {id} through SteamPeerTransport"),
@@ -128,11 +158,7 @@ fn stream_test(net: PeerNetwork, args: &[String], log: &mut impl Write) -> io::R
     }
 }
 
-fn direct(sdk: &Native, args: &[String], log: &mut impl Write) -> io::Result<()> {
-    let outbound = args[0]
-        .eq_ignore_ascii_case("connect")
-        .then(|| peer_args(args))
-        .transpose()?;
+fn direct(sdk: &Native, outbound: Option<Target>, log: &mut impl Write) -> io::Result<()> {
     let port = 35656;
     let mut socket = 0;
     let mut active = 0;
@@ -258,7 +284,7 @@ fn direct(sdk: &Native, args: &[String], log: &mut impl Write) -> io::Result<()>
     result
 }
 
-fn execute(dll: &Path, args: &[String], log: &mut std::fs::File) -> io::Result<()> {
+fn execute(dll: &Path, mode: Mode, log: &mut File) -> io::Result<()> {
     let mut client = SteamClient::connect(dll).map_err(io::Error::other)?;
     note(
         log,
@@ -268,19 +294,15 @@ fn execute(dll: &Path, args: &[String], log: &mut std::fs::File) -> io::Result<(
             client.account().id
         ),
     )?;
-    match args
-        .first()
-        .map_or("probe".to_owned(), |s| s.to_lowercase())
-        .as_str()
-    {
-        "stream-connect" | "stream-listen" => {
+    match mode {
+        Mode::Stream(outbound) => {
             client.pump.raw_diagnostic = true;
-            if args[0].eq_ignore_ascii_case("stream-listen") {
+            if outbound.is_none() {
                 client.start_listening().map_err(io::Error::other)?;
             }
             let net = client.network();
             thread::scope(|scope| {
-                let tester = scope.spawn(move || stream_test(net, args, log));
+                let tester = scope.spawn(move || stream_test(net, outbound, log));
                 while !tester.is_finished() {
                     if let Err(e) = client.pump_callbacks() {
                         drop(client);
@@ -293,8 +315,8 @@ fn execute(dll: &Path, args: &[String], log: &mut std::fs::File) -> io::Result<(
                     .map_err(|_| io::Error::other("Сбой потока проверки Steam"))?
             })
         }
-        "connect" | "listen" => direct(&client.sdk, args, log),
-        "presence" => {
+        Mode::Direct(outbound) => direct(&client.sdk, outbound, log),
+        Mode::Presence => {
             client.set_key("lanmc", "1");
             client.set_key("lanmc_v", "1");
             client.set_key("lanmc_name", &client.account().persona);
@@ -321,7 +343,7 @@ fn execute(dll: &Path, args: &[String], log: &mut std::fs::File) -> io::Result<(
             }
             Ok(())
         }
-        "probe" => {
+        Mode::Probe => {
             for _ in 0..10 {
                 client.pump_callbacks().map_err(io::Error::other)?;
                 let (status, network, message) = client.sdk.relay();
@@ -348,34 +370,89 @@ fn execute(dll: &Path, args: &[String], log: &mut std::fs::File) -> io::Result<(
             }
             Ok(())
         }
-        _ => Err(invalid(
-            "Допустимы probe, presence, listen, connect, stream-listen, stream-connect.",
-        )),
     }
+}
+
+fn transcript(personal: &Path, now: DateTime<Local>) -> io::Result<(File, PathBuf)> {
+    ordinary_dir(personal)?;
+    let name = format!("steam-spike-{}.log", now.format("%Y%m%d-%H%M%S"));
+    let path = personal.join("Logs").join(name);
+    let _guards = lm_io::guard_parents(&path).map_err(io::Error::other)?;
+    // Two sequential invocations within the same second share a transcript
+    // in 558. Never follow a reparse point or append to a linked file.
+    let mut log = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open from this check through the final write.
+    if unsafe { GetFileInformationByHandle(log.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let meta = log.metadata()?;
+    if !meta.is_file()
+        || info.nNumberOfLinks != 1
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(invalid("Небезопасный файл журнала Steam"));
+    }
+    if meta.len() > 0 {
+        let mut header = [0; 32];
+        let n = log.read(&mut header)?;
+        let body = header.get(11..n).unwrap_or_default();
+        if header[0] != b'['
+            || &header[9..11] != b"] "
+            || !(body.starts_with(b"transcript: ")
+                || body.starts_with(b"OK init ")
+                || body.starts_with(b"FAIL "))
+        {
+            return Err(invalid("Неизвестный формат журнала Steam"));
+        }
+    }
+    Ok((log, path))
+}
+
+fn diagnose<W: Write>(
+    log: &mut W,
+    args: &[String],
+    perform: impl FnOnce(Mode, &mut W) -> io::Result<()>,
+) -> io::Result<()> {
+    match parse(args) {
+        Err(command) => note(
+            log,
+            &format!("usage: --steam-spike {command} <friendSteamId64> [megabytes]"),
+        )?,
+        Ok(mode) => {
+            if let Err(error) = perform(mode, log) {
+                // 558 reports diagnostic failures in the transcript and
+                // finishes normally without the launcher's error dialog.
+                let name = match mode {
+                    Mode::Direct(None) => "listen",
+                    Mode::Direct(Some(_)) => "connect",
+                    Mode::Stream(None) => "stream-listen",
+                    Mode::Stream(Some(_)) => "stream-connect",
+                    Mode::Probe => "probe",
+                    Mode::Presence => "presence",
+                };
+                note(log, &format!("FAIL {name}: {error}"))?;
+            }
+        }
+    }
+    note(log, "done. Press Enter to close.")
 }
 
 /// Arguments start after the explicit --steam-spike switch.
 pub fn run(dll: &Path, personal: &Path, args: &[String]) -> io::Result<()> {
-    ordinary_dir(personal)?;
-    let dir = personal.join("Logs");
-    if !dir.try_exists()? {
-        fs::create_dir(&dir)?;
-    }
-    ordinary_dir(&dir)?;
-    let name = format!("steam-spike-{}.log", Local::now().format("%Y%m%d-%H%M%S"));
-    let mut log = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dir.join(name))?;
+    let (mut log, path) = transcript(personal, Local::now())?;
     // SAFETY: attach a console only to this interactive diagnostic process.
     let allocated = unsafe { AllocConsole() != 0 };
-    let result = execute(dll, args, &mut log);
-    if let Err(e) = &result {
-        let _ = note(&mut log, &format!("FAIL {e}"));
-    }
+    let result = note(&mut log, &format!("transcript: {}", path.display()))
+        .and_then(|()| diagnose(&mut log, args, |mode, log| execute(dll, mode, log)));
     if allocated {
-        if io::stdin().is_terminal() {
-            let _ = note(&mut log, "done. Press Enter to close.");
+        if result.is_ok() && io::stdin().is_terminal() {
             let _ = io::stdin().read_line(&mut String::new());
         }
         unsafe {
@@ -383,4 +460,90 @@ pub fn run(dll: &Path, personal: &Path, args: &[String]) -> io::Result<()> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{identity::BASE, tests::Fixture};
+    use std::fs;
+
+    #[test]
+    fn six_modes_report_failures_without_failing_the_launcher() -> io::Result<()> {
+        let peer = SteamId::new(BASE + 1).unwrap();
+        let transfer = Some((peer, 7 * MIB));
+        for (name, expected) in [
+            ("probe", Mode::Probe),
+            ("presence", Mode::Presence),
+            ("listen", Mode::Direct(None)),
+            ("connect", Mode::Direct(transfer)),
+            ("stream-listen", Mode::Stream(None)),
+            ("stream-connect", Mode::Stream(transfer)),
+        ] {
+            let args = [name.to_uppercase(), peer.to_string(), "7".to_owned()];
+            let mut log = Vec::new();
+            diagnose(&mut log, &args, |mode, _| {
+                assert_eq!(mode, expected);
+                Err(io::Error::other("synthetic failure"))
+            })?;
+            let text = String::from_utf8(log).unwrap();
+            assert!(text.contains(&format!("FAIL {name}: synthetic failure")));
+            assert!(text.ends_with("done. Press Enter to close.\n"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_arguments_and_unknown_modes_follow_558() -> io::Result<()> {
+        assert_eq!(parse(&[]), Ok(Mode::Probe));
+        assert_eq!(parse(&["unexpected".into()]), Ok(Mode::Probe));
+        assert_eq!(parse(&["stream-test".into()]), Err("stream-connect"));
+        for name in ["connect", "stream-connect"] {
+            for args in [vec![name.into()], vec![name.into(), "-1".into()]] {
+                let mut log = Vec::new();
+                diagnose(&mut log, &args, |_, _| panic!("unexpected connection"))?;
+                assert!(String::from_utf8(log).unwrap().contains(&format!(
+                    "usage: --steam-spike {name} <friendSteamId64> [megabytes]"
+                )));
+            }
+        }
+        let id = SteamId::new(BASE + 1).unwrap();
+        for size in ["", "-1", "2147483648", "NaN"] {
+            assert_eq!(
+                parse(&["connect".into(), id.to_string(), size.into()]),
+                Ok(Mode::Direct(Some((id, 64 * MIB))))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_second_appends_only_to_an_ordinary_transcript() -> io::Result<()> {
+        let mut dir = Fixture::new();
+        let now = Local::now();
+        let (mut first, path) = transcript(&dir.0, now)?;
+        dir.1 = vec![
+            path.strip_prefix(&dir.0).unwrap().to_owned(),
+            "other".into(),
+            "Logs".into(),
+        ];
+        note(&mut first, "transcript: first")?;
+        drop(first);
+        let (mut second, next) = transcript(&dir.0, now)?;
+        assert_eq!(path, next);
+        note(&mut second, "transcript: second")?;
+        drop(second);
+        let content = fs::read_to_string(&path)?;
+        assert!(content.contains("transcript: first"));
+        assert!(content.ends_with("transcript: second\n"));
+        let other = dir.0.join("other");
+        fs::hard_link(&path, &other)?;
+        assert!(transcript(&dir.0, now).is_err());
+        assert_eq!(fs::read_to_string(&other)?, content);
+        fs::remove_file(&other)?;
+        fs::write(&path, "other data")?;
+        assert!(transcript(&dir.0, now).is_err());
+        assert_eq!(fs::read_to_string(path)?, "other data");
+        Ok(())
+    }
 }

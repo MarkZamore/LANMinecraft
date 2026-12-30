@@ -464,9 +464,10 @@ impl Library {
             let _cpu = http.limits().cpu().await;
             let before = snapshot(&root, cancel)?;
             let mut jars = vec![];
-            for file in before.keys() {
+            for (file, digest) in &before {
                 check(cancel)?;
-                let jar = meta::read_jar(file).with_context(|| file.display().to_string())?;
+                let jar = meta::read_jar(file, digest, &self.metadata)
+                    .with_context(|| file.display().to_string())?;
                 if !jar.is_empty() {
                     jars.push(jar)
                 }

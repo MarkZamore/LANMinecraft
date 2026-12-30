@@ -224,9 +224,11 @@ fn legacy(v: &Value) -> Result<Choice> {
     Ok(c)
 }
 
-pub(super) fn read_jar(path: &Path) -> Result<Vec<Choice>> {
+pub(super) fn read_jar(path: &Path, digest: &str, cache: &metadata::Cache) -> Result<Vec<Choice>> {
     let mut zip = zip::ZipArchive::new(File::open(path)?)?;
     ensure!(zip.len() <= 100000);
+    // Reuse the opened JAR during detection, but only refuse at Play.
+    cache.lookup(digest, || metadata::inspect(&mut zip));
     let mut seen = HashSet::new();
     let mut choices = vec![];
     let mut neutral = false;

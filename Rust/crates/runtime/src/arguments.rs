@@ -145,6 +145,50 @@ fn expand(
     }
     Ok(list)
 }
+fn native_agent_supported(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case("OpenAL-amd64.dll"))
+}
+
+/// LWJGL 2.9.4 with UTF-8 on Java 8 passes its absolute path through an ANSI
+/// Windows API. Its OpenAL64.dll is not accepted by the older interop agent.
+/// Use a single, equivalent ASCII spelling from the JVM working directory.
+fn library_path(req: &LaunchRequest, profile: &Profile) -> Result<String> {
+    let original = profile.natives.display().to_string();
+    let Some((dll, hash)) = &profile.openal else {
+        return Ok(original);
+    };
+    if original.is_ascii() || native_agent_supported(dll) {
+        return Ok(original);
+    }
+    let root = &req.minecraft;
+    let game = req.instance.strip_prefix(root)?;
+    let natives = profile.natives.strip_prefix(root)?;
+    let instance = safe_join(root, game)?;
+    let dir = safe_join(root, natives)?;
+    let mut relative = std::path::PathBuf::new();
+    for _ in game.components() {
+        relative.push("..");
+    }
+    relative.push(natives);
+    let spelling = relative.display().to_string();
+    if !spelling.is_ascii() || spelling.contains(';') {
+        return Ok(original);
+    }
+    let name = Path::new("OpenAL64.dll");
+    let file = safe_join(&dir, name)?;
+    ensure!(
+        dll.parent() == Some(dir.as_path())
+            && dll
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("OpenAL64.dll"))
+            && std::fs::canonicalize(instance.join(relative))? == std::fs::canonicalize(&dir)?
+            && matches(&file, None, Some(hash)),
+        "Путь к проверенной библиотеке OpenAL изменился"
+    );
+    Ok(spelling)
+}
+
 fn compose(
     req: &LaunchRequest,
     shared: &Path,
@@ -241,7 +285,7 @@ fn compose(
     argv.extend(extra);
     if old_jvm {
         argv.extend([
-            format!("-Djava.library.path={}", profile.natives.display()),
+            format!("-Djava.library.path={}", library_path(req, profile)?),
             "-cp".into(),
             cp.clone(),
         ]);
@@ -501,7 +545,9 @@ pub fn command(
             }
         }
     }
-    if let Some((path, digest)) = &profile.openal {
+    if let Some((path, digest)) = &profile.openal
+        && native_agent_supported(path)
+    {
         let interop = c
             .files
             .get("native-interop")

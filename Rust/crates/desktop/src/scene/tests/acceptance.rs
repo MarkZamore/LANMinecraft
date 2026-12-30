@@ -114,6 +114,209 @@ fn click(ui: &mut Ui, area: Rect) {
 }
 
 #[test]
+fn play_status_and_accessibility_follow_steam_download_and_game_exit() {
+    on_surface(|canvas| {
+        let (tx, rx) = channel();
+        let mut ui = Ui::new(model(), tx);
+        for (steam, preparing, running, caption, expected, fraction) in [
+            (false, false, false, "Играть", "Включите Steam", None),
+            (
+                true,
+                false,
+                false,
+                "Проверка сборки",
+                "Проверка сборки",
+                None,
+            ),
+            (
+                true,
+                false,
+                false,
+                "Сборка недоступна",
+                "Сборка недоступна",
+                None,
+            ),
+            (true, false, false, "", "Играть", None),
+            (
+                true,
+                true,
+                false,
+                "Проверка сборки",
+                "Проверка сборки",
+                Some(-1.),
+            ),
+            (
+                true,
+                true,
+                false,
+                "Загрузка 13 МБ / 26 МБ · 1 МБ/с",
+                "Загрузка 13 МБ / 26 МБ · 1 МБ/с",
+                Some(0.5),
+            ),
+            (
+                false,
+                true,
+                false,
+                "Готовится к запуску",
+                "Готовится к запуску",
+                Some(1.),
+            ),
+            (false, false, true, "Играть", "Игра запущена", None),
+            (false, false, false, "", "Включите Steam", None),
+            (true, false, false, "", "Играть", None),
+        ] {
+            let can_play = expected == "Играть";
+            let mut next = model();
+            next.steam_name = steam.then(String::new);
+            next.can_play = can_play;
+            next.preparing = preparing;
+            next.running = running;
+            next.play.caption = caption.into();
+            next.play.fraction = fraction;
+            if caption == "Сборка недоступна" {
+                next.play_hint = "Не удалось проверить сборку.".into();
+            }
+            ui.update(next);
+            draw(&mut ui, canvas, 806.);
+            let play = hit(&ui, |key| *key == Key::Play);
+            assert_eq!(play.enabled, can_play);
+            assert_eq!(play.tip, ui.model.play_hint);
+            assert_eq!(ui.play_caption(), expected);
+            assert!(
+                ui.accessible_items()
+                    .iter()
+                    .any(|item| item.name == expected
+                        && item.enabled == can_play
+                        && item.hint == play.tip)
+            );
+            assert_eq!(hit(&ui, |k| *k == Key::Memory).enabled, !running);
+            assert_eq!(
+                hit(&ui, |k| *k == Key::Combo(0)).enabled,
+                !running && !preparing
+            );
+            ui.set_focus(Key::Play);
+            ui.key(13, false, false, false);
+            if can_play {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(Action::Play {
+                        editing_name: false
+                    })
+                ));
+            } else {
+                click(&mut ui, play.area);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    });
+}
+
+#[test]
+fn delayed_memory_recommendation_changes_only_on_click_and_keeps_user_input() {
+    on_surface(|canvas| {
+        let (tx, rx) = channel();
+        let mut ui = Ui::new(model(), tx);
+        for (pack, amount, hint) in [
+            ("a", None, ""),
+            ("a", Some(13), "Резерв 4 ГБ"),
+            ("b", None, ""),
+            ("b", Some(9), "VRAM 2 ГБ"),
+        ] {
+            ui.update(Model {
+                selected_pack: pack.into(),
+                recommended_gb: amount,
+                memory_hint: hint.into(),
+                ..model()
+            });
+            draw(&mut ui, canvas, 806.);
+            let suggestion = hit(&ui, |key| *key == Key::Suggest);
+            assert_eq!(suggestion.enabled, amount.is_some());
+            assert_eq!(hit(&ui, |key| *key == Key::Memory).tip, hint);
+            assert_eq!(ui.memory, "8");
+            if let Some(n) = amount {
+                assert!(
+                    ui.accessible_items()
+                        .iter()
+                        .any(|item| item.name == format!("Рекомендуется от {n} ГБ"))
+                );
+            }
+            assert!(rx.try_recv().is_err());
+            if amount != Some(13) {
+                click(&mut ui, suggestion.area);
+            }
+        }
+        assert!(matches!(rx.try_recv(), Ok(Action::SetMemory(9))));
+        assert!(rx.try_recv().is_err());
+    });
+}
+
+#[test]
+fn catalog_grid_keeps_identity_on_reorder_and_returns_to_empty_overview() {
+    on_surface(|canvas| {
+        let (tx, rx) = channel();
+        let mut cards: Vec<_> = (0..6)
+            .map(|i| Card {
+                id: format!("pack{i}"),
+                name: format!("Сборка {i}"),
+                group: if i < 3 {
+                    "Основные"
+                } else {
+                    "Остальные"
+                }
+                .into(),
+                requirements: [Requirements::Low, Requirements::Medium, Requirements::High][i % 3],
+                ..Card::default()
+            })
+            .collect();
+        let mut ui = Ui::new(
+            Model {
+                library: cards.clone().into(),
+                ..model()
+            },
+            tx,
+        );
+        ui.activate(Key::Library);
+        draw(&mut ui, canvas, 806.);
+        let row: Vec<_> = (0..6).map(|i| hit(&ui, |k| *k == Key::Card(i))).collect();
+        for (i, item) in row.iter().enumerate() {
+            assert_eq!(item.area.w, 240.);
+            assert_eq!(item.area.x, 24. + (i % 3) as f32 * 256.);
+            assert_eq!(item.area.y, row[i / 3 * 3].area.y);
+            assert_eq!(
+                item.tip,
+                [
+                    "Низкие требования",
+                    "Средние требования",
+                    "Высокие требования"
+                ][i % 3]
+            );
+        }
+        assert!(row[3].area.y >= row[0].area.bottom() + 16.);
+        click(&mut ui, row[5].area);
+        assert_eq!(ui.card.as_deref(), Some("pack5"));
+        cards.swap(0, 5);
+        cards[0].name = "Новое имя".into();
+        ui.update(Model {
+            library: cards.into(),
+            ..model()
+        });
+        draw(&mut ui, canvas, 806.);
+        assert!(
+            ui.accessible_items()
+                .iter()
+                .any(|i| i.name.starts_with("Новое имя"))
+        );
+        ui.update(model());
+        draw(&mut ui, canvas, 806.);
+        assert!(ui.catalog && ui.card.is_none());
+        assert!(ui.hit.iter().all(|item| !matches!(item.id, Key::Card(_))));
+        ui.key(27, false, false, false);
+        assert!(!ui.catalog);
+        assert!(rx.try_recv().is_err());
+    });
+}
+
+#[test]
 fn mod_links_are_distinct_from_arrows_and_from_other_rows_with_the_same_url() {
     on_surface(|c| {
         let link = "https://www.curseforge.com/minecraft/mc-mods/applied-energistics-2";

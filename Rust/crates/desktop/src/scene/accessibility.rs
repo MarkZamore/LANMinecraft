@@ -120,13 +120,7 @@ impl Ui {
             let name = match key {
                 Key::Play => {
                     target = self.selected[0].clone();
-                    if self.model.running {
-                        "Игра запущена".into()
-                    } else if self.model.play.caption.is_empty() {
-                        "Играть".into()
-                    } else {
-                        self.model.play.caption.clone()
-                    }
+                    self.play_caption().into()
                 }
                 Key::Library if self.catalog => "Вернуться в лаунчер".into(),
                 Key::Library => "Библиотека".into(),

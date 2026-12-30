@@ -418,18 +418,16 @@ impl Ui {
         let right = main - left - 8.;
         let rx = 32. + left;
         let side = rect(48. + main, 24., w - main - 72., h - 76.);
-        let enabled = self.model.can_play && !(self.editing && !self.name.is_empty());
+        let enabled = self.play_enabled();
         let running = self.model.running;
         let preparing = self.model.preparing;
         let editable = !running && !self.model.busy;
         let can_select = editable && !preparing;
         let play = rect(24., 24., left, 44.);
-        let mut status = self.model.play.clone();
-        if running {
-            status.caption = "Игра запущена".into();
-        } else if !preparing && !enabled && self.model.steam_name.is_none() {
-            status.caption = "Включите Steam".into();
-        }
+        let status = Progress {
+            caption: self.play_caption().into(),
+            ..self.model.play
+        };
         self.surface(c, &Key::Play, play, enabled || preparing, true);
         self.progress(c, play, &status, "Играть", enabled || preparing, true);
         let play_hint = self.model.play_hint.clone();

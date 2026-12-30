@@ -44,6 +44,21 @@ fn real_hidden_hwnds_ready_once_modal_escape_and_toast_stack() -> WinResult<()> 
             (&host as *const RefCell<Host>) as isize,
         );
         let send = |hwnd, msg, key| SendMessageW(hwnd, msg, Some(WPARAM(key)), Some(LPARAM(0)));
+        theme(parent);
+        for (attribute, expected) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
+            (DWMWA_SYSTEMBACKDROP_TYPE, 2),
+        ] {
+            let mut actual = 0_i32;
+            match DwmGetWindowAttribute(parent, attribute, (&raw mut actual).cast(), 4) {
+                Ok(()) => {
+                    eprintln!("DWM attribute {} = {actual}", attribute.0);
+                    assert_eq!(actual, expected);
+                }
+                Err(e) => eprintln!("DWM attribute {} unavailable: {e}", attribute.0),
+            }
+        }
+        assert!(!IsWindowVisible(parent).as_bool());
         let _ = send(parent, WM_PAINT, 0);
         assert!(matches!(actions.try_recv(), Ok(Action::Ready)));
         frame::verify(parent, &host, &updates)?;

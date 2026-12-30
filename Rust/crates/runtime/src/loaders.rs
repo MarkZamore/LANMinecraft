@@ -1,6 +1,6 @@
 use crate::{Preparation, catalog::Components, game, java, store::*};
 use anyhow::{Context, Result, bail, ensure};
-use lm_io::{safe_join, write_atomic};
+use lm_io::{HttpFailure, safe_join, write_atomic};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -57,6 +57,51 @@ async fn maven(ctx: &Preparation<'_>, base: &Value) -> Result<Value> {
         "type":"release","arguments":{"game":[],"jvm":options}}),
     )
 }
+#[derive(Debug, PartialEq, Eq)]
+enum Mirror {
+    Bundled(&'static str),
+    Maven,
+}
+
+fn fabric_snapshot(game: &str, version: &str) -> Option<&'static str> {
+    match (game, version) {
+        ("1.21.1", "0.19.5") => Some(FABRIC_121),
+        ("26.3", "0.20.1") => Some(FABRIC_26),
+        _ => None,
+    }
+}
+
+fn meta_mirror(
+    ctx: &Preparation<'_>,
+    attempt: u8,
+    error: &anyhow::Error,
+) -> Result<Option<Mirror>> {
+    ctx.request.check()?;
+    let d = &ctx.desc;
+    let failure = HttpFailure::classify(error);
+    Ok(
+        match (d.loader.as_str(), d.game.as_str(), d.version.as_str()) {
+            ("fabric", game, loader)
+                if matches!(
+                    failure,
+                    Some(HttpFailure::Transport | HttpFailure::Status(408 | 429 | 500..=599))
+                ) =>
+            {
+                Some(fabric_snapshot(game, loader).map_or(Mirror::Maven, Mirror::Bundled))
+            }
+            // LegacyFabricLoaderProvider catches only the final RuntimeRetry
+            // failure, after three attempts, and accepts exactly these statuses.
+            ("legacyfabric", "1.6.4", "0.18.2")
+                if attempt == 2
+                    && matches!(failure, Some(HttpFailure::Status(500 | 502..=504))) =>
+            {
+                Some(Mirror::Bundled(LEGACY))
+            }
+            _ => None,
+        },
+    )
+}
+
 async fn knot(ctx: &Preparation<'_>, base: &Value) -> Result<Value> {
     let d = &ctx.desc;
     let host = match d.loader.as_str() {
@@ -68,45 +113,56 @@ async fn knot(ctx: &Preparation<'_>, base: &Value) -> Result<Value> {
         "https://{host}/versions/loader/{}/{}/profile/json",
         d.game, d.version
     );
+    knot_profile(ctx, base, || ctx.get(&location, 4 << 20)).await
+}
+
+async fn knot_profile<F: Future<Output = Result<Vec<u8>>>>(
+    ctx: &Preparation<'_>,
+    base: &Value,
+    mut fetch: impl FnMut() -> F,
+) -> Result<Value> {
+    ctx.request.check()?;
+    // A missing profile in offline mode is separate from an HTTP failure.
+    // Only an exact bundled Fabric version can be reconstructed locally.
+    if ctx.request.offline {
+        let d = &ctx.desc;
+        if d.loader == "fabric"
+            && let Some(json) = fabric_snapshot(&d.game, &d.version)
+        {
+            return Ok(serde_json::from_str(json)?);
+        }
+        bail!("Для загрузки файлов требуется подключение к интернету");
+    }
     let mut last = None;
     for attempt in 0..3 {
         ctx.request.check()?;
-        match ctx.get(&location, 4 << 20).await {
-            Ok(raw) => return Ok(serde_json::from_slice(&raw)?),
-            Err(err) => {
+        match fetch().await {
+            Ok(raw) => {
                 ctx.request.check()?;
-                let msg = format!("{err:#}");
-                if d.loader == "fabric"
-                    && !["400", "401", "403", "404", "410"]
-                        .iter()
-                        .any(|e| msg.contains(e))
-                {
-                    match (d.game.as_str(), d.version.as_str()) {
-                        ("1.21.1", "0.19.5") => return Ok(serde_json::from_str(FABRIC_121)?),
-                        ("26.3", "0.20.1") => return Ok(serde_json::from_str(FABRIC_26)?),
-                        _ => {
-                            if let Ok(p) = maven(ctx, base).await {
-                                return Ok(p);
-                            }
-                        }
+                return Ok(serde_json::from_slice(&raw)?);
+            }
+            Err(err) => match meta_mirror(ctx, attempt, &err)? {
+                Some(Mirror::Bundled(data)) => return Ok(serde_json::from_str(data)?),
+                Some(Mirror::Maven) => {
+                    let profile = maven(ctx, base).await;
+                    ctx.request.check()?;
+                    match profile {
+                        Ok(p) => return Ok(p),
+                        Err(e) => last = Some(e.context("Резервный профиль Fabric Maven")),
                     }
                 }
-                if attempt == 2
-                    && d.loader == "legacyfabric"
-                    && d.game == "1.6.4"
-                    && d.version == "0.18.2"
-                    && ["500", "502", "503", "504"].iter().any(|s| msg.contains(s))
-                {
-                    return Ok(serde_json::from_str(LEGACY)?);
-                }
-                last = Some(err);
-                if ctx.request.offline {
-                    break;
-                }
-            }
+                None => last = Some(err),
+            },
         }
         if attempt < 2 {
-            tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+            let until = tokio::time::Instant::now() + Duration::from_secs(1 << attempt);
+            while tokio::time::Instant::now() < until {
+                ctx.request.check()?;
+                tokio::time::sleep_until(
+                    until.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+                )
+                .await;
+            }
         }
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("Не найден профиль загрузчика")))
@@ -641,8 +697,12 @@ pub async fn prepare(
     }
     let path = game::profile_path(&ctx.shared, &id)?;
     if json_file(&path, 8 << 20).ok().as_ref() != Some(&profile) {
+        ctx.request.check()?;
         write_json(&path, &profile)?;
     }
     paths.insert(path);
     Ok(profile)
 }
+
+#[cfg(test)]
+mod meta_checks;

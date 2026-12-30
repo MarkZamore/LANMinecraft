@@ -29,6 +29,7 @@ mod infer;
 mod instance;
 mod maintenance;
 mod manifest;
+mod metadata;
 mod migration;
 #[cfg(all(test, reference_qa))]
 mod replay;
@@ -50,6 +51,7 @@ pub struct Library {
     steam: Arc<Value>,
     previews: Arc<Mutex<HashMap<String, Option<Preset>>>>,
     hashes: Arc<Mutex<hashes::Memo>>,
+    metadata: Arc<metadata::Cache>,
     startup: catalog::launch::Requests,
 }
 
@@ -86,6 +88,7 @@ impl Library {
             steam: Arc::new(Value::Null),
             previews: Default::default(),
             hashes: Default::default(),
+            metadata: Default::default(),
             startup: Default::default(),
         })
     }

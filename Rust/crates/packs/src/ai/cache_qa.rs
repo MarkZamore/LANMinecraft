@@ -1,4 +1,6 @@
 //! Explicit local QA only. The source tree is never an execution or staging root.
+#[cfg(ai_cache_qa)]
+mod ollama;
 use super::*;
 use std::{
     io::Seek,

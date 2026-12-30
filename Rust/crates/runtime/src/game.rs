@@ -311,6 +311,7 @@ async fn base_profile(ctx: &Preparation<'_>, path: &Path, verified: bool) -> Res
 fn extract_natives(dest: &Path, libs: &Libraries) -> Result<Option<(PathBuf, String)>> {
     fs::create_dir_all(dest)?;
     let mut openal = None;
+    let mut lwjgl_openal = None;
     // In 558 the last eligible archive wins, including Legacy Fabric's patched DLLs.
     for (path, exclude) in libs.natives.iter().rev() {
         let mut zip = zip::ZipArchive::new(File::open(path)?)?;
@@ -337,10 +338,12 @@ fn extract_natives(dest: &Path, libs: &Libraries) -> Result<Option<(PathBuf, Str
             write_atomic(&file, &bytes)?;
             if libs.lwjgl2 && name.eq_ignore_ascii_case("OpenAL-amd64.dll") {
                 openal = Some((file, sha256(&bytes)));
+            } else if libs.lwjgl2 && name.eq_ignore_ascii_case("OpenAL64.dll") {
+                lwjgl_openal = Some((file, sha256(&bytes)));
             }
         }
     }
-    Ok(openal)
+    Ok(openal.or(lwjgl_openal))
 }
 fn store_path(ctx: &Preparation<'_>, path: &Path) -> Result<String> {
     Ok(path
@@ -645,3 +648,6 @@ fn maven_library_without_official_pin_uses_the_last_verified_digest() -> Result<
     assert!(!item.valid());
     Ok(())
 }
+
+#[cfg(test)]
+mod asset_checks;
