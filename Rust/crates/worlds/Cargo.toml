@@ -1,0 +1,19 @@
+[package]
+name = "lm-worlds"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base64 = "0.22"
+lm-steam = { path = "../steam" }
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["parsing", "formatting"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "4.6.1", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+junction = "1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Globalization"] }

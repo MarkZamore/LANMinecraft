@@ -485,9 +485,9 @@ public sealed class PeerDiagnosticUiAndDiscoveryTests
         Assert.Equal("MemoryEstimateButton_Click", (string?)estimate.Parent.Attribute("Click"));
         Assert.Equal("1", (string?)estimate.Parent.Attribute("Grid.Column"));
         Assert.Equal("2", (string?)button.Attribute("Grid.Column"));
-        // Use the same spacing as the other action rows.
+        // The recommendation shares the action row without an extra left inset in 558.
         Assert.Null(delete.Attribute("Margin"));
-        Assert.Equal("{StaticResource Gap.Left2}", (string?)estimate.Parent!.Attribute("Margin"));
+        Assert.Equal("{StaticResource Gap.None}", (string?)estimate.Parent!.Attribute("Margin"));
         Assert.Null(button.Attribute("Margin"));
         Assert.Equal("{StaticResource IconActionButton}", (string?)delete.Attribute("Style"));
         Assert.Null(delete.Attribute("Width"));

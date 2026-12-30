@@ -1,0 +1,562 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+mod card;
+pub use card::*;
+
+const INDEX: &str =
+    "https://raw.githubusercontent.com/MarkZamore/LANMinecraft/pack-catalog/catalog.json";
+const SEED: &[u8] = include_bytes!("../../../../Program/LibrarySeed/catalog.json");
+const INDEX_LIMIT: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Source {
+    pub owner: String,
+    pub repo: String,
+    pub tag: String,
+}
+impl Source {
+    pub fn key(&self) -> String {
+        format!("{}/{}/{}", self.owner, self.repo, self.tag)
+    }
+    pub(crate) fn url(&self, name: &str) -> Result<String> {
+        self.validate()?;
+        ensure!(
+            segment(name)
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        );
+        Ok(format!(
+            "https://github.com/{}/{}/releases/download/{}/{}",
+            self.owner, self.repo, self.tag, name
+        ))
+    }
+    pub(crate) fn validate(&self) -> Result<()> {
+        for s in [&self.owner, &self.repo, &self.tag] {
+            ensure!(
+                (1..=100).contains(&s.len())
+                    && !matches!(s.as_str(), "." | "..")
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+                "Неизвестный источник сборки"
+            );
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogEntry {
+    pub id: String,
+    pub relative_path: String,
+    pub source: Source,
+    pub numbered_id: Option<String>,
+    pub legacy_id: Option<String>,
+    pub installation_path: Option<String>,
+    pub compatibility_path: Option<String>,
+    pub library_group: Option<String>,
+    pub requirements_level: Option<String>,
+    #[serde(default)]
+    pub legacy_relative_paths: Vec<String>,
+    #[serde(default)]
+    pub legacy_sources: Vec<Source>,
+}
+impl CatalogEntry {
+    pub fn storage_id(&self) -> &str {
+        self.legacy_id.as_deref().unwrap_or(&self.id)
+    }
+    pub fn accepts_id(&self, id: &str) -> bool {
+        eq(id, &self.id) || eq(id, self.storage_id())
+    }
+    fn normalize(&mut self, seed: &[CatalogEntry]) -> Result<()> {
+        self.source.validate()?;
+        folder(&self.relative_path)?;
+        if let Some(number) = self.numbered_id.take() {
+            let n = number.strip_prefix("minecraft-").context("Неверный ID")?;
+            ensure!(
+                self.legacy_id.is_none()
+                    && !n.is_empty()
+                    && !n.starts_with('0')
+                    && n.bytes().all(|d| d.is_ascii_digit())
+            );
+            self.legacy_id = Some(std::mem::replace(&mut self.id, number));
+        }
+        ensure!(self.library_group.as_deref().is_none_or(|s| !s.is_empty()
+            && s == s.trim()
+            && s.encode_utf16().count() <= 80
+            && !s.contains(char::is_control)));
+        ensure!(matches!(
+            self.requirements_level.as_deref(),
+            None | Some("low" | "medium" | "high")
+        ));
+        if let Some(known) = seed
+            .iter()
+            .find(|entry| entry.accepts_id(&self.id) || entry.accepts_id(self.storage_id()))
+        {
+            ensure!(
+                known.accepts_id(&self.id)
+                    && self
+                        .legacy_id
+                        .as_deref()
+                        .is_none_or(|old| eq(old, known.storage_id()))
+            );
+            self.id.clone_from(&known.id);
+            self.legacy_id.clone_from(&known.legacy_id);
+            if known
+                .legacy_relative_paths
+                .iter()
+                .any(|path| eq(path, &self.relative_path))
+                && self.installation_path.is_none()
+            {
+                self.installation_path = Some(known.relative_path.clone());
+                for item in &known.legacy_relative_paths {
+                    if !contains(&self.legacy_relative_paths, item) {
+                        self.legacy_relative_paths.push(item.clone());
+                    }
+                }
+                if known.legacy_sources.contains(&self.source) {
+                    self.source.clone_from(&known.source);
+                }
+                for prior in &known.legacy_sources {
+                    if !self.legacy_sources.contains(prior) {
+                        self.legacy_sources.push(prior.clone());
+                    }
+                }
+            }
+        }
+        // Historical public archive keys are retained across the folder change.
+        if self.storage_id() == "terrafirma-rebirth"
+            && eq(&self.relative_path, "TerraFirma Rebirth")
+        {
+            self.installation_path = Some("TerraFirma Rebirth 2".into());
+            if self
+                .source
+                .key()
+                .eq_ignore_ascii_case("MarkZamore/TerraFirma-Rebirth/pack-latest")
+            {
+                self.source.repo = "TerraFirma-Rebirth-2".into();
+            }
+        }
+        if let Some(target) = self.installation_path.take() {
+            folder(&target)?;
+            let old = std::mem::replace(&mut self.relative_path, target);
+            if !eq(&old, &self.relative_path) {
+                self.compatibility_path = Some(old.clone());
+                if !contains(&self.legacy_relative_paths, &old) {
+                    self.legacy_relative_paths.push(old);
+                }
+            }
+        }
+        ensure!(
+            self.legacy_relative_paths.len() <= 16
+                && self.legacy_sources.len() <= 16
+                && self
+                    .compatibility_path
+                    .as_ref()
+                    .is_none_or(|path| contains(&self.legacy_relative_paths, path))
+        );
+        for s in &self.legacy_sources {
+            s.validate()?
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Catalog {
+    pub schema_version: u32,
+    pub packs: Vec<CatalogEntry>,
+    #[serde(skip)]
+    pub online: bool,
+    #[serde(default)]
+    pub known_relative_paths: Vec<String>,
+    #[serde(default)]
+    pub source_history: Vec<CatalogEntry>,
+    #[serde(default)]
+    pub effective_sources: Vec<CatalogEntry>,
+}
+
+impl Catalog {
+    pub fn seed() -> Result<Self> {
+        Self::decode(SEED, None, false)
+    }
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::decode(bytes, Some(&Self::seed()?), false)
+    }
+    fn decode(bytes: &[u8], previous: Option<&Self>, cached: bool) -> Result<Self> {
+        ensure!(bytes.len() <= INDEX_LIMIT as usize);
+        let mut data: Self = parse(bytes)?;
+        ensure!(
+            data.schema_version == 1 && data.packs.len() <= 100,
+            "Формат каталога не поддерживается"
+        );
+        let mut names = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut urls = HashSet::new();
+        let seed = if previous.is_some() {
+            Self::seed()?.packs
+        } else {
+            vec![]
+        };
+        if !cached {
+            data.known_relative_paths.clear();
+            data.source_history.clear();
+            data.effective_sources.clear();
+        }
+        data.known_relative_paths.retain(|v| folder(v).is_ok());
+        if let Some(prior) = previous {
+            for path in &prior.known_relative_paths {
+                if !contains(&data.known_relative_paths, path) {
+                    data.known_relative_paths.push(path.clone());
+                }
+            }
+            if !cached {
+                data.source_history.clone_from(&prior.source_history);
+            }
+        }
+        for entry in &mut data.packs {
+            entry.normalize(&seed)?;
+            for key in std::iter::once(&entry.id).chain(entry.legacy_id.iter()) {
+                ensure!(
+                    !key.is_empty()
+                        && key.len() <= 100
+                        && key.trim() == key
+                        && ids.insert(key.to_lowercase()),
+                    "Повтор ID сборки"
+                );
+            }
+            ensure!(
+                urls.insert(entry.source.key().to_ascii_lowercase()),
+                "Повтор источника сборки"
+            );
+            for path in std::iter::once(&entry.relative_path).chain(&entry.legacy_relative_paths) {
+                folder(path)?;
+                ensure!(names.insert(path.to_uppercase()), "Повтор пути сборки");
+                if !contains(&data.known_relative_paths, path) {
+                    data.known_relative_paths.push(path.clone());
+                }
+            }
+            if let Some(old) = previous.and_then(|p| p.find(&entry.relative_path))
+                && entry.accepts_id(&old.id)
+                && old.source != entry.source
+            {
+                data.source_history.push(old.clone());
+            }
+        }
+        data.source_history
+            .retain(|e| e.source.validate().is_ok() && folder(&e.relative_path).is_ok());
+        let mut counts = HashMap::new();
+        data.source_history.reverse();
+        data.source_history.retain(|e| {
+            let ct = counts.entry(e.storage_id().to_owned()).or_insert(0);
+            *ct += 1;
+            *ct <= 16
+        });
+        data.source_history.truncate(1600);
+        data.source_history.reverse();
+        data.effective_sources.clone_from(&data.packs);
+        Ok(data)
+    }
+    pub fn find(&self, path: &str) -> Option<&CatalogEntry> {
+        self.packs.iter().find(|p| eq(&p.relative_path, path))
+    }
+    pub fn known(&self, path: &str) -> bool {
+        contains(&self.known_relative_paths, path)
+    }
+    pub fn retired(&self, path: &str) -> bool {
+        self.known(path) && self.find(path).is_none()
+    }
+    pub fn personal(&self, path: &str) -> bool {
+        !self.packs.iter().any(|entry| {
+            eq(path, &entry.relative_path) || contains(&entry.legacy_relative_paths, path)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Membership {
+    pub added_pack_relative_paths: Option<Vec<String>>,
+    pub hidden_pack_relative_paths: Vec<String>,
+    pub client_relative_path: String,
+}
+impl Membership {
+    pub fn contains(&self, path: &str) -> bool {
+        !contains(&self.hidden_pack_relative_paths, path)
+            && self
+                .added_pack_relative_paths
+                .as_ref()
+                .is_some_and(|v| contains(v, path))
+    }
+    pub fn add(&mut self, path: &str) -> bool {
+        if self.contains(path) || folder(path).is_err() {
+            return false;
+        }
+        self.hidden_pack_relative_paths.retain(|v| !eq(v, path));
+        let added = self.added_pack_relative_paths.get_or_insert_default();
+        if !contains(added, path) {
+            added.push(path.to_owned());
+        }
+        true
+    }
+    pub fn remove(&mut self, path: &str) -> bool {
+        if folder(path).is_err() || contains(&self.hidden_pack_relative_paths, path) {
+            return false;
+        }
+        self.added_pack_relative_paths
+            .get_or_insert_default()
+            .retain(|v| !eq(v, path));
+        self.hidden_pack_relative_paths.push(path.to_owned());
+        true
+    }
+}
+#[derive(Debug, Clone)]
+pub struct Build {
+    pub name: String,
+    pub relative_path: String,
+    pub installed: bool,
+    pub personal: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Cache {
+    entry: CatalogEntry,
+    manifest: String,
+    bundle: String,
+}
+
+impl Library {
+    pub fn cached_catalog(&self) -> Result<Catalog> {
+        let seed = Catalog::seed()?;
+        let file = self.library("catalog.json")?;
+        if let Ok(bytes) = read(&file, INDEX_LIMIT)
+            && let Ok(data) = Catalog::decode(&bytes, Some(&seed), true)
+        {
+            return Ok(data);
+        }
+        Ok(seed)
+    }
+    pub async fn refresh_catalog(&self, http: &Http) -> Result<Catalog> {
+        self.refresh_catalog_with_cancel(http, &AtomicBool::new(false))
+            .await
+    }
+    pub async fn refresh_catalog_with_cancel(
+        &self,
+        http: &Http,
+        cancel: &AtomicBool,
+    ) -> Result<Catalog> {
+        let previous = self.cached_catalog()?;
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            http.get(&fresh(INDEX), INDEX_LIMIT, cancel),
+        )
+        .await;
+        check(cancel)?;
+        if let Ok(Ok(bytes)) = fetched
+            && let Ok(mut data) = Catalog::decode(&bytes, Some(&previous), false)
+        {
+            data.online = true;
+            save(&self.library("catalog.json")?, &data)?;
+            return Ok(data);
+        }
+        Ok(previous)
+    }
+    fn cache(&self, source: &Source) -> Result<PathBuf> {
+        self.library(&format!("{}.json", sha(source.key().as_bytes())))
+    }
+    fn seed_path(&self, entry: &CatalogEntry) -> Result<PathBuf> {
+        let id = entry.storage_id();
+        ensure!(
+            id.len() <= 80
+                && id
+                    .bytes()
+                    .all(|v| v.is_ascii_alphanumeric() || b"-_".contains(&v))
+        );
+        under(
+            self.assets
+                .as_deref()
+                .context("Ресурсы библиотеки отсутствуют")?,
+            &format!("LibrarySeed/{id}.zip"),
+        )
+    }
+    fn seed_card(&self, entry: &CatalogEntry) -> Result<Card> {
+        Card::decode(
+            entry,
+            &read(&self.seed_path(entry)?, LIMIT)?,
+            None,
+            None,
+            None,
+        )
+    }
+    fn cached_bundle(&self, entry: &CatalogEntry) -> Result<Card> {
+        let mut src = entry.source.clone();
+        if !self.cache(&src)?.exists()
+            && entry.storage_id() == "terrafirma-rebirth"
+            && eq(&src.key(), "MarkZamore/TerraFirma-Rebirth-2/pack-latest")
+        {
+            src.repo = "TerraFirma-Rebirth".into();
+        }
+        let cache: Cache = load(&self.cache(&src)?, 3 * LIMIT)?;
+        ensure!(entry.accepts_id(&cache.entry.id) && eq(&cache.entry.source.key(), &src.key()));
+        let bytes = STANDARD.decode(&cache.bundle)?;
+        // Library metadata may predate the current installation schema. It
+        // authorizes only the matching card, never a launch or file change.
+        let data: Value = parse(cache.manifest.as_bytes())?;
+        let bundle: Bundle = serde_json::from_value(data["library"].clone())?;
+        let rev = data["revision"]
+            .as_str()
+            .context("Не указана ревизия карточки")?;
+        ensure!(!rev.is_empty() && rev == bundle.revision && bundle.matches(&bytes));
+        let count = data["modCount"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok());
+        Card::decode(entry, &bytes, Some(rev), count, self.seed_path(entry).ok())
+    }
+    pub fn cached_card(&self, entry: &CatalogEntry) -> Result<Card> {
+        self.cached_bundle(entry).or_else(|_| self.seed_card(entry))
+    }
+    pub async fn card(&self, entry: &CatalogEntry, http: &Http) -> Result<Card> {
+        self.card_with_cancel(entry, http, &AtomicBool::new(false))
+            .await
+    }
+    pub async fn card_with_cancel(
+        &self,
+        entry: &CatalogEntry,
+        http: &Http,
+        cancel: &AtomicBool,
+    ) -> Result<Card> {
+        let result = async {
+            let raw = http
+                .get(
+                    &fresh(&entry.source.url("pack-manifest.json")?),
+                    LIMIT,
+                    cancel,
+                )
+                .await?;
+            let manifest = Manifest::decode(&raw)?;
+            let bundle = manifest.library.as_ref().context("Нет карточки")?;
+            bundle.validate(&manifest.revision)?;
+            let path = self.cache(&entry.source)?;
+            let cached = load::<Cache>(&path, 3 * LIMIT)
+                .ok()
+                .and_then(|c| STANDARD.decode(c.bundle).ok())
+                .filter(|bytes| bundle.matches(bytes));
+            let bytes = match cached {
+                Some(bytes) => bytes,
+                None => {
+                    http.get(&entry.source.url(&bundle.name)?, LIMIT, cancel)
+                        .await?
+                }
+            };
+            let card = Card::verified(entry, &manifest, &bytes)?;
+            check(cancel)?;
+            let cache = Cache {
+                entry: entry.clone(),
+                manifest: String::from_utf8(raw)?,
+                bundle: STANDARD.encode(bytes),
+            };
+            save(&path, &cache)?;
+            Ok(card)
+        }
+        .await;
+        check(cancel)?;
+        result.or_else(|error: anyhow::Error| self.cached_card(entry).map_err(|_| error))
+    }
+    pub fn source(&self, catalog: &Catalog, path: &str) -> Result<Option<Source>> {
+        if catalog.retired(path) {
+            return Ok(None);
+        }
+        let active = catalog.find(path);
+        let marker = under(&self.pack(path)?, MARKER)?;
+        if !marker.try_exists()? {
+            return Ok(active.map(|e| e.source.clone()));
+        }
+        let Ok(data) = load::<Value>(&marker, 64 * 1024) else {
+            return Ok(None);
+        };
+        let Ok(source) = serde_json::from_value::<Source>(data.clone()) else {
+            return Ok(None);
+        };
+        if data["schemaVersion"] != 1 || source.validate().is_err() {
+            return Ok(None);
+        }
+        if let Some(entry) = active
+            && (entry
+                .legacy_sources
+                .iter()
+                .any(|s| eq(&s.key(), &source.key()))
+                || catalog.source_history.iter().any(|s| {
+                    entry.accepts_id(&s.id)
+                        && eq(&s.relative_path, path)
+                        && eq(&s.source.key(), &source.key())
+                })
+                || (entry.storage_id() == "all-the-mods-10"
+                    && eq(&entry.source.owner, &source.owner)
+                    && !eq(&entry.source.repo, &source.repo))
+                || (entry.storage_id() == "terrafirma-rebirth"
+                    && eq(&source.key(), "MarkZamore/TerraFirma-Rebirth/pack-latest")))
+        {
+            return Ok(Some(entry.source.clone()));
+        }
+        Ok(Some(source))
+    }
+    pub fn builds(&self, catalog: &Catalog, membership: &Membership) -> Result<Vec<Build>> {
+        let root = self.dir("Packs")?;
+        let mut builds = Vec::new();
+        if root.is_dir() {
+            for item in fs::read_dir(root)? {
+                let item = item?;
+                let name = item.file_name().to_string_lossy().into_owned();
+                if folder(&name).is_err()
+                    || name.starts_with('.')
+                    || !item.file_type()?.is_dir()
+                    || ordinary(&item.path()).is_err()
+                    || contains(&membership.hidden_pack_relative_paths, &name)
+                {
+                    continue;
+                }
+                let dir = item.path();
+                let has = dir.join(DESCRIPTOR).is_file();
+                if !(has || dir.join("mods").is_dir())
+                    || (catalog.retired(&name) && (!has || !dir.join(RECEIPT).is_file()))
+                {
+                    continue;
+                }
+                if catalog.find(&name).is_some()
+                    && membership.added_pack_relative_paths.is_some()
+                    && !membership.contains(&name)
+                {
+                    continue;
+                }
+                let display = catalog
+                    .find(&name)
+                    .map_or_else(|| name.clone(), |e| e.relative_path.clone());
+                builds.push(Build {
+                    name: display,
+                    relative_path: name.clone(),
+                    installed: true,
+                    personal: catalog.personal(&name),
+                });
+            }
+        }
+        for entry in &catalog.packs {
+            let name = &entry.relative_path;
+            if (membership.contains(name)
+                || (membership.added_pack_relative_paths.is_none()
+                    && eq(name, &membership.client_relative_path)
+                    && !contains(&membership.hidden_pack_relative_paths, name)))
+                && !builds.iter().any(|b| eq(name, &b.relative_path))
+            {
+                builds.push(Build {
+                    name: format!("{name}*"),
+                    relative_path: name.clone(),
+                    installed: false,
+                    personal: false,
+                });
+            }
+        }
+        builds.sort_by(|a, b| compare(&a.name, &b.name));
+        Ok(builds)
+    }
+}

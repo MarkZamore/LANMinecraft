@@ -13,9 +13,8 @@
 /// is not 64 wide, leaving the default character and a line in a log the player
 /// will not read.
 ///
-/// e4steam, which is what carries this launcher's LAN play, reaches back to
-/// 1.7. So the ceiling is not a compromise between the versions - it is the one
-/// width all of them read.
+/// The Legacy Fabric 1.6.4 profile extends the lower bound of the transport
+/// catalog. Both that client and 1.7 still require 64x32.
 /// </remarks>
 public class SkinWidthCeilingTests
 {
@@ -31,14 +30,17 @@ public class SkinWidthCeilingTests
     /// looked at again.
     /// </summary>
     [Fact]
-    public void TheOldestSupportedMinecraft_IsStill1_7()
+    public void TheOldestSupportedMinecraft_UsesTheLegacySkinCanvas()
     {
         var oldest = SteamTransportCatalog.Builds
             .Select(build => build.MinimumMinecraftVersion)
             .OrderBy(version => version, Comparer<IReadOnlyList<int>>.Create(SteamTransportCatalog.Compare))
             .First();
 
-        Assert.Equal([1, 7], oldest);
+        Assert.Equal([1, 6, 4], oldest);
+        Assert.Equal("PNG 64x32, до 8 МБ.", SkinCompatibility.Describe("1.6.4", null));
+        Assert.Equal("PNG 64x32, до 8 МБ.", SkinCompatibility.Describe("1.7.10", null));
+        Assert.True(SkinCompatibility.ReadsModernSkins("1.8"));
     }
 
     /// <summary>

@@ -1,0 +1,44 @@
+{
+  "source": "372cbd9d089d06115a3a694cadefa9b008fc080b",
+  "componentRevision": "components-2",
+  "receipts": [
+    {
+      "descriptor": {"schemaVersion":1,"minecraftVersion":"1.6.4","loader":{"type":"legacyfabric","version":"0.18.2"},"javaMajorVersion":17,"clientJar":"minecraft-1.6.4-client.jar"},
+      "descriptorHash": "2130c8dba96601fcb61dc78b46acaabdff597e0cb866a6d6b73b5eb75eab5d76",
+      "profileId": "legacyfabric-loader-0.18.2-1.6.4",
+      "javaRuntimeId": "temurin-17.0.20.1+1"
+    },
+    {
+      "descriptor": {"schemaVersion":1,"minecraftVersion":"1.20.1","loader":{"type":"forge","version":"47.4.29"},"clientJar":""},
+      "descriptorHash": "0359ca4cedf50e3bf23c9bff3f94c94a93cdde94fc5e283f5e5a782373c38d7d",
+      "profileId": "1.20.1-forge-47.4.29",
+      "javaRuntimeId": "temurin-17.0.20.1+1"
+    },
+    {
+      "descriptor": {"schemaVersion":1,"minecraftVersion":"26.3","loader":{"type":"fabric","version":"0.20.1"},"javaMajorVersion":25},
+      "descriptorHash": "a4d8485d33875a4f4eac9ce4496fae4cac3043371cf31b964ccb680964360101",
+      "profileId": "fabric-loader-0.20.1-26.3",
+      "javaRuntimeId": "temurin-25.0.4.1+1"
+    },
+    {
+      "descriptor": {"schemaVersion":1,"minecraftVersion":"26.3","loader":{"type":"neoforge","version":"26.3.0.99"}},
+      "descriptorHash": "c0619cc6286933ae1d48c588c6eef26aed215e958c40c0dbfd17cbaacbb4808e",
+      "profileId": "neoforge-26.3.0.99",
+      "javaRuntimeId": "temurin-25.0.4.1+1"
+    }
+  ],
+  "java": [["1.6.4",8],["1.16.5",8],["1.17",17],["1.20.4",17],["1.20.5",21],["1.21.1",21],["26.3",25]],
+  "heap": [
+    {"gb":1,"xms":1024,"minYoung":20,"maxYoung":40,"g1Region":8},
+    {"gb":4,"xms":1024,"minYoung":20,"maxYoung":40,"g1Region":8},
+    {"gb":5,"xms":5120,"minYoung":20,"maxYoung":40,"g1Region":32},
+    {"gb":8,"xms":8192,"minYoung":13,"maxYoung":25,"g1Region":32},
+    {"gb":16,"xms":16384,"minYoung":6,"maxYoung":13,"g1Region":32},
+    {"gb":128,"xms":131072,"minYoung":1,"maxYoung":2,"g1Region":32}
+  ],
+  "jvm": {
+    "base":["-Dfixture.choice=old","-javaagent:first.jar","-Dfixture.choice.extra=keep","-Xmx123m","-cp","-Dfixture.choice=classpath-value","-p","module-path","--add-modules","ALL-MODULE-PATH","--add-opens","java.base/java.lang.invoke=cpw.mods.securejarhandler","-javaagent:second.jar","-Dfixture.empty=old","-m","example.Main","-Dfixture.choice=application"],
+    "pack":["-Dfixture.choice=early","-Dfixture.choice=last","-Dfixture.empty","-Dfixture.new=a=b","-Xshare:off"],
+    "expected":["-javaagent:first.jar","-Dfixture.choice.extra=keep","-Xmx123m","-cp","-Dfixture.choice=classpath-value","-p","module-path","--add-modules","ALL-MODULE-PATH","--add-opens","java.base/java.lang.invoke=cpw.mods.securejarhandler","-javaagent:second.jar","-Dfixture.choice=last","-Dfixture.empty","-Dfixture.new=a=b","-Xshare:off","-m","example.Main","-Dfixture.choice=application"]
+  }
+}

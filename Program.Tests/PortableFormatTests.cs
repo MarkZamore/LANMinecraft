@@ -87,14 +87,29 @@ public sealed class PortableFormatTests
         // build's version.
         var allowed = new[] { "PortableFormat.cs", "PackManifestService.cs", "UpdateService.cs" };
 
-        var offenders = EnumerateSourceFiles()
-            .Where(file => !allowed.Contains(Path.GetFileName(file), StringComparer.Ordinal))
-            .Where(file => pattern.IsMatch(File.ReadAllText(file)))
-            .Select(Path.GetFileName)
-            .ToArray();
+        // These two v1 markers are read before the launcher can interpret
+        // player documents. Pin each declaration independently. A second
+        // version in either file must still fail this check.
+        var markers = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["LauncherStorageLayout.cs"] = "const int CurrentSchemaVersion = 1",
+            ["PackSourceResolver.cs"] = "const int MarkerSchemaVersion = 1"
+        };
+        var offenders = new List<string>();
+        foreach (var file in EnumerateSourceFiles())
+        {
+            var name = Path.GetFileName(file);
+            if (allowed.Contains(name, StringComparer.Ordinal)) continue;
+            var matches = pattern.Matches(File.ReadAllText(file)).Select(m => m.Value).ToArray();
+            if (markers.Remove(name, out var marker))
+                Assert.Equal(new[] { marker }, matches);
+            else if (matches.Length != 0)
+                offenders.Add(name);
+        }
+        Assert.Empty(markers);
 
         Assert.True(
-            offenders.Length == 0,
+            offenders.Count == 0,
             $"These declare their own version instead of PortableFormat's: {string.Join(", ", offenders)}");
     }
 

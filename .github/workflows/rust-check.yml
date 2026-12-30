@@ -1,0 +1,71 @@
+name: Check Rust launcher
+
+on:
+  push:
+    branches: [codex/launcher-rust]
+  pull_request:
+    branches: [main, codex/launcher-rust]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      LANMINECRAFT_COMMIT: ${{ github.sha }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}\artifacts\agent-runs\rust-migration\target
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: Rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Select pinned Rust toolchain and register scratch
+        run: |
+          $run = Split-Path $env:CARGO_TARGET_DIR -Parent
+          [void][IO.Directory]::CreateDirectory($run)
+          @{
+            owner = 'GitHub Actions rust-check'
+            purpose = 'Isolated launcher tests and static PE checks'
+            createdAt = [DateTimeOffset]::UtcNow
+            deleteBy = [DateTimeOffset]::UtcNow.AddHours(2)
+            expectedSizeGiB = 12
+            requiredResults = @('Test summaries and PE identity in the job log')
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'RUN.json') -Encoding utf8
+          rustup show active-toolchain
+          if ($LASTEXITCODE) { throw 'Rust toolchain unavailable' }
+          rustc -Vv
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint all targets
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test workspace with updater enabled
+        run: cargo test --locked --workspace --all-features
+
+      - name: Test disabled updater
+        run: cargo test --locked -p lm-bootstrap --lib
+
+      - name: Test local updater handoff
+        run: |
+          cargo build --locked -p lm-bootstrap --example update_probe --features self-update
+          if ($LASTEXITCODE) { throw 'Updater fixture failed to build' }
+          & .\crates\bootstrap\tests\Test-UpdateMigration.ps1 -TaskName rust-migration
+
+      - name: Build and inspect without executing the launcher
+        run: |
+          cargo build --locked --release -p lanminecraft --features self-update
+          if ($LASTEXITCODE) { throw 'Rust build failed' }
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\LANMinecraft.exe'
+          $number = & ..\Program\Get-ReleaseNumber.ps1
+          & ..\tools\Test-RustRelease.ps1 -ExecutablePath $exe -CommitSha $env:LANMINECRAFT_COMMIT -ReleaseNumber $number -ExpectUpdater

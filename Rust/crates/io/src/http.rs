@@ -137,6 +137,9 @@ async fn interruptible<T>(
 }
 impl Http {
     pub fn new() -> Result<Self> {
+        Self::with_limits(Limits::default())
+    }
+    pub fn with_limits(limits: Limits) -> Result<Self> {
         let client = Client::builder()
             .user_agent("LANMinecraft/1.0")
             .https_only(true)
@@ -170,7 +173,7 @@ impl Http {
             .build()?;
         Ok(Self {
             client,
-            limits: Limits::default(),
+            limits,
             hosts: Default::default(),
             meta: Default::default(),
         })

@@ -1,0 +1,115 @@
+//! Full EXE update protocol. Network access and executable handoff are
+//! opt-in at build time to prevent a developer launcher installing latest.
+#[cfg(not(feature = "self-update"))]
+use crate::Progress;
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+#[cfg(not(feature = "self-update"))]
+use std::path::Path;
+
+#[cfg(feature = "self-update")]
+mod engine;
+#[cfg(feature = "self-update")]
+pub(crate) use engine::helper;
+#[cfg(feature = "self-update")]
+pub use engine::{check, confirm, install, prestart};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Startup {
+    Continue,
+    Exit,
+    WaitForGame,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub commit_sha: String,
+    pub release_number: u32,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub published_at_utc: String,
+    pub asset_name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+impl Manifest {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        ensure!(data.len() <= 1024 * 1024, "Размер update.json");
+        let value: Self =
+            serde_json::from_slice(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data))?;
+        ensure!(
+            value.schema_version == 2
+                && value.asset_name == "LANMinecraft.exe"
+                && (1..=i32::MAX as u32).contains(&value.release_number)
+                && value.commit_sha.len() == 40
+                && value.commit_sha.bytes().all(|b| b.is_ascii_hexdigit())
+                && value.sha256.len() == 64
+                && value.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                && (1..=i64::MAX as u64).contains(&value.size_bytes),
+            "Неверный манифест обновления"
+        );
+        Ok(value)
+    }
+    pub fn available(&self, current: &str) -> bool {
+        !current.trim().is_empty() && !self.commit_sha.eq_ignore_ascii_case(current.trim())
+    }
+}
+
+#[cfg(not(feature = "self-update"))]
+pub fn prestart(_: &Path, _: &str, _: bool) -> Result<Startup> {
+    Ok(Startup::Continue)
+}
+#[cfg(not(feature = "self-update"))]
+pub fn check(_: &Path, _: &str, _: impl FnMut(Progress) -> bool) -> Result<Option<Manifest>> {
+    Ok(None)
+}
+#[cfg(not(feature = "self-update"))]
+pub fn install(_: &Path, _: &str, _: bool) -> Result<()> {
+    anyhow::bail!("Установка обновлений отключена в этой сборке")
+}
+#[cfg(not(feature = "self-update"))]
+pub fn confirm(_: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const RELEASE:&[u8]=br#"{"schemaVersion":2,"commitSha":"372cbd9d089d06115a3a694cadefa9b008fc080b","releaseNumber":558,"version":"558","publishedAtUtc":"2026-12-29T20:55:48.6330945Z","assetName":"LANMinecraft.exe","sha256":"169a48dc12274c3fcb29dd6d9d9e89c6feb6d7ccba11826979e9d9913e95b1c4","sizeBytes":9476096}"#;
+    #[test]
+    fn compatible_with_release_558_and_legacy_delta_properties() {
+        let mut json: serde_json::Value = serde_json::from_slice(RELEASE).unwrap();
+        json["delta"] = serde_json::json!({"ignored":true});
+        let m = Manifest::parse(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(!m.available(&m.commit_sha.to_ascii_uppercase()));
+        assert!(!m.available(""));
+        assert!(m.available(&"f".repeat(40)));
+        for (key, value) in [
+            ("assetName", serde_json::json!("other.exe")),
+            ("schemaVersion", 3.into()),
+            ("commitSha", "".into()),
+            ("sha256", "bad".into()),
+            ("sizeBytes", 0.into()),
+        ] {
+            let mut bad = json.clone();
+            bad[key] = value;
+            assert!(Manifest::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+    }
+    #[test]
+    #[cfg(not(feature = "self-update"))]
+    fn developer_build_never_touches_the_release_channel() {
+        assert_eq!(
+            prestart(Path::new(""), "test", false).unwrap(),
+            Startup::Continue
+        );
+        assert_eq!(
+            check(Path::new(""), "test", |_| panic!("unexpected request")).unwrap(),
+            None
+        );
+        assert!(install(Path::new(""), "test", true).is_err());
+    }
+}

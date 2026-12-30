@@ -11,9 +11,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_RENAME_INFO,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo,
+    GetFileInformationByHandle, SetFileInformationByHandle,
 };
 
 fn ordinary(path: &Path) -> Result<()> {
@@ -108,6 +109,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct Stage {
     pub path: PathBuf,
+    handle: File,
     _guards: Vec<File>,
     committed: bool,
 }
@@ -124,18 +126,19 @@ impl Stage {
             match OpenOptions::new()
                 .create_new(true)
                 .write(true)
+                .access_mode(FILE_GENERIC_WRITE | DELETE)
                 .share_mode(0)
                 .open(&path)
             {
                 Ok(file) => {
-                    return Ok((
-                        Self {
-                            path,
-                            _guards: guards,
-                            committed: false,
-                        },
-                        file,
-                    ));
+                    let stage = Self {
+                        path,
+                        handle: file,
+                        _guards: guards,
+                        committed: false,
+                    };
+                    let writer = stage.handle.try_clone()?;
+                    return Ok((stage, writer));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
@@ -145,30 +148,50 @@ impl Stage {
     }
     pub fn commit(mut self, destination: &Path) -> Result<()> {
         ordinary(destination)?;
-        let _hold = OpenOptions::new()
-            .read(true)
-            .share_mode(
-                FILE_SHARE_READ | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
-            )
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&self.path)?;
+        ensure!(
+            self.path.parent() == destination.parent(),
+            "Каталог назначения изменился"
+        );
         let mut info: BY_HANDLE_FILE_INFORMATION = Default::default();
-        // SAFETY: _hold owns a live file handle and info is writable for the call.
-        if unsafe { GetFileInformationByHandle(_hold.as_raw_handle(), &mut info) } == 0 {
+        // SAFETY: The exclusive handle is held continuously since creation.
+        if unsafe { GetFileInformationByHandle(self.handle.as_raw_handle(), &mut info) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
         ensure!(
             info.nNumberOfLinks == 1 && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
             "Временный файл подменён"
         );
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-        let (from, to) = (wide(&self.path), wide(destination));
-        // SAFETY: NUL-terminated buffers live for the entire synchronous call.
+        // std::fs handles long paths internally. The raw Win32 move also
+        // needs an extended path for both local volumes and UNC shares.
+        // Canonicalize the guarded directory only, not a destination leaf.
+        let dir = fs::canonicalize(self.path.parent().context("Не указан каталог")?)?;
+        let to: Vec<u16> = dir
+            .join(destination.file_name().context("Не указано имя файла")?)
+            .as_os_str()
+            .encode_wide()
+            .collect();
+        let bytes = std::mem::size_of_val(to.as_slice());
+        let allocation = size_of::<FILE_RENAME_INFO>() + bytes;
+        // FILE_RENAME_INFO ends in a variable-length WCHAR array. Use a typed
+        // allocation for alignment, including space for a trailing NUL.
+        let mut storage =
+            vec![FILE_RENAME_INFO::default(); allocation.div_ceil(size_of::<FILE_RENAME_INFO>())];
+        let raw = storage.as_mut_ptr();
+        // SAFETY: raw and its flexible tail are inside one allocation. Both
+        // stay live for this call. No path lookup of the source is performed.
         if unsafe {
-            MoveFileExW(
-                from.as_ptr(),
+            (*raw).Anonymous.ReplaceIfExists = true;
+            (*raw).FileNameLength = bytes.try_into()?;
+            std::ptr::copy_nonoverlapping(
                 to.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                std::ptr::addr_of_mut!((*raw).FileName).cast::<u16>(),
+                to.len(),
+            );
+            SetFileInformationByHandle(
+                self.handle.as_raw_handle(),
+                FileRenameInfo,
+                raw.cast(),
+                allocation.try_into()?,
             )
         } == 0
         {
@@ -181,7 +204,18 @@ impl Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = fs::remove_file(&self.path);
+            // A pending Tokio write can outlive its future. Mark the exact
+            // open file for deletion on last close, even in that case.
+            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: the file handle, opened with DELETE, and info live through the call.
+            unsafe {
+                SetFileInformationByHandle(
+                    self.handle.as_raw_handle(),
+                    FileDispositionInfo,
+                    std::ptr::from_ref(&info).cast(),
+                    size_of_val(&info) as u32,
+                );
+            }
         }
     }
 }
@@ -197,6 +231,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn publish_beyond_max_path() -> Result<()> {
+        let dir = std::env::current_exe()?
+            .parent()
+            .unwrap()
+            .join(format!("long-{}", std::process::id()));
+        let sub = dir.join("Длинное имя ".repeat(12) + "1");
+        let target = sub.join("Каталог ".repeat(12) + "2");
+        let file = target.join("adapter-state.json");
+        assert!(file.as_os_str().encode_wide().count() > 260);
+        write_atomic(&file, b"first")?;
+        write_atomic(&file, b"second")?;
+        assert_eq!(fs::read(&file)?, b"second");
+        fs::remove_file(file)?;
+        for d in [target, sub, dir] {
+            fs::remove_dir(d)?;
+        }
+        Ok(())
+    }
     #[test]
     fn rejects_ambiguous_names() {
         let base = Path::new(".");
@@ -231,7 +284,14 @@ mod tests {
         let p = dir.join("Файл 1");
         write_atomic(&p, b"before")?;
         let (tmp, file) = Stage::new(&p)?;
+        let path = tmp.path.clone();
+        assert!(fs::rename(&path, dir.join("replacement")).is_err());
+        drop(tmp);
         drop(file);
+        assert!(!path.exists());
+        let (tmp, file) = Stage::new(&p)?;
+        drop(file);
+        assert!(fs::rename(&tmp.path, dir.join("replacement")).is_err());
         drop(tmp);
         assert_eq!(fs::read(&p)?, b"before");
         write_atomic(&p, b"after")?;

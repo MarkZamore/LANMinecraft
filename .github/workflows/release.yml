@@ -15,6 +15,9 @@ permissions:
   contents: read
 
 jobs:
+  rust-check:
+    uses: ./.github/workflows/rust-check.yml
+
   verify:
     runs-on: windows-latest
 
@@ -112,58 +115,31 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Find .NET
-        id: dotnet
-        shell: pwsh
-        run: |
-          # The image already carries several 10.0.x SDKs and global.json takes
-          # the newest of them. Downloading one more is a minute that stands
-          # between a push and the players; the step below is the way back if
-          # an image ever ships without one.
-          $installed = @(& dotnet --list-sdks | Where-Object { $_ -match '^10\.0\.' })
-          if ($installed) {
-            Write-Host "Using a preinstalled .NET SDK: $($installed[-1])"
-          } else {
-            Write-Host "No 10.0.x SDK is installed here; one will be downloaded."
-          }
-          $answer = if ($installed) { 'true' } else { 'false' }
-          "preinstalled=$answer" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      - name: Setup .NET
-        if: steps.dotnet.outputs.preinstalled != 'true'
-        uses: actions/setup-dotnet@v5
-        with:
-          global-json-file: global.json
-
       - name: Prepare
         id: prepare
         shell: pwsh
         run: |
           $releaseNumber = & ./Program/Get-ReleaseNumber.ps1
-
-          # Restore is also the dependency audit: NuGetAudit in
-          # Directory.Build.props turns a vulnerable package, direct or
-          # transitive, into a restore error.
-          $desktopPins = Get-Content tools/desktop-components.lock.json -Raw | ConvertFrom-Json
-          $desktopVersion = ($desktopPins.components | Where-Object kind -CEQ 'desktop-runtime').runtimeVersion
-          & dotnet restore Program\Minecraft.csproj -r win-x64 -p:Configuration=Release -p:SelfContained=false "-p:RuntimeFrameworkVersion=$desktopVersion" -p:RollForward=Disable -p:UseAppHost=false
-          if ($LASTEXITCODE -ne 0) { throw "The launcher could not be restored." }
-
+          if ($releaseNumber -le 558) { throw 'Rust publication requires a new approved release number' }
           "RELEASE_NUMBER=$releaseNumber" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "release-number=$releaseNumber" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Build portable EXE
         shell: pwsh
+        working-directory: Rust
+        env:
+          LANMINECRAFT_COMMIT: ${{ github.sha }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}\rust-release-target
         run: |
           $ErrorActionPreference = 'Stop'
-          .\Program\Publish.ps1 `
-            -SourceRevisionId "${{ github.sha }}" `
-            -ReleaseNumber "$env:RELEASE_NUMBER" `
-            -PublishDir "${{ github.workspace }}\artifacts" `
-            -NoRestore `
-            -KeepBuildOutput
-
-          if ($LASTEXITCODE -ne 0) { throw "Building the portable EXE failed." }
+          rustup show active-toolchain
+          if ($LASTEXITCODE) { throw 'Pinned Rust toolchain unavailable' }
+          cargo build --locked --release -p lanminecraft --features self-update
+          if ($LASTEXITCODE) { throw 'Building the portable EXE failed' }
+          $built = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\LANMinecraft.exe'
+          $assets = Join-Path $env:GITHUB_WORKSPACE 'artifacts'
+          [void][IO.Directory]::CreateDirectory($assets)
+          [IO.File]::Copy($built, (Join-Path $assets 'LANMinecraft.exe'), $false)
 
       - name: Create update manifest
         shell: pwsh
@@ -204,6 +180,9 @@ jobs:
           if ($unexpected -or $missing -or $files.Count -ne $expected.Count) {
             throw "Release contents are invalid. Missing: $missing; unexpected: $unexpected"
           }
+          & ./tools/Test-RustRelease.ps1 -ExecutablePath (Join-Path $artifactDir 'LANMinecraft.exe') `
+            -CommitSha $env:GITHUB_SHA -ReleaseNumber $env:RELEASE_NUMBER `
+            -ManifestPath (Join-Path $artifactDir 'update.json') -ExpectUpdater
 
       - name: Upload release assets
         id: assets
@@ -218,7 +197,7 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: [verify, build]
+    needs: [verify, build, rust-check]
     runs-on: windows-latest
     permissions:
       contents: write
@@ -236,6 +215,17 @@ jobs:
           merge-multiple: true
           path: artifacts
 
+      - name: Validate the staged PE and preserve the last managed release
+        id: recovery
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & ./tools/Test-RustRelease.ps1 -ExecutablePath ./artifacts/LANMinecraft.exe `
+            -CommitSha $env:GITHUB_SHA -ReleaseNumber $env:RELEASE_NUMBER `
+            -ManifestPath ./artifacts/update.json -ExpectUpdater
+          & ./.github/workflows/Protect-Release558.ps1 -Mode Preserve
+
       - name: Scan portable host
         id: antivirus
         continue-on-error: true
@@ -251,16 +241,19 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          ORIGINAL_LATEST: ${{ steps.recovery.outputs.latest-identity }}
         run: |
           $ErrorActionPreference = 'Stop'
           # The shared publisher routes every GitHub request through Invoke-Gh.
           $scanRoot = Join-Path $env:GITHUB_WORKSPACE 'artifacts\portable-host-antivirus'
           $scans = @(Get-ChildItem -LiteralPath $scanRoot -Filter scan.json -File -Recurse)
           if ($scans.Count -ne 1) { throw 'Antivirus evidence is missing or ambiguous.' }
+          & ./.github/workflows/Protect-Release558.ps1 -Mode BeforePublish -PreviousIdentity $env:ORIGINAL_LATEST
           & .\.github\scripts\Publish-LatestRelease.ps1 `
             -AssetDirectory (Join-Path $env:GITHUB_WORKSPACE 'artifacts') `
             -Repository '${{ github.repository }}' -CommitSha '${{ github.sha }}' `
             -ReleaseNumber ([int]$env:RELEASE_NUMBER) -AntivirusEvidencePath $scans[0].FullName -AllowUnavailableHostedDefender -Publish
+          & ./.github/workflows/Protect-Release558.ps1 -Mode AfterPublish
 
       - name: Prepare exact candidate
         if: failure() && steps.publish.outcome == 'failure' && steps.antivirus.outcome == 'failure'

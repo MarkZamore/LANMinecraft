@@ -1,0 +1,175 @@
+//! Values supplied by the application worker. All IDs are stable, opaque keys.
+use std::{path::PathBuf, sync::Arc};
+
+#[derive(Clone, Debug, Default)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModNode {
+    pub name: String,
+    pub version: String,
+    pub url: Option<String>,
+    pub children: Vec<ModNode>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Requirements {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Card {
+    pub id: String,
+    pub group: String,
+    pub name: String,
+    pub version: String,
+    pub summary: String,
+    pub description: String,
+    pub requirements: Requirements,
+    pub preview: Arc<[u8]>,
+    pub added: bool,
+    pub playtime: String,
+    pub mods_title: String,
+    /// Use one unnamed group for a flat list.
+    pub groups: Vec<(String, Vec<ModNode>)>,
+    pub libraries: Vec<ModNode>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub caption: String,
+    /// None for idle, a negative value for indeterminate, or a fraction 0..1.
+    pub fraction: Option<f32>,
+    pub dots: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Message {
+    /// Allocate a new, nonzero sequence for every distinct notification.
+    pub sequence: u64,
+    pub title: String,
+    pub detail: String,
+    pub toast: bool,
+    /// Empty for notices. One caption per response otherwise.
+    pub buttons: Vec<String>,
+    pub default_button: Option<usize>,
+}
+
+#[derive(Eq, PartialEq, Clone, Copy)]
+pub(crate) enum Dialog {
+    Notice,
+    ReceiveWorld,
+    ReceivePack,
+    Preset,
+    RemovePack,
+    RemoveWorld,
+    ConfirmBatch,
+}
+impl Message {
+    pub(crate) fn dialog(&self) -> Dialog {
+        match self.buttons.first().map(String::as_str) {
+            Some("Принять") if self.title == "Принять мир от друга?" => {
+                Dialog::ReceiveWorld
+            }
+            Some("Принять") => Dialog::ReceivePack,
+            Some("Заменить") => Dialog::Preset,
+            Some("Удалить мир" | "Удалить все миры") => Dialog::RemoveWorld,
+            Some("Убрать из списка" | "Удалить сборку" | "Удалить сборку с мирами") => {
+                Dialog::RemovePack
+            }
+            Some("Удалить") => Dialog::ConfirmBatch,
+            _ => Dialog::Notice,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Model {
+    pub release: u32,
+    pub background: PathBuf,
+    pub placement: PathBuf,
+    pub name: String,
+    pub memory_gb: u32,
+    pub max_memory_gb: u32,
+    pub recommended_gb: Option<u32>,
+    pub memory_hint: String,
+    pub skin_hint: String,
+    pub preset_hint: String,
+    pub packs: Vec<Choice>,
+    pub selected_pack: String,
+    pub worlds: Vec<Choice>,
+    pub selected_world: String,
+    pub personal: Vec<Choice>,
+    pub peers: Vec<Choice>,
+    /// Still listed, but not eligible to receive worlds or packs.
+    pub unavailable_peers: Vec<String>,
+    pub diagnostic_peers: Vec<Choice>,
+    pub steam_name: String,
+    pub steam_hint: String,
+    pub changelog: Arc<[(String, String)]>,
+    pub library: Arc<[Card]>,
+    pub loading_library: bool,
+    pub total_playtime: String,
+    pub maintenance: String,
+    pub play: Progress,
+    pub update: Progress,
+    pub world_transfer: Progress,
+    pub pack_transfer: Progress,
+    pub preparing: bool,
+    pub running: bool,
+    pub busy: bool,
+    pub can_play: bool,
+    pub can_update: bool,
+    pub can_preset: bool,
+    pub can_remove_pack: bool,
+    pub can_change_library: bool,
+    pub can_send_world: bool,
+    pub can_send_pack: bool,
+    pub can_send_report: bool,
+    pub message: Option<Message>,
+    /// Worker increments only after a confirmed Stored response.
+    pub reports_delivered: u64,
+    pub close: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    /// Emitted once, after the first successful Direct2D EndDraw.
+    Ready,
+    Play,
+    Update,
+    SelectPack(String),
+    SelectWorld(String),
+    SaveName(String),
+    SetMemory(u32),
+    SelectSkin(PathBuf),
+    ApplyPreset,
+    ToggleMembership(String),
+    RemovePack(String),
+    RemovePersonal(String),
+    RemoveWorld(String),
+    SendWorld {
+        id: String,
+        peer: String,
+    },
+    SendPack {
+        id: String,
+        peer: String,
+    },
+    SendReport {
+        peer: String,
+        text: String,
+    },
+    OpenLink(String),
+    Answer {
+        sequence: u64,
+        button: Option<usize>,
+    },
+    Close,
+}

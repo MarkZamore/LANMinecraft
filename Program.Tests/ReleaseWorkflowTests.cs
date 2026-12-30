@@ -31,7 +31,12 @@ public sealed class ReleaseWorkflowTests
             Assert.DoesNotContain("contents: write", job, StringComparison.Ordinal);
         }
 
-        Assert.Contains("Program\\Publish.ps1", build, StringComparison.Ordinal);
+        Assert.Contains("cargo build --locked --release -p lanminecraft --features self-update", build, StringComparison.Ordinal);
+        Assert.Contains("LANMINECRAFT_COMMIT: ${{ github.sha }}", build, StringComparison.Ordinal);
+        Assert.Contains("./Program/Get-ReleaseNumber.ps1", build, StringComparison.Ordinal);
+        Assert.Contains("./tools/Test-RustRelease.ps1", build, StringComparison.Ordinal);
+        Assert.Contains("-ExpectUpdater", build, StringComparison.Ordinal);
+        Assert.DoesNotContain("Program\\Publish.ps1", build, StringComparison.Ordinal);
         Assert.DoesNotContain("Test-Launcher.ps1", build, StringComparison.Ordinal);
         Assert.Contains("Test-Launcher.ps1", verify, StringComparison.Ordinal);
         Assert.Contains("Invoke-Gh release download latest", verify, StringComparison.Ordinal);
@@ -47,6 +52,18 @@ public sealed class ReleaseWorkflowTests
         var prerequisites = needs.Groups[1].Value.Split(',', StringSplitOptions.TrimEntries);
         Assert.Contains("build", prerequisites);
         Assert.Contains("verify", prerequisites);
+        Assert.Contains("rust-check", prerequisites);
+        Assert.Contains("uses: ./.github/workflows/rust-check.yml", WorkflowJob(workflow, "rust-check"), StringComparison.Ordinal);
+        var checks = File.ReadAllText(FindRepositoryFile(".github", "workflows", "rust-check.yml"));
+        Assert.Contains("cargo fmt --all -- --check", checks, StringComparison.Ordinal);
+        Assert.Contains("cargo clippy --locked --workspace --all-targets --all-features -- -D warnings", checks, StringComparison.Ordinal);
+        Assert.Contains("cargo test --locked --workspace --all-features", checks, StringComparison.Ordinal);
+        Assert.Contains("cargo build --locked --release -p lanminecraft --features self-update", checks, StringComparison.Ordinal);
+        Assert.Contains("-ExpectUpdater", checks, StringComparison.Ordinal);
+        Assert.Contains("Test-RustRelease.ps1", checks, StringComparison.Ordinal);
+        Assert.Contains("Test-UpdateMigration.ps1", checks, StringComparison.Ordinal);
+        Assert.DoesNotContain("contents: write", checks, StringComparison.Ordinal);
+        Assert.DoesNotContain("Publish-LatestRelease.ps1", checks, StringComparison.Ordinal);
         // GitHub's default success condition rejects failed, cancelled and
         // skipped prerequisites. Do not override it to publish anyway.
         Assert.DoesNotMatch(@"(?m)^    (?:if|continue-on-error):", publish);
@@ -60,7 +77,7 @@ public sealed class ReleaseWorkflowTests
         var workflow = ReleaseWorkflow();
         var build = WorkflowJob(workflow, "build");
         var buildSteps = WorkflowSteps(build);
-        var package = Assert.Single(buildSteps, step => step.Contains("Program\\Publish.ps1", StringComparison.Ordinal));
+        var package = Assert.Single(buildSteps, step => step.Contains("cargo build --locked --release -p lanminecraft --features self-update", StringComparison.Ordinal));
         var manifest = Assert.Single(buildSteps, step => step.Contains("- name: Create update manifest", StringComparison.Ordinal));
         var upload = Assert.Single(buildSteps, step => step.Contains("uses: actions/upload-artifact@", StringComparison.Ordinal));
         Assert.Equal(Array.IndexOf(buildSteps, package) + 1, Array.IndexOf(buildSteps, manifest));
@@ -95,9 +112,25 @@ public sealed class ReleaseWorkflowTests
         var steps = WorkflowSteps(WorkflowJob(ReleaseWorkflow(), "publish"));
         var download = Assert.Single(steps, step => step.Contains("uses: actions/download-artifact@", StringComparison.Ordinal));
         var scan = Assert.Single(steps, step => step.Contains("Test-PortableHostAntivirus.ps1", StringComparison.Ordinal));
+        var backup = Assert.Single(steps, step => step.Contains("Protect-Release558.ps1 -Mode Preserve", StringComparison.Ordinal));
         var release = Assert.Single(steps, step => step.Contains("Publish-LatestRelease.ps1", StringComparison.Ordinal));
-        Assert.True(Array.IndexOf(steps, download) < Array.IndexOf(steps, scan));
+        Assert.True(Array.IndexOf(steps, download) < Array.IndexOf(steps, backup));
+        Assert.True(Array.IndexOf(steps, backup) < Array.IndexOf(steps, scan));
         Assert.True(Array.IndexOf(steps, scan) < Array.IndexOf(steps, release));
+        Assert.Contains("Test-RustRelease.ps1", backup, StringComparison.Ordinal);
+        Assert.Contains("-ExpectUpdater", backup, StringComparison.Ordinal);
+        Assert.Contains("steps.recovery.outputs.latest-identity", release, StringComparison.Ordinal);
+        var pointerWrite = release.IndexOf("Publish-LatestRelease.ps1", StringComparison.Ordinal);
+        var preflight = release.IndexOf("Protect-Release558.ps1 -Mode BeforePublish -PreviousIdentity", StringComparison.Ordinal);
+        var readback = release.IndexOf("Protect-Release558.ps1 -Mode AfterPublish", StringComparison.Ordinal);
+        Assert.True(preflight >= 0 && preflight < pointerWrite && pointerWrite < readback);
+        var guard = File.ReadAllText(FindRepositoryFile(".github", "workflows", "Protect-Release558.ps1"));
+        Assert.Contains("--prerelease --latest=false", guard, StringComparison.Ordinal);
+        Assert.Contains("169a48dc12274c3fcb29dd6d9d9e89c6feb6d7ccba11826979e9d9913e95b1c4", guard, StringComparison.Ordinal);
+        Assert.Contains("ed2d2946dbfb9be9794c694a224df69b87c98be92eb608492881100049d7cc5e", guard, StringComparison.Ordinal);
+        Assert.Contains("Get-VerifiedPair $archive $expected558", guard, StringComparison.Ordinal);
+        Assert.DoesNotContain("release delete", guard, StringComparison.Ordinal);
+        Assert.DoesNotContain("release upload", guard, StringComparison.Ordinal);
         Assert.Contains("-ExecutablePath", scan, StringComparison.Ordinal);
         Assert.Contains("LANMinecraft.exe", scan, StringComparison.Ordinal);
         Assert.Contains("-AntivirusEvidencePath", release, StringComparison.Ordinal);
@@ -153,23 +186,21 @@ public sealed class ReleaseWorkflowTests
     }
 
     /// <summary>
-    /// The .NET the image already carries is the .NET the release builds with;
-    /// downloading another SDK is a minute players spend waiting, so that step
-    /// is a fallback with a condition on it, not a fixture.
+    /// The legacy verification job uses the preinstalled SDK where available.
+    /// The Rust package job must remain independent of the .NET SDK.
     /// </summary>
     [Fact]
     public void TheSdkDownload_IsOnlyAFallback()
     {
         var workflow = ReleaseWorkflow();
-        foreach (var job in new[] { "build", "verify" })
-        {
-            var setup = Assert.Single(WorkflowSteps(WorkflowJob(workflow, job)),
-                step => step.Contains("actions/setup-dotnet", StringComparison.Ordinal));
-            Assert.Contains("if:", setup, StringComparison.Ordinal);
-            Assert.Contains("preinstalled", setup, StringComparison.Ordinal);
-            // global.json keeps the fallback and the preinstalled SDK aligned.
-            Assert.Contains("global-json-file: global.json", setup, StringComparison.Ordinal);
-        }
+        var build = WorkflowJob(workflow, "build");
+        Assert.DoesNotContain("dotnet", build, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("rustup show active-toolchain", build, StringComparison.Ordinal);
+        var setup = Assert.Single(WorkflowSteps(WorkflowJob(workflow, "verify")),
+            step => step.Contains("actions/setup-dotnet", StringComparison.Ordinal));
+        Assert.Contains("if:", setup, StringComparison.Ordinal);
+        Assert.Contains("preinstalled", setup, StringComparison.Ordinal);
+        Assert.Contains("global-json-file: global.json", setup, StringComparison.Ordinal);
         var globalJson = File.ReadAllText(FindRepositoryFile("global.json"));
         Assert.Contains("\"rollForward\": \"latestFeature\"", globalJson, StringComparison.Ordinal);
         Assert.Contains("10.0.", globalJson, StringComparison.Ordinal);
@@ -352,6 +383,7 @@ public sealed class ReleaseWorkflowTests
     private static IEnumerable<string> ReleaseScripts()
     {
         yield return FindRepositoryFile(".github", "workflows", "release.yml");
+        yield return FindRepositoryFile(".github", "workflows", "Protect-Release558.ps1");
         var scripts = Path.GetDirectoryName(FindRepositoryFile(".github", "scripts", "GhRetry.ps1"))!;
         foreach (var script in Directory.EnumerateFiles(scripts, "*.ps1").OrderBy(path => path))
         {

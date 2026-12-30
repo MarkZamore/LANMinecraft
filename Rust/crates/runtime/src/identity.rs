@@ -1,0 +1,133 @@
+//! Bind only adapters selected by the current immutable component snapshot.
+use crate::{Preparation,catalog::Components,game::Profile,store::*};
+use anyhow::{Context,Result,ensure};
+use lm_io::{safe_join,write_atomic};
+use serde_json::Value;
+use std::{collections::{BTreeMap,BTreeSet},fs::{self,File},io::{Cursor,Read,Write},path::{Path,PathBuf}};
+use zip::{ZipWriter,ZipArchive,write::SimpleFileOptions};
+
+pub struct Hooks {pub args:Vec<String>,pub notice_dir:Option<OwnedPath>}
+
+pub(super) fn config_hash(state:&Value)->Result<String>{
+    let mut data=String::new();
+    for name in ["descriptorHash","targetRoot","adapterSha256","componentCatalogRevision","componentCatalogSha256","mappingSha256"]{
+        data.push_str(text(state,name)?);data.push_str("\r\n");
+    }
+    let props:BTreeMap<String,String>=serde_json::from_value(state["properties"].clone())?;
+    for (k,v) in props{data.push_str(&format!("{k}={v}\r\n"));}
+    for field in ["targets","preflightSources"]{
+        let mut items:Vec<_>=state[field].as_array().context("Неизвестные классы адаптера")?.iter().collect();
+        items.sort_by_key(|v|v["className"].as_str());
+        for item in items{
+            if field=="preflightSources"{data.push_str(&format!("source:{}={}=",text(item,"className")?,text(item,"jarPath")?));}
+            else{data.push_str(&format!("{}=",text(item,"className")?));}
+            data.push_str(text(item,"sha256")?);data.push_str("\r\n");
+        }
+    }
+    Ok(sha256(data.as_bytes()))
+}
+
+pub(super) fn state_path(ctx:&Preparation<'_>)->Result<PathBuf>{
+    let key=sha256(ctx.request.instance.to_string_lossy().to_uppercase().as_bytes());
+    safe_join(&ctx.launcher,&Path::new("Components/configurations").join(&ctx.desc.hash).join(key).join("adapter-state.json"))
+}
+fn cached(ctx:&Preparation<'_>,c:&Components,agent:&Path,title:&str)->Result<BTreeMap<String,String>>{
+    let root=&ctx.request.minecraft;
+    let instance=&ctx.request.instance;
+    let state=json_file(&state_path(ctx)?,4<<20)?;
+    let props=&state["properties"];
+    ensure!(state["schemaVersion"]==16&&state["descriptorHash"]==ctx.desc.hash&&state["adapterSha256"]==hash_file(agent,false)?&&
+        state["componentCatalogRevision"]==c.revision&&state["componentCatalogSha256"]==c.catalog_sha&&
+        state["configurationSha256"]==config_hash(&state)?&&text(&state,"targetRoot")?.eq_ignore_ascii_case(&instance.to_string_lossy())&&
+        props["managedTransportFingerprint"]==c.transport_fingerprint&&props["enabled"]!="false"&&props["steamDiscoveryClientEnabled"]!="false"&&
+        props["windowTitleText"]==title&&props["windowTitleEnabled"]=="true"&&props["windowTitleConfigSha256"]==sha256(format!("pack-name-v1\0{title}").as_bytes()),"Изменился набор компонентов адаптера");
+    let mut checked=BTreeSet::new();
+    let mut verify=|name:&str,size:u64,hash:&str|->Result<()>{
+        let target=safe_join(root,Path::new(name).strip_prefix(root)?)?;
+        if checked.insert((target.clone(),hash.to_owned())){
+            ensure!(matches(&target,Some(size),Some(hash)),"Изменился игровой JAR");
+        }
+        Ok(())
+    };
+    verify(text(&state,"mappingPath")?,state["mappingSizeBytes"].as_u64().context("Нет размера таблицы")?,text(&state,"mappingSha256")?)?;
+    for field in ["targets","preflightSources"]{
+        let rows=state[field].as_array().context("Неизвестная версия адаптера")?;
+        ensure!(!rows.is_empty()||field=="preflightSources","Нет проверенных классов");
+        for t in rows{verify(text(t,"jarPath")?,t["sizeBytes"].as_u64().context("Нет размера JAR")?,text(t,"sha256")?)?;}
+    }
+    Ok(serde_json::from_value(props.clone())?)
+}
+fn icons(ctx:&Preparation<'_>,profile:&Profile)->Result<Option<PathBuf>>{
+    let game=&ctx.desc.game;
+    let client=safe_join(&ctx.shared,Path::new(&format!("versions/{game}/{game}.jar")))?;
+    let mut zip=ZipArchive::new(File::open(client)?)?;
+    let index=segment(text(&profile.base["assetIndex"],"id")?)?;
+    let assets=json_file(&safe_join(&ctx.shared,Path::new(&format!("assets/indexes/{index}.json")))?,32<<20)?;
+    let mut icons=ZipWriter::new(Cursor::new(Vec::new()));
+    let mut count=0;
+    for size in [128,16,256,32,48]{
+        let name=format!("icons/icon_{size}x{size}.png");
+        let mut bytes=Vec::new();
+        if let Some(hash)=assets["objects"][&name]["hash"].as_str(){
+            verify_hex(hash,40)?;
+            let src=safe_join(&ctx.shared,Path::new(&format!("assets/objects/{}/{hash}",&hash[..2])))?;
+            if matches(&src,None,Some(hash)){bytes=read(&src,1<<20)?;}
+        }
+        if bytes.is_empty(){
+            for path in [name.clone(),format!("assets/minecraft/{name}")]{
+                if let Ok(entry)=zip.by_name(&path)&&entry.size()<=1<<20{
+                    entry.take(1<<20).read_to_end(&mut bytes)?;break
+                }
+            }
+        }
+        if bytes.is_empty(){continue}
+        icons.start_file(&name,SimpleFileOptions::default())?;
+        icons.write_all(&bytes)?;
+        count+=1;
+    }
+    if count==0{return Ok(None)}
+    let bytes=icons.finish()?.into_inner();
+    let output=safe_join(&ctx.launcher,&Path::new("WindowPresentation").join(sha256(&bytes)).join("icons.jar"))?;
+    if !matches(&output,Some(bytes.len()as u64),Some(&sha256(&bytes))){write_atomic(&output,&bytes)?;}
+    Ok(Some(output))
+}
+pub async fn prepare(ctx:&Preparation<'_>,c:&Components,profile:&Profile,java:&Path)->Result<Hooks>{
+    let title=ctx.request.name()?;
+    let mut args=Vec::new();
+    if ctx.desc.sharing&&c.major==8{
+        args.extend(["-Dlink.e4steam.launcherManagedLan=true".into(),format!("-Dlink.e4steam.launcherPlayerName={}",ctx.request.nickname)]);
+    }else if ctx.desc.loader=="legacyfabric"&&ctx.desc.game=="1.6.4"{
+        args.extend(["-Dminecraft.portable.legacy.enabled=true".into(),
+            format!("-Dminecraft.portable.legacy.registry={}",ctx.request.minecraft.join("Personal/legacy-identity-profiles.properties").display()),
+            format!("-Dminecraft.portable.identity.windowTitleText={title}")]);
+    }else if let Some(agent)=c.files.get("identity-adapter"){
+        let props=if let Ok(verified)=cached(ctx,c,agent,title){verified}else{
+            crate::mappings::resolve(ctx,c,profile,java,agent,title).await?
+        };
+        ensure!(!ctx.desc.sharing||props.get("lanPreserveWorldSettingsEnabled").is_some_and(|s|s=="true")
+            &&props.get("lanPublishEnabled").is_some_and(|s|s=="true")
+            &&props.get("steamDiscoveryEnabled").is_some_and(|s|s=="true"),"Не удалось подтвердить сохранение настроек мира при сетевой игре");
+        if !props.is_empty(){
+            args.push("-Dminecraft.portable.identity.enabled=true".into());
+            for (k,v) in props {args.push(format!("-Dminecraft.portable.identity.{k}={v}"));}
+            args.push(format!("-javaagent:{}",agent.display()));
+        }
+    }
+    args.push(format!("-Dlanminecraft.window.title={title}"));
+    if let Some(jar)=icons(ctx,profile)?{args.push(format!("-Dlanminecraft.window.icons={}",jar.display()));}
+    let overlay=||->Result<(OwnedPath,Vec<String>)>{
+        let agent=c.files.get("notice-overlay").context("Нет уведомлений")?;
+        let dir=safe_join(&ctx.launcher,&Path::new("NoticeOverlay/Sessions").join(&sha256(nonce().as_bytes())[..32]))?;
+        fs::create_dir_all(dir.parent().context("Неизвестный путь")?)?;
+        fs::create_dir(&dir)?;
+        let dir=OwnedPath(dir);
+        lm_steam::notices::prepare(&dir.0)?;
+        let flags=vec![format!("-javaagent:{}",agent.display()),format!("-Dlanminecraft.notice.directory={}",dir.0.display())];
+        Ok((dir,flags))
+    };
+    let notice_dir=if let Ok((dir,flags))=overlay(){
+        args.extend(flags);
+        Some(dir)
+    }else{None};
+    Ok(Hooks{args,notice_dir})
+}

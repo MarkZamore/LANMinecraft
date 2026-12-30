@@ -4,6 +4,68 @@ use std::{
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
+/// Ask the volume that contains the game. This also handles mount points
+/// where the root drive letter describes a different physical disk.
+fn seek_penalty(path: &std::path::Path) -> Option<bool> {
+    use std::os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+        io::AsRawHandle,
+    };
+    use windows_sys::Win32::{
+        Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW},
+        System::{IO::DeviceIoControl, Ioctl::*},
+    };
+    let name: Vec<_> = std::path::absolute(path)
+        .ok()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut mount = vec![0u16; 32768];
+    let mut volume = [0u16; 64];
+    // SAFETY: Both Win32 calls take a terminated string and a counted output buffer.
+    if unsafe { GetVolumePathNameW(name.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) } == 0
+        || unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                mount.as_ptr(),
+                volume.as_mut_ptr(),
+                volume.len() as u32,
+            )
+        } == 0
+    {
+        return None;
+    }
+    let n = volume.iter().position(|&v| v == 0)?;
+    let dev = std::ffi::OsString::from_wide(volume[..n].strip_suffix(&[92])?);
+    // Zero desired access. No raw reads or elevation, including on removable drives.
+    let h = std::fs::OpenOptions::new().access_mode(0).open(dev).ok()?;
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut descriptor = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let len = size_of_val(&descriptor) as u32;
+    let mut written = 0;
+    // SAFETY: The handle lives through the synchronous request. Input and
+    // output point to distinct buffers matching the documented structures.
+    let success = unsafe {
+        DeviceIoControl(
+            h.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            std::ptr::from_ref(&query).cast(),
+            size_of_val(&query) as u32,
+            std::ptr::from_mut(&mut descriptor).cast(),
+            len,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    (success != 0 && written >= len && descriptor.Size >= len)
+        .then_some(descriptor.IncursSeekPenalty)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Capacity {
     pub cores: usize,
@@ -43,6 +105,7 @@ struct State {
     last: f64,
 }
 struct Budget {
+    adaptive: bool,
     state: Mutex<State>,
     changed: Notify,
     cpu: Arc<Semaphore>,
@@ -57,15 +120,39 @@ impl Default for Limits {
 }
 impl Limits {
     pub fn new(c: Capacity) -> Self {
+        Self::adaptive(c, None)
+    }
+    pub fn for_path(path: &std::path::Path) -> Self {
+        Self::adaptive(Capacity::current(), seek_penalty(path))
+    }
+    fn adaptive(c: Capacity, seek: Option<bool>) -> Self {
         let cpu = c
             .cores
             .saturating_sub(1)
             .min((c.available / (64 << 20)) as usize)
             .clamp(1, 12);
+        let disk = match seek {
+            Some(true) => 1,
+            Some(false) => 4,
+            None => 2,
+        };
+        Self::create(c.network().min(8), cpu, cpu.min(disk), true)
+    }
+    /// Fixed budgets for reproducible A/B preparation tests.
+    pub fn fixed(network: usize, cpu: usize, disk: usize) -> Self {
+        Self::create(
+            network.clamp(1, 64),
+            cpu.clamp(1, 64),
+            disk.clamp(1, 16),
+            false,
+        )
+    }
+    fn create(network: usize, cpu: usize, disk: usize, adaptive: bool) -> Self {
         Self(Arc::new(Budget {
+            adaptive,
             state: Mutex::new(State {
                 active: 0,
-                limit: c.network().min(8),
+                limit: network,
                 idle: false,
                 since: Instant::now(),
                 bytes: 0,
@@ -73,7 +160,7 @@ impl Limits {
             }),
             changed: Notify::new(),
             cpu: Arc::new(Semaphore::new(cpu)),
-            disks: Arc::new(Semaphore::new(cpu.min(4))),
+            disks: Arc::new(Semaphore::new(disk)),
         }))
     }
     pub fn set_playing(&self, playing: bool) {
@@ -101,7 +188,7 @@ impl Limits {
             let changed = self.0.changed.notified();
             {
                 let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-                if s.active < if s.idle { 2 } else { s.limit } {
+                if s.active < if s.idle { s.limit.min(2) } else { s.limit } {
                     s.active += 1;
                     return Slot {
                         limits: self.clone(),
@@ -115,7 +202,7 @@ impl Limits {
     }
     pub fn width(&self) -> usize {
         let s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.idle { 2 } else { s.limit }
+        if s.idle { s.limit.min(2) } else { s.limit }
     }
 }
 pub(crate) struct Slot {
@@ -130,7 +217,11 @@ impl Drop for Slot {
         s.active -= 1;
         s.bytes = s.bytes.saturating_add(self.bytes);
         let elapsed = s.since.elapsed();
-        if self.congested {
+        if !budget.adaptive {
+            drop(s);
+            budget.changed.notify_waiters();
+            return;
+        } else if self.congested {
             s.limit = (s.limit / 2).max(2);
             s.since = Instant::now();
             s.bytes = 0;
@@ -157,6 +248,44 @@ impl Drop for Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disk_pool_is_bounded_by_device_cpu_and_memory() {
+        let mut c = Capacity {
+            cores: 12,
+            available: 2 << 30,
+        };
+        for (seek, expected) in [(Some(true), 1), (Some(false), 4), (None, 2)] {
+            assert_eq!(
+                Limits::adaptive(c, seek).0.disks.available_permits(),
+                expected
+            );
+        }
+        c.available = 64 << 20;
+        assert_eq!(
+            Limits::adaptive(c, Some(false)).0.disks.available_permits(),
+            1
+        );
+        c.cores = 1;
+        c.available = 2 << 30;
+        assert_eq!(
+            Limits::adaptive(c, Some(false)).0.disks.available_permits(),
+            1
+        );
+        let root = std::env::current_dir().unwrap();
+        eprintln!("current volume seek penalty: {:?}", seek_penalty(&root));
+        assert!((1..=4).contains(&Limits::for_path(&root).0.disks.available_permits()));
+    }
+    #[tokio::test]
+    async fn sequential_budget_stays_sequential() {
+        let limits = Limits::fixed(1, 1, 1);
+        let mut one = limits.network().await;
+        one.congested = true;
+        limits.set_playing(true);
+        assert_eq!(limits.width(), 1);
+        drop(one);
+        limits.set_playing(false);
+        assert_eq!(limits.width(), 1);
+    }
     #[tokio::test]
     async fn throttles_new_requests_without_cancelling_live_ones() {
         let limits = Limits::new(Capacity {

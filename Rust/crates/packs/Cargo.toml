@@ -1,0 +1,31 @@
+[package]
+name = "lm-packs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+lm-io = { path = "../io" }
+lm-worlds = { path = "../worlds" }
+lm-runtime = { path = "../runtime" }
+lm-steam = { path = "../steam" }
+time = { version = "0.3", features = ["parsing"] }
+junction = "1"
+anyhow = "1"
+base64 = "0.22"
+futures-util = "0.3"
+regex = "1"
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sha1 = "0.10"
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+toml = { version = "0.9", default-features = false, features = ["serde", "parse"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "4.6.1", default-features = false, features = ["deflate"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation","Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Globalization", "Win32_System_IO", "Win32_System_Ioctl"] }
+
+[dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_ProcessStatus"] }

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <UseWPF>true</UseWPF>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <StartupObject>CaptureDialogs</StartupObject>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../MeasureLayout/Program.cs" Link="MeasureLayout.cs"/>
+    <Reference Include="LANMinecraft">
+      <HintPath>../../MeasureLayout/bin/Release/net10.0-windows/win-x64/LANMinecraft.dll</HintPath>
+    </Reference>
+    <RuntimeHostConfigurationOption Include="Switch.System.Windows.Media.MediaContext.DisableDirtyRectangles" Value="true" />
+  </ItemGroup>
+</Project>

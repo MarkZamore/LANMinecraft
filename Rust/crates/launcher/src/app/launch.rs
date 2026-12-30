@@ -1,0 +1,302 @@
+use super::*;
+use lm_packs::PreparedPack;
+use lm_runtime::{GameSession, LaunchRequest, RunningGame};
+use lm_worlds::WorldSession;
+use std::sync::Mutex;
+use tokio::sync::oneshot;
+
+fn playtime_key<'a>(catalog: &'a Catalog, name: &str, pack: &PreparedPack) -> Option<&'a str> {
+    let entry = catalog.find(name)?;
+    let source = pack.source.as_ref()?.key();
+    if playtime::valid_key(&entry.source.repo)
+        && std::iter::once(&entry.source)
+            .chain(&entry.legacy_sources)
+            .any(|s| s.key().eq_ignore_ascii_case(&source))
+    {
+        Some(&entry.source.repo)
+    } else {
+        None
+    }
+}
+
+struct Started {
+    game: RunningGame,
+    worlds: WorldSession,
+    pack: PreparedPack,
+    heap: u32,
+    context: WorldContext,
+}
+struct Job {
+    tx: Queue,
+    mc: PathBuf,
+    http: Http,
+    library: Library,
+    catalog: Catalog,
+    name: String,
+    account: Account,
+    cancel: Arc<AtomicBool>,
+}
+impl Job {
+    async fn start(self) -> Result<Started> {
+        let tx = self.tx.clone();
+        let last = Mutex::new(Instant::now() - Duration::from_secs(1));
+        let emit = |caption: &str, fraction: Option<f64>| {
+            let mut time = last.lock().unwrap_or_else(|e| e.into_inner());
+            if time.elapsed() < Duration::from_millis(65) && fraction.is_some_and(|n| n < 1.) {
+                return;
+            }
+            *time = Instant::now();
+            let p = progress(caption, fraction);
+            tx.post(move |a| {
+                a.model.play = p;
+                Ok(())
+            });
+        };
+        let pack = self
+            .library
+            .prepare(
+                &self.catalog,
+                &self.name,
+                &self.http,
+                &|p| emit(&p.message, p.fraction),
+                &self.cancel,
+            )
+            .await?;
+        let (request, reply) = oneshot::channel();
+        let warning = pack.warning.clone();
+        let id = self.account.id;
+        self.tx.post(move |app| {
+            if let Some(info) = warning {
+                log(&app.mc, &info);
+                app.notice("Сборка", &info);
+            }
+            if !app.closing && app.account.as_ref().is_some_and(|a| a.id == id) {
+                let _ = request.send((app.nickname(), app.model.memory_gb, app.model.release));
+            }
+            Ok(())
+        });
+        let (mut nickname, mut heap, release) = reply
+            .await
+            .context("Steam закрылся или выполнен выход из аккаунта.")?;
+        ensure!(
+            lm_steam::valid_saved_nickname(&nickname),
+            "Укажите никнейм в настройках"
+        );
+        ensure!(!self.cancel.load(Ordering::Acquire), "Запуск отменён");
+        let (prepared, context) = loop {
+            let context = WorldContext {
+                build_name: self.name.clone(),
+                build_relative_path: self.name.clone(),
+                pack_hash: pack.hash.clone(),
+                minecraft_version: pack.descriptor.minecraft_version.clone(),
+                steam_id: id,
+                identity_name: nickname.clone(),
+            };
+            let mut req = LaunchRequest::new(
+                &self.mc,
+                &pack.pack_dir,
+                &pack.instance_dir,
+                &nickname,
+                &self.account.uuid,
+                id.get(),
+                heap,
+            );
+            req.access_token = lm_steam::session_token(id, &nickname);
+            req.release = release;
+            req.http = Some(self.http.clone());
+            req.cancel = self.cancel.clone();
+            req.environment = pack.prepare_ai(&self.mc.join("Personal/Home"))?;
+            emit("Готовится к запуску", None);
+            let prepared = lm_runtime::prepare(req, |p| {
+                emit(
+                    &p.label,
+                    (p.total > 0).then(|| p.done as f64 / p.total as f64),
+                )
+            })
+            .await?;
+            let (ready, confirmed) = oneshot::channel();
+            self.tx.post(move |app| {
+                if !app.closing && app.account.as_ref().is_some_and(|a| a.id == id) {
+                    let _ = ready.send((app.nickname(), app.model.memory_gb));
+                }
+                Ok(())
+            });
+            let latest = confirmed.await.context("Изменился аккаунт Steam")?;
+            if latest.0 == nickname && latest.1 == heap {
+                break (prepared, context);
+            }
+            // Keep the verified pack snapshot. Recreate only JVM arguments and
+            // the associated runtime state if the user edited them during download.
+            drop(prepared);
+            (nickname, heap) = latest;
+            ensure!(!self.cancel.load(Ordering::Acquire), "Запуск отменён");
+        };
+        let mut worlds = lm_worlds::prepare_launch(&self.mc, &pack.instance_dir, &context)?;
+        worlds.mark_started();
+        let start = playtime::timestamp().ok();
+        let game = prepared.start().await?;
+        if let (Some(start), Some(key)) = (start, playtime_key(&self.catalog, &self.name, &pack)) {
+            match playtime::observe(game.id(), key, start, false) {
+                Ok(child) => {
+                    drop(child);
+                    if let Err(e) = game.mark_playtime_ready(key) {
+                        log(&self.mc, &format!("Учёт времени: {e:#}"))
+                    }
+                }
+                Err(e) => log(&self.mc, &format!("Учёт времени: {e:#}")),
+            }
+        }
+        Ok(Started {
+            game,
+            worlds,
+            pack,
+            heap,
+            context,
+        })
+    }
+}
+
+impl Controller {
+    pub fn nickname(&self) -> String {
+        if self.model.name.is_empty() {
+            self.account
+                .as_ref()
+                .map(|a| lm_steam::nickname_from_persona(&a.persona))
+                .unwrap_or_default()
+        } else {
+            self.model.name.clone()
+        }
+    }
+    pub(super) fn play(&mut self) -> Result<()> {
+        ensure!(
+            lm_runtime::live_sessions(&self.mc)?.is_empty(),
+            "Игра уже запущена"
+        );
+        let account = self.account.clone().context("Включите Steam")?;
+        self.launch_cancel = Arc::default();
+        let job = Job {
+            tx: self.tx.clone(),
+            mc: self.mc.clone(),
+            library: self.library.clone(),
+            catalog: self.catalog.clone(),
+            http: self.http.clone(),
+            account,
+            name: self.model.selected_pack.clone(),
+            cancel: self.launch_cancel.clone(),
+        };
+        self.model.preparing = true;
+        self.model.play = progress("Проверка сборки", None);
+        self.publish();
+        self.tasks += 1;
+        let tx = self.tx.clone();
+        let runtime = self.workers.clone();
+        let handle = self
+            .workers
+            .spawn_blocking(move || runtime.block_on(job.start()));
+        self.workers.spawn(async move {
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            tx.post(move |app| {
+                app.tasks -= 1;
+                app.model.preparing = false;
+                app.model.play = Progress {
+                    caption: "Играть".into(),
+                    ..Default::default()
+                };
+                if result.is_err() {
+                    app.publish();
+                    app.reload()?;
+                }
+                app.monitor(result?);
+                Ok(())
+            });
+        });
+        Ok(())
+    }
+    fn monitor(&mut self, started: Started) {
+        let Started {
+            game,
+            worlds,
+            pack,
+            heap,
+            context,
+        } = started;
+        self.hash.clone_from(&context.pack_hash);
+        self.game_version.clone_from(&context.minecraft_version);
+        self.model.running = true;
+        self.preset_status();
+        self.http.limits().set_playing(true);
+        self.publish();
+        let (tx, mc) = (self.tx.clone(), self.mc.clone());
+        let pid = game.id();
+        self.workers.spawn(async move {
+            let start = Instant::now();
+            let mut session = memory::Session::default();
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let wait = game.wait();
+            tokio::pin!(wait);
+            let status = loop {
+                tokio::select! {
+                    result=&mut wait=>break result,
+                    _=interval.tick()=>session.sample(pid)
+                }
+            };
+            let closed =
+                lm_runtime::live_sessions(&mc).is_ok_and(|s| s.iter().all(|g| g.process_id != pid));
+            if closed {
+                session.finish(
+                    &mc,
+                    &context.build_relative_path,
+                    heap,
+                    (start.elapsed().as_secs() / 60) as u32,
+                );
+                if let Err(e) = worlds.stamp_closed() {
+                    log(&mc, &format!("Профили мира: {e}"))
+                }
+            }
+            drop(pack);
+            tx.post(move |app| {
+                if closed {
+                    app.exited()?;
+                }
+                let exit = status?;
+                ensure!(
+                    exit.success(),
+                    "Minecraft завершился с ошибкой ({exit}). Подробности в журнале игры."
+                );
+                Ok(())
+            });
+        });
+    }
+    fn exited(&mut self) -> Result<()> {
+        self.world_status = Default::default();
+        self.model.running = false;
+        self.http.limits().set_playing(false);
+        self.publish();
+        self.reload()?;
+        self.select_current();
+        if self.install && self.restart {
+            self.close()
+        }
+        Ok(())
+    }
+    pub(super) fn resume(&mut self, live: Vec<GameSession>) {
+        let (tx, mc) = (self.tx.clone(), self.mc.clone());
+        for session in &live {
+            if let Some(key) = &session.playtime_repository
+                && let Ok(start) = playtime::timestamp()
+            {
+                let _ = playtime::observe(session.process_id, key, start, true);
+            }
+        }
+        self.workers.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if lm_runtime::live_sessions(&mc).is_ok_and(|games| games.is_empty()) {
+                    tx.post(Self::exited);
+                    break;
+                }
+            }
+        });
+    }
+}
