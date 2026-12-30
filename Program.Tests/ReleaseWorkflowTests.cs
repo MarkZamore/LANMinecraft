@@ -62,6 +62,11 @@ public sealed class ReleaseWorkflowTests
         Assert.Contains("-ExpectUpdater", checks, StringComparison.Ordinal);
         Assert.Contains("Test-RustRelease.ps1", checks, StringComparison.Ordinal);
         Assert.Contains("Test-UpdateMigration.ps1", checks, StringComparison.Ordinal);
+        Assert.Contains("release: true", WorkflowJob(workflow, "rust-check"), StringComparison.Ordinal);
+        Assert.Contains("Test-LauncherChanges.ps1 -RustTestsOnly", checks, StringComparison.Ordinal);
+        Assert.Contains("if: inputs.release != true", checks, StringComparison.Ordinal);
+        Assert.Contains("Get-LauncherImpact -BaseCommit $baseCommit", verify, StringComparison.Ordinal);
+        Assert.Contains("Test-LauncherImpact.ps1", verify, StringComparison.Ordinal);
         Assert.DoesNotContain("contents: write", checks, StringComparison.Ordinal);
         Assert.DoesNotContain("Publish-LatestRelease.ps1", checks, StringComparison.Ordinal);
         // GitHub's default success condition rejects failed, cancelled and

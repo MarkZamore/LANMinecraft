@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main, codex/launcher-rust]
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -27,6 +31,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Select pinned Rust toolchain and register scratch
         run: |
@@ -54,7 +59,15 @@ jobs:
         run: python -B ../tools/rust_notices.py
 
       - name: Test workspace with updater enabled
-        run: cargo test --locked --workspace --all-features
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_CHECK: ${{ inputs.release }}
+        run: |
+          if ($env:RELEASE_CHECK -eq 'true') {
+            & ../tools/Test-LauncherChanges.ps1 -RustTestsOnly
+          } else {
+            cargo test --locked --workspace --all-features
+          }
 
       - name: Test disabled updater
         run: cargo test --locked -p lm-bootstrap --lib
@@ -66,6 +79,7 @@ jobs:
           & .\crates\bootstrap\tests\Test-UpdateMigration.ps1 -TaskName rust-migration
 
       - name: Build and inspect without executing the launcher
+        if: inputs.release != true
         run: |
           cargo build --locked --release -p lanminecraft --features self-update
           if ($LASTEXITCODE) { throw 'Rust build failed' }

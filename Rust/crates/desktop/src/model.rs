@@ -147,6 +147,7 @@ pub struct Model {
 pub enum Action {
     /// Emitted once, after the first successful Direct2D EndDraw.
     Ready,
+    MaintenancePresented,
     Play {
         editing_name: bool,
     },

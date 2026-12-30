@@ -905,3 +905,20 @@ async fn stale_dialog_acknowledgement_cannot_apply_to_a_new_request() -> Result<
     assert!(app.prompts.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn cleanup_timeout_starts_only_after_presentation() -> Result<()> {
+    let profile = Profile::create("уборка")?;
+    let mut app = profile.open(false)?;
+    app.model.maintenance = "99%".into();
+    app.action(Action::MaintenancePresented)?;
+    assert!(app.hide_maintenance.is_none());
+    app.model.maintenance = "100%".into();
+    let before = Instant::now();
+    app.action(Action::MaintenancePresented)?;
+    let deadline = app.hide_maintenance.unwrap();
+    assert!(deadline >= before + Duration::from_millis(900));
+    app.action(Action::MaintenancePresented)?;
+    assert_eq!(app.hide_maintenance, Some(deadline));
+    Ok(())
+}

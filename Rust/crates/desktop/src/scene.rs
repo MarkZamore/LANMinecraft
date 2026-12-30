@@ -180,6 +180,7 @@ pub struct Ui {
     pub memory: String,
     pub draft: String,
     pub reset_previews: bool,
+    maintenance_presented: bool,
     sent: Option<String>,
     selected: [String; 6],
     expanded: [bool; 3],
@@ -230,6 +231,7 @@ impl Ui {
             motion: true,
             accent: 0xff60cdff,
             reset_previews: false,
+            maintenance_presented: false,
             draft: String::new(),
             sent: None,
             selected: Default::default(),
@@ -290,7 +292,17 @@ impl Ui {
         }
     }
 
+    pub(crate) fn presented(&mut self) {
+        if !self.catalog && self.model.maintenance == "100%" && !self.maintenance_presented {
+            self.maintenance_presented = true;
+            self.tx.send(Action::MaintenancePresented);
+        }
+    }
+
     pub fn update(&mut self, next: Model) {
+        if next.maintenance != "100%" {
+            self.maintenance_presented = false;
+        }
         if next.pack_offers_accepted > self.model.pack_offers_accepted {
             self.deactivate();
             self.exit_card();

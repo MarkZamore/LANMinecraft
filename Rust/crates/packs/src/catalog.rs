@@ -339,6 +339,28 @@ struct Cache {
     bundle: String,
 }
 
+/// A decoded, checksum-verified card already submitted to the window.
+/// Never used as authority for an installation or a game launch.
+pub struct PreviewStamp {
+    entry: CatalogEntry,
+    manifest_digest: String,
+}
+
+impl PreviewStamp {
+    fn matches(&self, entry: &CatalogEntry, raw: &str) -> bool {
+        &self.entry == entry && self.manifest_digest == sha(raw.as_bytes())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewHeader {
+    revision: String,
+    library: Bundle,
+    #[serde(default)]
+    mod_count: Value,
+}
+
 impl Library {
     pub fn cached_catalog(&self) -> Result<Catalog> {
         let seed = Catalog::seed()?;
@@ -359,7 +381,15 @@ impl Library {
         http: &Http,
         cancel: &AtomicBool,
     ) -> Result<Catalog> {
-        let previous = self.cached_catalog()?;
+        self.refresh_snapshot(self.cached_catalog()?, http, cancel)
+            .await
+    }
+    pub async fn refresh_snapshot(
+        &self,
+        previous: Catalog,
+        http: &Http,
+        cancel: &AtomicBool,
+    ) -> Result<Catalog> {
         let fetched = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             http.get(&fresh(INDEX), INDEX_LIMIT, cancel),
@@ -402,7 +432,7 @@ impl Library {
             None,
         )
     }
-    fn cached_bundle(&self, entry: &CatalogEntry) -> Result<Card> {
+    fn cached_bundle(&self, entry: &CatalogEntry) -> Result<(Card, Option<PreviewStamp>)> {
         let mut src = entry.source.clone();
         if !self.cache(&src)?.exists()
             && entry.storage_id() == "terrafirma-rebirth"
@@ -415,19 +445,28 @@ impl Library {
         let bytes = STANDARD.decode(&cache.bundle)?;
         // Library metadata may predate the current installation schema. It
         // authorizes only the matching card, never a launch or file change.
-        let data: Value = parse(cache.manifest.as_bytes())?;
-        let bundle: Bundle = serde_json::from_value(data["library"].clone())?;
-        let rev = data["revision"]
-            .as_str()
-            .context("Не указана ревизия карточки")?;
-        ensure!(!rev.is_empty() && rev == bundle.revision && bundle.matches(&bytes));
-        let count = data["modCount"]
+        let header: PreviewHeader = parse(cache.manifest.as_bytes())?;
+        let rev = &header.revision;
+        ensure!(
+            !rev.is_empty() && rev == &header.library.revision && header.library.matches(&bytes)
+        );
+        let count = header
+            .mod_count
             .as_u64()
             .and_then(|n| usize::try_from(n).ok());
-        Card::decode(entry, &bytes, Some(rev), count, self.seed_path(entry).ok())
+        let card = Card::decode(entry, &bytes, Some(rev), count, self.seed_path(entry).ok())?;
+        let stamp = (cache.entry == *entry).then(|| PreviewStamp {
+            entry: cache.entry,
+            manifest_digest: sha(cache.manifest.as_bytes()),
+        });
+        Ok((card, stamp))
+    }
+    pub fn cached_preview(&self, entry: &CatalogEntry) -> Result<(Card, Option<PreviewStamp>)> {
+        self.cached_bundle(entry)
+            .or_else(|_| self.seed_card(entry).map(|card| (card, None)))
     }
     pub fn cached_card(&self, entry: &CatalogEntry) -> Result<Card> {
-        self.cached_bundle(entry).or_else(|_| self.seed_card(entry))
+        self.cached_preview(entry).map(|(card, _)| card)
     }
     pub async fn card(&self, entry: &CatalogEntry, http: &Http) -> Result<Card> {
         self.card_with_cancel(entry, http, &AtomicBool::new(false))
@@ -439,10 +478,24 @@ impl Library {
         http: &Http,
         cancel: &AtomicBool,
     ) -> Result<Card> {
+        self.refresh_card(entry, http, cancel, None)
+            .await?
+            .context("Нет карточки")
+    }
+    pub async fn refresh_card(
+        &self,
+        entry: &CatalogEntry,
+        http: &Http,
+        cancel: &AtomicBool,
+        shown: Option<&PreviewStamp>,
+    ) -> Result<Option<Card>> {
         let result = async {
             let (raw, manifest) = self.startup_manifest(&entry.source, http, cancel).await?;
             let bundle = manifest.library.as_ref().context("Нет карточки")?;
             bundle.validate(&manifest.revision)?;
+            if shown.is_some_and(|stamp| stamp.matches(entry, &raw)) {
+                return Ok(None);
+            }
             let path = self.cache(&entry.source)?;
             let cached = load::<Cache>(&path, 3 * LIMIT)
                 .ok()
@@ -463,11 +516,11 @@ impl Library {
                 bundle: STANDARD.encode(bytes),
             };
             save(&path, &cache)?;
-            Ok(card)
+            Ok(Some(card))
         }
         .await;
         check(cancel)?;
-        result.or_else(|error: anyhow::Error| self.cached_card(entry).map_err(|_| error))
+        result.or_else(|error: anyhow::Error| self.cached_card(entry).map(Some).map_err(|_| error))
     }
     pub fn source(&self, catalog: &Catalog, path: &str) -> Result<Option<Source>> {
         if catalog.retired(path) {
@@ -565,4 +618,21 @@ impl Library {
         builds.sort_by(|a, b| compare(&a.name, &b.name));
         Ok(builds)
     }
+}
+
+#[test]
+fn preview_reuse_requires_identical_source_metadata_and_manifest() -> Result<()> {
+    let mut entry = Catalog::seed()?.packs.remove(0);
+    let proof = PreviewStamp {
+        entry: entry.clone(),
+        manifest_digest: sha(b"first"),
+    };
+    assert!(proof.matches(&entry, "first"));
+    assert!(!proof.matches(&entry, "changed"));
+    entry.library_group = Some("Другая группа".into());
+    assert!(!proof.matches(&entry, "first"));
+    entry = proof.entry.clone();
+    entry.source.repo.push_str("-new");
+    assert!(!proof.matches(&entry, "first"));
+    Ok(())
 }

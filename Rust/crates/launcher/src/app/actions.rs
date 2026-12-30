@@ -92,6 +92,11 @@ impl Controller {
                 update::confirm(&self.root)?;
                 self.check_updates();
             }
+            Action::MaintenancePresented => {
+                if self.model.maintenance == "100%" && self.hide_maintenance.is_none() {
+                    self.hide_maintenance = Some(Instant::now() + Duration::from_millis(900));
+                }
+            }
             Action::Close => self.close(),
             Action::Answer { sequence, button } => {
                 if self

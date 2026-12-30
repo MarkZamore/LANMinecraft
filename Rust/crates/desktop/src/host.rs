@@ -156,6 +156,8 @@ fn window(initial: Model, tx: crate::Actions, rx: Receiver<Model>) -> WinResult<
                 SW_SHOWNORMAL
             },
         );
+        // Present the first invalid region before queued network and timer work.
+        let _ = UpdateWindow(hwnd);
         let mut msg = MSG::default();
         loop {
             let status = GetMessageW(&mut msg, None, 0, 0).0;
@@ -461,6 +463,11 @@ impl Host {
             }
             if let Some(session) = &self.accessibility {
                 session.refresh(&self.ui, scale);
+            }
+            if self.role == Role::Main
+                && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+            {
+                self.ui.presented();
             }
             if !self.ready && self.role == Role::Main {
                 self.ready = true;

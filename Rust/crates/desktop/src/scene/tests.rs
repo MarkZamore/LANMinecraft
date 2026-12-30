@@ -614,3 +614,24 @@ fn capture_native() {
         CoUninitialize();
     }
 }
+
+#[test]
+fn only_a_presented_main_screen_acknowledges_completion_once() {
+    let (tx, rx) = channel();
+    let mut ui = Ui::new(model(), tx);
+    let mut next = model();
+    next.maintenance = "99%".into();
+    ui.update(next.clone());
+    ui.presented();
+    next.maintenance = "100%".into();
+    ui.update(next.clone());
+    ui.catalog = true;
+    ui.presented();
+    assert!(rx.try_recv().is_err());
+    ui.catalog = false;
+    ui.presented();
+    assert!(matches!(rx.try_recv(), Ok(Action::MaintenancePresented)));
+    ui.update(next);
+    ui.presented();
+    assert!(rx.try_recv().is_err());
+}

@@ -47,6 +47,9 @@ fn convert(entry: &lm_packs::CatalogEntry, card: lm_packs::Card) -> Card {
 type History = Arc<[(String, String)]>;
 
 fn merge_cards(order: &[String], existing: &mut Arc<[Card]>, batch: Vec<Card>) {
+    if batch.is_empty() && existing.iter().map(|c| &c.id).eq(order) {
+        return;
+    }
     // Use only the authoritative list, even when the new catalog is empty.
     // Remove retired entries immediately, without waiting for slow images.
     let mut pending = batch
@@ -167,20 +170,36 @@ impl Controller {
         );
         let old = self.catalog.clone();
         self.workers.spawn(async move {
-            let cached: Vec<_> = old
-                .packs
-                .iter()
-                .filter_map(|entry| lib.cached_card(entry).ok().map(|c| convert(entry, c)))
-                .collect();
-            tx.post(move |app| {
-                app.model.library = cached.into();
-                app.refresh_times();
-                Ok(())
-            });
-            let catalog = lib
-                .refresh_catalog_with_cancel(&http, &stop)
-                .await
-                .unwrap_or(old);
+            // Start the same network request while decoding local previews.
+            // Both are polled on this task. Publish cached cards before the
+            // authoritative order so a removed card can never reappear.
+            let (catalog, mut shown) = tokio::join!(
+                biased;
+                lib.refresh_snapshot(old.clone(), &http, &stop),
+                async {
+                    let mut cached = Vec::new();
+                    let mut stamps = std::collections::HashMap::new();
+                    for entry in &old.packs {
+                        if stop.load(Ordering::Acquire) { break; }
+                        if let Ok((card,stamp)) = lib.cached_preview(entry) {
+                            if let Some(stamp) = stamp {
+                                stamps.insert(entry.relative_path.clone(),stamp);
+                            }
+                            cached.push(convert(entry,card));
+                        }
+                    }
+                    tx.post(move |app| {
+                        app.model.library = cached.into();
+                        app.refresh_times();
+                        Ok(())
+                    });
+                    stamps
+                }
+            );
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let catalog = catalog.unwrap_or(old);
             let current = catalog.clone();
             let order: Arc<[String]> = catalog
                 .packs
@@ -200,12 +219,11 @@ impl Controller {
             let mut stream = stream::iter(catalog.packs)
                 .map(|e| {
                     let (lib, http, stop) = (lib.clone(), http.clone(), stop.clone());
+                    let stamp = shown.remove(&e.relative_path);
                     async move {
-                        let c = lib
-                            .card_with_cancel(&e, &http, &stop)
+                        lib.refresh_card(&e, &http, &stop, stamp.as_ref())
                             .await
-                            .or_else(|_| lib.cached_card(&e))?;
-                        Ok::<_, anyhow::Error>(convert(&e, c))
+                            .map(|card| card.map(|card| convert(&e, card)))
                     }
                 })
                 .buffer_unordered(4);
@@ -216,7 +234,8 @@ impl Controller {
                     return;
                 }
                 match result {
-                    Ok(c) => {
+                    Ok(None) => continue,
+                    Ok(Some(c)) => {
                         cards.push(c);
                         if last.elapsed() >= Duration::from_millis(120) {
                             let batch = std::mem::take(&mut cards);
@@ -326,9 +345,7 @@ impl Controller {
                 };
                 tx.post(move |app| {
                     app.tasks -= 1;
-                    if complete {
-                        app.hide_maintenance = Some(Instant::now() + Duration::from_millis(500));
-                    } else {
+                    if !complete {
                         app.model.maintenance.clear();
                     }
                     Ok(())

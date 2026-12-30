@@ -17,6 +17,8 @@ permissions:
 jobs:
   rust-check:
     uses: ./.github/workflows/rust-check.yml
+    with:
+      release: true
 
   verify:
     runs-on: windows-latest
@@ -27,48 +29,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Find .NET
-        id: dotnet
-        shell: pwsh
-        run: |
-          # The image already carries several 10.0.x SDKs and global.json takes
-          # the newest of them. Downloading one more is a minute that stands
-          # between a push and the players; the step below is the way back if
-          # an image ever ships without one.
-          $installed = @(& dotnet --list-sdks | Where-Object { $_ -match '^10\.0\.' })
-          if ($installed) {
-            Write-Host "Using a preinstalled .NET SDK: $($installed[-1])"
-          } else {
-            Write-Host "No 10.0.x SDK is installed here; one will be downloaded."
-          }
-          $answer = if ($installed) { 'true' } else { 'false' }
-          "preinstalled=$answer" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      - name: Setup .NET
-        if: steps.dotnet.outputs.preinstalled != 'true'
-        uses: actions/setup-dotnet@v5
-        with:
-          global-json-file: global.json
-
-      - name: Setup Java
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '25'
-
-      - name: Restore verification projects
-        shell: pwsh
-        run: |
-          dotnet restore tools/PortabilityAuditHost/PortabilityAuditHost.csproj -r win-x64 -p:Configuration=Debug
-          if ($LASTEXITCODE -ne 0) { throw 'The updater test host could not be restored.' }
-          dotnet restore Program.Tests/Program.Tests.csproj -r win-x64 -p:Configuration=Debug
-          if ($LASTEXITCODE -ne 0) { throw 'The tests could not be restored.' }
-
-      - name: Test release impact selection
-        shell: pwsh
-        run: ./Program.Tests/Test-ReleaseImpact.ps1
-
-      - name: Run Release tests
+      - name: Select launcher checks
+        id: selection
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -88,6 +50,67 @@ jobs:
           } catch {
             Write-Warning ('Using full Release because the published baseline is unavailable. ' + $_.Exception.Message)
           }
+          . ./tools/LauncherImpact.ps1
+          $impact = Get-LauncherImpact -BaseCommit $baseCommit
+          Write-Host $impact.Reason
+          "legacy=$($impact.Full)" >> $env:GITHUB_OUTPUT
+          "base=$baseCommit" >> $env:GITHUB_OUTPUT
+
+      - name: Find .NET
+        if: steps.selection.outputs.legacy == 'true'
+        id: dotnet
+        shell: pwsh
+        run: |
+          # The image already carries several 10.0.x SDKs and global.json takes
+          # the newest of them. Downloading one more is a minute that stands
+          # between a push and the players; the step below is the way back if
+          # an image ever ships without one.
+          $installed = @(& dotnet --list-sdks | Where-Object { $_ -match '^10\.0\.' })
+          if ($installed) {
+            Write-Host "Using a preinstalled .NET SDK: $($installed[-1])"
+          } else {
+            Write-Host "No 10.0.x SDK is installed here; one will be downloaded."
+          }
+          $answer = if ($installed) { 'true' } else { 'false' }
+          "preinstalled=$answer" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Setup .NET
+        if: steps.selection.outputs.legacy == 'true' && steps.dotnet.outputs.preinstalled != 'true'
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Setup Java
+        if: steps.selection.outputs.legacy == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Restore verification projects
+        if: steps.selection.outputs.legacy == 'true'
+        shell: pwsh
+        run: |
+          dotnet restore tools/PortabilityAuditHost/PortabilityAuditHost.csproj -r win-x64 -p:Configuration=Debug
+          if ($LASTEXITCODE -ne 0) { throw 'The updater test host could not be restored.' }
+          dotnet restore Program.Tests/Program.Tests.csproj -r win-x64 -p:Configuration=Debug
+          if ($LASTEXITCODE -ne 0) { throw 'The tests could not be restored.' }
+
+      - name: Test release impact selection
+        shell: pwsh
+        run: ./Program.Tests/Test-ReleaseImpact.ps1
+
+      - name: Test Rust impact selection
+        shell: pwsh
+        run: ./tools/Test-LauncherImpact.ps1
+
+      - name: Run Release tests
+        if: steps.selection.outputs.legacy == 'true'
+        shell: pwsh
+        env:
+          PREVIOUS_COMMIT: ${{ steps.selection.outputs.base }}
+        run: |
+          $baseCommit = $env:PREVIOUS_COMMIT
           $plan = & .\Program.Tests\Get-ReleaseImpact.ps1 -BaseCommit $baseCommit -HeadCommit $env:GITHUB_SHA
           $planPath = Join-Path $env:RUNNER_TEMP 'launcher-release-impact.json'
           $plan | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $planPath -Encoding utf8
