@@ -1,10 +1,9 @@
 //! Optional release-only update engine. The copied helper runs under
 //! Minecraft/Personal/Updates and derives all paths from its own location.
-use super::{Manifest, Startup};
+use super::{Manifest, Progress, Stage, Startup};
 use crate::{
-    Cancelled, Progress,
+    Cancelled,
     native::{Dir, Mutex, bytes_hash, check as check_win32, file_hash, process, wide},
-    transport::notify,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -318,7 +317,19 @@ impl Store {
     fn fail(&self, tx: &Transaction) -> Result<()> {
         // Rollback takes precedence over writing a diagnostic on a full disk.
         let backup = tx.backup_name();
-        if !matches_hash(&self.root, &self.name, &tx.previous)? {
+        let unchanged = matches_hash(&self.root, &self.name, &tx.previous)?;
+        if unchanged && matches!(tx.phase, Phase::Scheduled | Phase::Applying) {
+            // A stopped helper or a sharing violation before ReplaceFile has
+            // not tested the new executable. Retain the verified Ready pair
+            // and do not blacklist its digest. Only clear this attempt.
+            self.updates.remove(RESTART)?;
+            self.updates.remove(TRANSITION)?;
+            if matches_hash(&self.updates, CANDIDATE, &tx.target.sha256).unwrap_or(false) {
+                let _ = self.updates.remove(CANDIDATE);
+            }
+            return Ok(());
+        }
+        if !unchanged {
             verified(&self.updates, &backup, &tx.previous, None)?;
             if self.root.read(&self.name)?.is_some() {
                 replace(
@@ -560,7 +571,28 @@ fn prestart_store(store: &Store, current: &str, game_in_use: bool) -> Result<Sta
             "Неизвестная версия после обновления"
         );
         store.fail(&tx)?;
+        if matches!(tx.phase, Phase::Scheduled | Phase::Applying) {
+            // Open the working launcher once before retrying on close or a
+            // subsequent startup. Never relaunch the helper in this call.
+            return Ok(Startup::Continue);
+        }
     }
+    // At this point recovery has finished and no active transaction
+    // requires a particular executable. A locked optional download must
+    // not keep the installed launcher from opening. Retry on a later start.
+    match discover_update(store, current, game_in_use) {
+        Err(error) if matches!(store.transaction(), Ok(None)) => {
+            let _ = store.updates.write_atomic(
+                "update.log",
+                format!("Не удалось подготовить обновление при запуске. {error:#}\n").as_bytes(),
+            );
+            Ok(Startup::Continue)
+        }
+        result => result,
+    }
+}
+
+fn discover_update(store: &Store, current: &str, game_in_use: bool) -> Result<Startup> {
     store.clean_helpers()?;
     if env::args_os().skip(1).any(|a| {
         a.to_string_lossy()
@@ -931,12 +963,14 @@ fn check_with<S: Source>(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let checking = Progress {
+        stage: cached
+            .as_ref()
+            .map_or(Stage::Checking, |ready| Stage::Cached(ready.release_number)),
+        downloaded: 0,
+        total: 0,
+    };
     let result = runtime.block_on(async {
-        let checking = Progress {
-            stage: "Проверяем обновления",
-            downloaded: 0,
-            total: 0,
-        };
         if !progress(checking) {
             return Err(Cancelled.into());
         }
@@ -965,6 +999,16 @@ fn check_with<S: Source>(
         {
             return Ok(cached.clone());
         }
+        // Once a release has been selected even failure to create its
+        // staging directory is a failed download, not a failed check.
+        let starting = Progress {
+            stage: Stage::Starting(m.release_number),
+            downloaded: 0,
+            total: m.size_bytes,
+        };
+        if !progress(starting) {
+            return Err(Cancelled.into());
+        }
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir = store
             .updates
@@ -977,18 +1021,19 @@ fn check_with<S: Source>(
                 bytes.fetch_add(n, Ordering::Relaxed);
             };
             let destination = dir.path.join(EXE);
-            let stage = "Загружаем обновление";
-            notify(&mut progress, stage, 0, m.size_bytes)?;
+            let downloading = |downloaded| Progress {
+                stage: Stage::Downloading(m.release_number),
+                downloaded,
+                total: m.size_bytes,
+            };
             let task = client.download(&m, &destination, &cancel, &on_bytes);
             wait_with_progress(task, &cancel, Duration::from_millis(100), || {
-                progress(Progress {
-                    stage,
-                    downloaded: bytes.load(Ordering::Relaxed),
-                    total: m.size_bytes,
-                })
+                progress(downloading(bytes.load(Ordering::Relaxed)))
             })
             .await?;
-            notify(&mut progress, stage, m.size_bytes, m.size_bytes)?;
+            if !progress(downloading(m.size_bytes)) {
+                return Err(Cancelled.into());
+            }
             let _guard = store
                 .gate
                 .lock(5000)?
@@ -1026,7 +1071,9 @@ fn check_with<S: Source>(
         Err(error) if !error.is::<Cancelled>() => {
             // A failed read can complete just before the periodic cancellation
             // tick. Closing must win even if a previous Ready is available.
-            notify(&mut progress, "Проверяем обновления", 0, 0)?;
+            if !progress(checking) {
+                return Err(Cancelled.into());
+            }
             if cached.is_some() {
                 let _guard = store
                     .gate

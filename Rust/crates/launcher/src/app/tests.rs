@@ -4,9 +4,9 @@ use serde_json::{Value, json};
 
 /// Run the application controller against a real on-disk profile. No HWND,
 /// SDK or GitHub. The optional LM_RESUME_JAVA fixture starts a waiting JVM.
-struct Profile(PathBuf);
+pub(super) struct Profile(pub(super) PathBuf);
 impl Profile {
-    fn create(label: &str) -> Result<Self> {
+    pub(super) fn create(label: &str) -> Result<Self> {
         let root = std::env::current_exe()?
             .parent()
             .unwrap()
@@ -144,6 +144,39 @@ async fn finish_cancelled_play(app: &mut Controller, queue: &mpsc::Receiver<Task
     assert!(!app.model.preparing && !app.model.running);
     assert_eq!(app.model.play.caption, "Играть");
     assert!(lm_runtime::live_sessions(&app.mc)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleared_nickname_persists_and_next_play_uses_steam_persona() -> Result<()> {
+    let profile = Profile::create("пустой ник")?;
+    let mut app = profile.open(false)?;
+    app.action(Action::SaveName("  ".into()))?;
+    assert!(app.model.name.is_empty());
+    assert!(app.prompts.is_empty());
+    drop(app);
+    let (mut app, queue) = load_controller(
+        &profile.0,
+        &profile.0,
+        &profile.0.join("background.png"),
+        false,
+        false,
+        StartupTrace::begin(),
+    )?;
+    assert!(app.model.name.is_empty());
+    assert_eq!(app.settings.get("previousPlayerName"), "Игрок");
+    app.catalog_ready = true;
+    app.reload()?;
+    app.bind_account(Some(synthetic_account(1, "SteamName")));
+    let _lease = lm_packs::maintenance_lease(&app.mc, &app.model.selected_pack)?;
+    app.play(false)?;
+    assert_eq!(app.model.name, "SteamName");
+    app.bind_account(None);
+    finish_cancelled_play(&mut app, &queue).await?;
+    drop(app);
+    let app = profile.open(false)?;
+    assert_eq!(app.model.name, "SteamName");
+    assert_eq!(app.settings.get("previousPlayerName"), "Игрок");
     Ok(())
 }
 
@@ -423,6 +456,94 @@ async fn live_lists_follow_disk_without_rewriting_an_unchanged_selection() -> Re
     assert_eq!(
         app.settings.get("selectedWorldRelativePath"),
         r"Новая сборка\Мой мир"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn adding_an_offered_pack_keeps_the_installed_selection_after_restart() -> Result<()> {
+    let profile = Profile::create("карточка")?;
+    let mut app = profile.open(false)?;
+    app.catalog_ready = true;
+    app.reload()?;
+    let offered = app.catalog.packs.first().unwrap().relative_path.clone();
+    app.action(Action::ToggleMembership(offered.clone()))?;
+    assert!(app.member.contains(&offered));
+    assert_eq!(app.model.selected_pack, "Мой клиент");
+    app.action(Action::Close)?;
+    drop(app);
+    let app = profile.open(false)?;
+    assert!(app.member.contains(&offered));
+    assert_eq!(app.member.client_relative_path, "Мой клиент");
+    Ok(())
+}
+
+#[tokio::test]
+async fn installed_pack_with_different_folder_case_still_requires_confirmation() -> Result<()> {
+    let profile = Profile::create("регистр")?;
+    let mut app = profile.open(false)?;
+    app.catalog_ready = true;
+    let offered = app.catalog.packs.first().unwrap().relative_path.clone();
+    let folder = offered.to_lowercase();
+    assert_ne!(offered, folder);
+    app.member.add(&offered);
+    app.member.client_relative_path.clone_from(&offered);
+    app.settings.data["memoryByPack"] = json!({(offered.clone()): 6});
+    app.settings.set_membership(&app.member)?;
+    fs::create_dir_all(app.mc.join("Packs").join(&folder).join("mods"))?;
+    app.reload()?;
+    let before = app.settings.data.clone();
+    app.action(Action::ToggleMembership(offered.clone()))?;
+    assert_eq!(app.prompts.len(), 1);
+    assert!(app.prompts[0].message.title.contains(&offered));
+    app.action(Action::Answer {
+        sequence: app.prompts[0].message.sequence,
+        button: None,
+    })?;
+    assert!(app.member.contains(&offered));
+    assert_eq!(app.settings.data, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn world_removal_reports_busy_files_and_forgets_only_explicit_deletions() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let profile = Profile::create("удаление мира")?;
+    let mut app = profile.open(false)?;
+    app.catalog_ready = true;
+    let level = app.mc.join("Worlds/Мой клиент/Мир/level.dat");
+    write_atomic(&level, b"QA world")?;
+    app.reload()?;
+    let id = app.model.selected_world.clone();
+    assert_eq!(id, r"Мой клиент\Мир");
+    let confirm = |app: &mut Controller| -> Result<()> {
+        app.action(Action::RemoveWorld(id.clone()))?;
+        app.action(Action::Answer {
+            sequence: app.prompts[0].message.sequence,
+            button: Some(0),
+        })
+    };
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&level)?;
+    confirm(&mut app)?;
+    assert_eq!(app.model.selected_world, id);
+    assert_eq!(app.prompts.len(), 1);
+    let warning = &app.prompts[0].message;
+    assert_eq!(warning.title, "Некоторые миры не удалены");
+    assert!(warning.detail.contains(&id));
+    app.dismiss_sequence(warning.sequence);
+    drop(lock);
+    confirm(&mut app)?;
+    assert!(!level.exists());
+    assert!(app.prompts.is_empty() && app.model.selected_world.is_empty());
+    assert_eq!(
+        profile
+            .open(false)?
+            .settings
+            .get("selectedWorldRelativePath"),
+        ""
     );
     Ok(())
 }

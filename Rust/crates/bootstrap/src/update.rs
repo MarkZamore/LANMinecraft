@@ -1,7 +1,5 @@
 //! Full EXE update protocol. Network access and executable handoff are
 //! opt-in at build time to prevent a developer launcher installing latest.
-#[cfg(not(feature = "self-update"))]
-use crate::Progress;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "self-update"))]
@@ -19,6 +17,23 @@ pub enum Startup {
     Continue,
     Exit,
     WaitForGame,
+}
+
+/// UI events for checking the channel and fetching one specific executable.
+/// None of these transient fields belong to the release manifest format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Checking,
+    Cached(u32),
+    Starting(u32),
+    Downloading(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub stage: Stage,
+    pub downloaded: u64,
+    pub total: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]

@@ -2,6 +2,74 @@ use super::*;
 use lm_packs::RemovalPlan as Packs;
 use lm_worlds::RemovalPlan as Worlds;
 
+#[cfg(test)]
+mod update_tests;
+
+/// Measured on the update worker. A new check gets its own samples, even
+/// when a retry delivers an EXE of exactly the same length.
+#[derive(Default)]
+struct UpdateAttempt {
+    rate: lm_io::TransferRate,
+    cached: Option<u32>,
+    fetching: Option<u32>,
+}
+
+impl UpdateAttempt {
+    fn report(&mut self, tx: &Queue, p: update::Progress, now: Instant) {
+        use update::Stage;
+        let line = match p.stage {
+            // Checking and cached notifications are also cancellation
+            // polls. Never replace an in-progress download on a poll.
+            Stage::Checking => return,
+            Stage::Cached(release) => {
+                if self.fetching.is_none() && self.cached != Some(release) {
+                    self.cached = Some(release);
+                    tx.post(move |app| {
+                        app.show_prepared_update(release);
+                        Ok(())
+                    });
+                }
+                return;
+            }
+            Stage::Starting(release) => {
+                self.fetching = Some(release);
+                self.rate.reset();
+                self.rate.update(now, "update", 0);
+                Progress {
+                    caption: format!("Обновление {release}: скачивается"),
+                    fraction: Some(0.),
+                    dots: true,
+                }
+            }
+            Stage::Downloading(release) => {
+                if p.total == 0 {
+                    return;
+                }
+                let speed = self.rate.update(now, "update", p.downloaded);
+                let remaining = if speed > 0. && p.downloaded < p.total {
+                    Duration::try_from_secs_f64((p.total - p.downloaded) as f64 / speed).ok()
+                } else {
+                    None
+                };
+                progress(
+                    &lm_worlds::transfer::progress_text(
+                        &format!("Обновление {release}"),
+                        p.downloaded,
+                        p.total,
+                        speed,
+                        remaining,
+                    ),
+                    Some(p.downloaded as f64 / p.total as f64),
+                )
+            }
+        };
+        tx.post(move |app| {
+            app.model.update = line;
+            Ok(())
+        });
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Removal {
     Hide,
@@ -42,8 +110,7 @@ impl Controller {
                 if !self.model.running && !self.model.preparing {
                     self.close()
                 } else {
-                    self.model.update.caption =
-                        format!("Обновление {} после выхода из игры", self.target_version);
+                    self.show_prepared_update(self.target_version);
                 }
             }
             Action::SelectPack(id)
@@ -108,12 +175,13 @@ impl Controller {
                 if self.model.can_change_library && self.catalog.find(&id).is_some() =>
             {
                 if self.member.contains(&id) {
-                    if self
-                        .model
-                        .packs
+                    let key = id.to_lowercase();
+                    let installed = self
+                        .library
+                        .builds(&self.catalog, &self.member)?
                         .iter()
-                        .any(|b| b.id == id && !b.label.ends_with('*'))
-                    {
+                        .any(|b| b.installed && b.relative_path.to_lowercase() == key);
+                    if installed {
                         self.remove_options(id, true, false)?;
                     } else {
                         self.forget(&id);
@@ -121,7 +189,6 @@ impl Controller {
                     }
                 } else {
                     self.member.add(&id);
-                    self.member.client_relative_path = id;
                     self.store_membership()?;
                 }
             }
@@ -155,7 +222,8 @@ impl Controller {
     }
     fn rename(&mut self, name: &str) -> Result<()> {
         let reason = match name.encode_utf16().count() {
-            0 => Some("Ник не может быть пустым."),
+            // Clearing a custom name restores the Steam fallback on Play (558).
+            0 => return self.commit_name(""),
             1 | 2 => Some("Ник короче 3 символов Minecraft не принимает."),
             17.. => Some("Ник не может быть длиннее 16 символов UTF-16."),
             _ if !lm_steam::valid_saved_nickname(name) => {
@@ -334,7 +402,31 @@ impl Controller {
                             "Список миров изменился"
                         );
                     }
-                    plan.remove()?;
+                    let kept = plan.remove()?;
+                    if !kept.is_empty() {
+                        a.notice(
+                            "Некоторые миры не удалены",
+                            &kept
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        );
+                    }
+                    // A temporarily missing world retains its preference during
+                    // a rescan. Only an explicit deletion can clear that choice.
+                    let saved = a.settings.get("selectedWorldRelativePath");
+                    if !saved.is_empty()
+                        && let Some(selected) = plan.targets().iter().find(|p| {
+                            p.strip_prefix(a.mc.join("Worlds")).is_ok_and(|rel| {
+                                rel.to_string_lossy().to_lowercase() == saved.to_lowercase()
+                            })
+                        })
+                        && !selected.try_exists()?
+                    {
+                        a.settings.data["selectedWorldRelativePath"] = "".into();
+                        a.settings.save()?;
+                    }
                     a.reload()
                 };
                 if index == 0 {
@@ -352,57 +444,80 @@ impl Controller {
         );
         Ok(())
     }
+    fn show_checking_update(&mut self) {
+        self.model.update = Progress {
+            caption: "Проверка обновлений".into(),
+            dots: true,
+            ..Default::default()
+        };
+    }
+
     pub(super) fn check_updates(&mut self) {
         if !cfg!(feature = "self-update") || self.closing {
             return;
         }
         let (tx, root, stop) = (self.tx.clone(), self.root.clone(), self.stop.clone());
+        if !self.install {
+            self.show_checking_update();
+        }
         self.tasks += 1;
         self.workers.spawn_blocking(move || {
-            let mut last = Instant::now() - Duration::from_secs(1);
+            let mut attempt = UpdateAttempt::default();
             let result = update::check(&root, COMMIT, |p| {
-                if p.total > 0 && last.elapsed() >= Duration::from_millis(100) {
-                    last = Instant::now();
-                    tx.post(move |a| {
-                        a.model.update = progress(
-                            p.stage,
-                            (p.total > 0).then(|| p.downloaded as f64 / p.total as f64),
-                        );
-                        Ok(())
-                    });
-                }
+                attempt.report(&tx, p, Instant::now());
                 !stop.load(Ordering::Acquire)
             });
             tx.post(move |a| {
                 a.tasks -= 1;
-                let label = match result {
-                    Ok(Some(m)) => {
-                        a.install = true;
-                        a.target_version = m.release_number;
-                        format!("Обновление {} готово к установке", m.release_number)
-                    }
-                    Ok(None) => "Вы на последней версии".into(),
-                    Err(e) => {
-                        log(&a.mc, &format!("{e:#}"));
-                        let queue = a.tx.clone();
-                        let delay = Duration::from_secs(a.retry_seconds);
-                        a.retry_seconds = (a.retry_seconds * 2).min(30);
-                        a.workers.spawn(async move {
-                            tokio::time::sleep(delay).await;
-                            queue.post(|app| {
-                                app.check_updates();
-                                Ok(())
-                            });
-                        });
-                        "Не удалось проверить обновления".into()
-                    }
-                };
-                a.model.update = Progress {
-                    caption: label,
-                    ..Default::default()
-                };
+                a.update_result(result, attempt.fetching);
                 Ok(())
             })
         });
+    }
+
+    fn show_prepared_update(&mut self, release: u32) {
+        self.target_version = release;
+        let waiting = self.restart && (self.model.running || self.model.preparing);
+        let caption = if waiting {
+            format!("Обновление {release} после выхода из игры")
+        } else {
+            format!("Обновление {release} готово к установке")
+        };
+        self.model.update = progress(&caption, Some(1.));
+    }
+
+    fn update_result(&mut self, result: Result<Option<update::Manifest>>, fetching: Option<u32>) {
+        let caption = match result {
+            Ok(Some(m)) => {
+                self.install = true;
+                self.show_prepared_update(m.release_number);
+                return;
+            }
+            Ok(None) => "Вы на последней версии".into(),
+            Err(e) => {
+                log(&self.mc, &format!("{e:#}"));
+                let queue = self.tx.clone();
+                let delay = Duration::from_secs(self.retry_seconds);
+                self.retry_seconds = (self.retry_seconds * 2).min(30);
+                self.workers.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    queue.post(|app| {
+                        app.check_updates();
+                        Ok(())
+                    });
+                });
+                // As in 558, a failed check is still pending while a retry
+                // is scheduled. Only a failed download has a release to name.
+                let Some(release) = fetching else {
+                    self.show_checking_update();
+                    return;
+                };
+                format!("Не удалось скачать обновление {release}")
+            }
+        };
+        self.model.update = Progress {
+            caption,
+            ..Default::default()
+        };
     }
 }

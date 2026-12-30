@@ -1,6 +1,7 @@
 //! Measured phase weights are shared with 558 via Personal/transfer-pacing.json.
 use super::{Arc, Duration, Instant, Mutex, Progress};
 use crate::{Path, checked_join, json, read_json};
+use lm_io::TransferRate as Rate;
 use std::collections::BTreeMap;
 
 type Pipeline = &'static [(&'static str, f64)];
@@ -182,13 +183,10 @@ pub fn remaining_text(wait: Duration) -> String {
 fn bytes(v: u64) -> String {
     for (scale, unit) in [(1 << 30, "ГБ"), (1 << 20, "МБ"), (1 << 10, "КБ")] {
         if v >= scale {
-            let s = format!("{:.2}", v as f64 / scale as f64);
-            return format!(
-                "{} {unit}",
-                s.trim_end_matches('0')
-                    .trim_end_matches('.')
-                    .replace('.', ",")
-            );
+            // 558 uses the custom numeric pattern 0.## (midpoints away
+            // from zero). Rust's precision formatting rounds ties to even.
+            let value = (v as f64 * 100. / scale as f64).round() / 100.;
+            return format!("{value} {unit}").replace('.', lm_io::decimal_separator());
         }
     }
     format!("{v} Б")
@@ -232,42 +230,6 @@ pub fn progress_text(
     format!("{body} ({speed}/с)")
 }
 
-#[derive(Default)]
-struct Rate {
-    stage: String,
-    samples: std::collections::VecDeque<(Instant, u64)>,
-    speed: f64,
-}
-impl Rate {
-    fn update(&mut self, now: Instant, stage: &str, bytes: u64) -> f64 {
-        if self.stage != stage
-            || self
-                .samples
-                .front()
-                .is_some_and(|&(_, initial)| bytes < initial)
-        {
-            self.samples.clear();
-            self.speed = 0.;
-            stage.clone_into(&mut self.stage)
-        }
-        let bytes = self
-            .samples
-            .back()
-            .map_or(bytes, |&(_, prior)| prior.max(bytes));
-        self.samples.push_back((now, bytes));
-        while self.samples.len() > 2
-            && now.duration_since(self.samples[0].0) > Duration::from_secs(6)
-        {
-            self.samples.pop_front();
-        }
-        let (first, base) = self.samples[0];
-        let elapsed = now.duration_since(first).as_secs_f64();
-        if elapsed >= 1. {
-            self.speed = (bytes - base) as f64 / elapsed;
-        }
-        self.speed
-    }
-}
 /// Present a progress line over the current step, with a six-second moving
 /// rate and the remaining time for the complete handover.
 pub fn progress_lines(
@@ -351,9 +313,11 @@ mod tests {
         ] {
             assert_eq!(remaining_text(Duration::from_secs(seconds)), text)
         }
+        let decimal = lm_io::decimal_separator();
+        assert_eq!(bytes(1152), format!("1{decimal}13 КБ"));
         assert_eq!(
             progress_text("Отправка мира", 1536, 2048, 512., None),
-            "Отправка мира: 1,5 / 2 КБ (512 Б/с)"
+            format!("Отправка мира: 1{decimal}5 / 2 КБ (512 Б/с)")
         );
         assert_eq!(progress_text("", 0, 0, 0., None), "Передача...");
         assert_eq!(

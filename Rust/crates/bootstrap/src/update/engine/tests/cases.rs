@@ -2,6 +2,8 @@ use super::*;
 use crate::playtime::fixture::Fixture;
 use serde_json::json;
 
+mod progress;
+
 fn fixture() -> (Fixture, Store) {
     let root = Fixture::new();
     let mut store = Store::open(&root.0, EXE).unwrap();
@@ -106,6 +108,37 @@ fn r04_torn_and_stale_558_journals_do_not_block_ui() {
     );
     write("Applying", pid, past - Duration::from_secs(600), past);
     assert!(!store.legacy_active().unwrap());
+}
+
+#[test]
+fn r04_exclusive_ready_lock_defers_startup_without_losing_the_candidate() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for name in [POINTER, EXE] {
+        let (_root, store) = fixture();
+        let ready = store.updates.child("Ready").unwrap();
+        let target = publish(&ready, 559, b"verified candidate");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(ready.path.join(name))
+            .unwrap();
+        for game in [false, true] {
+            assert!(matches!(
+                prestart_store(&store, "current", game).unwrap(),
+                Startup::Continue
+            ));
+            assert!(store.transaction().unwrap().is_none());
+            assert!(store.updates.read("update.log").unwrap().is_some());
+            assert!(store.ready("current").is_err());
+        }
+        drop(held);
+        assert_eq!(pair(&ready).unwrap(), Some(target));
+        assert!(matches!(
+            prestart_store(&store, "current", true).unwrap(),
+            Startup::WaitForGame
+        ));
+        assert!(store.transaction().unwrap().is_none());
+    }
 }
 
 #[test]
@@ -235,6 +268,51 @@ fn r04_scheduled_target_survives_live_helper_but_reused_pid_does_not_block() {
     assert!(store.transaction().unwrap().is_none());
     assert!(store.updates.read(RESTART).unwrap().is_none());
     assert!(matches_hash(&store.root, EXE, &tx.previous).unwrap());
+    assert!(store.updates.read(BLOCKED).unwrap().is_none());
+    assert_eq!(store.ready("current").unwrap(), Some(tx.target));
+}
+
+#[test]
+fn r04_interrupted_apply_preserves_ready_until_a_later_retry() {
+    let (_root, store) = fixture();
+    let mut tx = transaction(&store);
+    tx.phase = Phase::Applying;
+    store.save(&tx).unwrap();
+    store
+        .updates
+        .write_atomic(CANDIDATE, b"new version")
+        .unwrap();
+    assert_eq!(
+        prestart_store(&store, "current", false).unwrap(),
+        Startup::Continue
+    );
+    assert!(store.transaction().unwrap().is_none());
+    assert!(store.updates.read(BLOCKED).unwrap().is_none());
+    assert!(store.updates.read(CANDIDATE).unwrap().is_none());
+    assert_eq!(store.ready("current").unwrap(), Some(tx.target.clone()));
+    assert_eq!(
+        prestart_store(&store, "current", true).unwrap(),
+        Startup::WaitForGame
+    );
+}
+
+#[test]
+fn r04_busy_exe_does_not_blacklist_an_untried_candidate() {
+    let (_root, store) = fixture();
+    let mut tx = transaction(&store);
+    tx.phase = Phase::Applying;
+    store.save(&tx).unwrap();
+    let busy = store.root.read(EXE).unwrap().unwrap();
+    assert!(apply(&store, &tx).is_err());
+    store.fail(&tx).unwrap();
+    assert!(store.transaction().unwrap().is_none());
+    assert!(store.updates.read(BLOCKED).unwrap().is_none());
+    assert!(matches_hash(&store.root, EXE, &tx.previous).unwrap());
+    assert_eq!(store.ready("current").unwrap(), Some(tx.target.clone()));
+    drop(busy);
+    apply(&store, &tx).unwrap();
+    assert!(matches_hash(&store.root, EXE, &tx.target.sha256).unwrap());
+    assert!(matches_hash(&store.updates, &tx.backup_name(), &tx.previous).unwrap());
 }
 
 #[test]
