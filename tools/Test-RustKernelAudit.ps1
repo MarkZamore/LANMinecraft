@@ -249,6 +249,8 @@ try {
     $report.rundownItems = $reader.RundownItems
     $report.matchedMetadata = $reader.MatchedMetadata
     $report.pagingMatches = $reader.PagingMatches
+    $report.externalDetails = $reader.ExternalDetails
+    $report.externalMatches = $reader.ExternalMatches
     $report.pendingKcb = $reader.PendingKcb
     $report.contextCounts = $reader.ContextCounts
     $report.registryStackMatches = $reader.ValueOwners
@@ -268,6 +270,11 @@ try {
     if ($reader.ContextErrors) { $stages.Add('unsupported classic ETW context') }
     if ($reader.ProductOutside -or $reader.ContextProduct) { $stages.Add('observed product write outside Minecraft') }
     if ((Get-FileHash -LiteralPath $exe).Hash -ine $pe.Sha256) { $stages.Add('executable changed') }
+    $stage = 'verify the private temporary directory'
+    $privateTemp = Join-Path $install 'Minecraft/Personal/Temp'
+    Assert-PlainPath $privateTemp
+    if (!(Test-Path -LiteralPath $privateTemp -PathType Container)) { throw 'Missing private temporary directory' }
+    $report.privateTempCreated = $true
     if ($Scenario -ne 'Launcher') {
         $stage = 'verify isolated counters'
         Assert-PlainPath $timeFile

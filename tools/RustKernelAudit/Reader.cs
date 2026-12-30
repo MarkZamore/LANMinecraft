@@ -108,30 +108,36 @@ public sealed class KernelAuditReader {
     }
     readonly Dictionary<string,int> pendingKeyNames = new();
     readonly Dictionary<string,HashSet<string>> rundown = new();
-    public Dictionary<string,int> PagingMatches {
-        get {
-            var result=new Dictionary<string,int>();
-            // Both FileObject and FileKey can have *the same* rundown
-            // entry. Count each origin request only once, also on conflict.
-            foreach (var pair in subjectPaging) {
-                var families=new HashSet<string>();
-                if (rundown.TryGetValue(pair.Key.Item1,out var a)) families.UnionWith(a);
-                if (rundown.TryGetValue(pair.Key.Item2,out var b)) families.UnionWith(b);
-                string label=families.Count switch {
-                    0 => "unmatched", 1 => families.First(), _ => "ambiguous"
-                };
-                Add(result,label,pair.Value);
-            }
-            return result;
+    readonly Dictionary<(string,string),int> externalPairs = new();
+    public Dictionary<string,int> PagingMatches => Matches(subjectPaging);
+    readonly HashSet<string> expiredExternal = new();
+    bool Expired((string,string) pair) =>
+        expiredExternal.Contains(pair.Item1) || expiredExternal.Contains(pair.Item2);
+    public Dictionary<string,int> ExternalMatches => Matches(externalPairs,true);
+    public Dictionary<string,int> ExternalDetails {get;} = new();
+    Dictionary<string,int> Matches(Dictionary<(string,string),int> requests,bool external=false) {
+        var result=new Dictionary<string,int>();
+        // Both FileObject and FileKey can have *the same* rundown
+        // entry. Count each origin request only once, also on conflict.
+        foreach (var pair in requests) {
+            var families=new HashSet<string>();
+            if (rundown.TryGetValue(pair.Key.Item1,out var a)) families.UnionWith(a);
+            if (rundown.TryGetValue(pair.Key.Item2,out var b)) families.UnionWith(b);
+            string label=families.Count switch {
+                0 => "unmatched", 1 => families.First(), _ => "ambiguous"
+            };
+            if (external && Expired(pair.Key)) label="lifetime-ended";
+            Add(result,label,pair.Value);
         }
+        return result;
     }
     public int PendingKcb => pendingKcb.Values.Sum();
     readonly HashSet<string> evidence = new();
     volatile bool primaryDrained;
     public void PrepareRundown() {
-        foreach (var pair in subjectPaging.Keys) {
-            evidence.Add(pair.Item1);
-            evidence.Add(pair.Item2);
+        foreach (var pair in subjectPaging.Keys.Concat(externalPairs.Keys.Where(p=>!Expired(p)))) {
+            if (Valid(pair.Item1)) evidence.Add(pair.Item1);
+            if (Valid(pair.Item2)) evidence.Add(pair.Item2);
         }
         primaryDrained=true;
     }
@@ -144,8 +150,10 @@ public sealed class KernelAuditReader {
     static string MetadataCategory(string path) {
         string p = "\\"+path.Trim('\\')+"\\";
         foreach (var marker in new[]{@"$logfile",@"$mft",@"$mftmirr",@"$bitmap",@"$extend",
-            @"$secure",@"$volume","pagefile.sys","swapfile.sys","ntuser.dat","usrclass.dat",@"windows\system32\config"})
-            if (p.Contains("\\"+marker+"\\")) return marker.Replace('\\','/');
+            @"$secure",@"$volume",@"$attrdef",@"$boot",@"$badclus",@"$upcase",@"$usnjrnl",
+            @"$txflog",@"$objid",@"$quota",@"$reparse","pagefile.sys","swapfile.sys","ntuser.dat",
+            "usrclass.dat",@"windows\system32\config"})
+            if (p.Contains("\\"+marker+"\\") || p.Contains("\\"+marker+":")) return marker.Replace('\\','/');
         return "unclassified";
     }
     public void AcceptContext(IntPtr record) {
@@ -160,7 +168,9 @@ public sealed class KernelAuditReader {
                 if (length<=8 || buffer==IntPtr.Zero || (Marshal.ReadInt16(record,4)&32)!=0) return;
                 string observed=unchecked((ulong)Marshal.ReadInt64(buffer)).ToString();
                 if (!evidence.Contains(observed)) return;
-                var family=MetadataCategory(PayloadName(buffer,length,8));
+                string name=PayloadName(buffer,length,8);
+                var family=MetadataCategory(name);
+                if (family=="unclassified" && name!="") family=Area(name)+"/"+PathClass(name);
                 MatchedMetadata++;
                 Add(ContextCounts,"rundown/"+family);
                 if (!rundown.TryGetValue(observed,out var knownFamilies)) rundown[observed]=knownFamilies=new();
@@ -491,10 +501,51 @@ public sealed class KernelAuditReader {
             if (parts.Contains("\\"+name+"\\")) return name.Replace('\\','/');
         return path.Length==0 ? "unresolved" : "other";
     }
+    // Never include a live path segment, extension, drive, user name, SID,
+    // raw pointer, URL or hash in diagnostic labels. Do not suppress REVIEW.
+    static string PathClass(string path) {
+        string metadata=MetadataCategory(path);
+        if (metadata!="unclassified") return "metadata/"+metadata;
+        string parts="\\"+path.Trim('\\')+"\\";
+        foreach (var marker in new[]{@"system volume information",@"$recycle.bin",@"program files",
+            @"program files (x86)",@"microsoft\cryptneturlcache",@"artifacts\agent-runs",@"minecraft\personal",
+            @"minecraft\launcher",@"minecraft\packs",@"minecraft",@"users",@"windowsapps",@"recovery",
+            @"device\namedpipe",@"device\mailslot",@"device\mup",@"device\mountpointmanager",
+            @"device\ksecdd",@"device\nsi",@"device\tcp",@"device\udp",@"device\condrv",@"device\afd"}) {
+            if (parts.Contains("\\"+marker+"\\")) return marker.Replace('\\','/');
+        }
+        if (path.StartsWith(@"\device\harddiskvolume")) return "volume";
+        if (path.StartsWith(@"\device\")) return "other-device";
+        if (path.StartsWith(@"\??\") || path.StartsWith(@"\\?\")) return "dos-device";
+        if (path.Length>=3 && path[1]==':' && path[2]=='\\') return "dos-absolute";
+        if (path.StartsWith(@"\")) return "root-relative";
+        return "relative";
+    }
+    void RecordExternal(string path,string origin,string obj,string key,string flags,bool mismatch) {
+        string suffix=Path.GetExtension(path) switch {
+            ".dll"=> "dll", ".exe"=>"exe", ".json"=>"json", ".tmp"=>"tmp", ".log"=>"log",
+            ".dat"=>"dat", ".db"=>"db", ".etl"=>"etl", ".pf"=>"pf", ".lnk"=>"lnk",
+            ".png"=>"png", ".zip"=>"zip", ".xml"=>"xml", ".txt"=>"txt", ".ini"=>"ini",
+            ""=>"none", _=>"other"
+        };
+        Add(ExternalDetails,"source/"+origin);
+        Add(ExternalDetails,"path/"+PathClass(path));
+        Add(ExternalDetails,"suffix/"+suffix);
+        if (mismatch) Add(ExternalDetails,"disagreement/object-vs-key");
+        if (uint.TryParse(flags,out uint f)) Add(ExternalDetails,"io-flags/"+f);
+        if (Valid(obj) || Valid(key))
+            externalPairs[(obj,key)]=externalPairs.GetValueOrDefault((obj,key))+1;
+    }
     public void FileEvent(int pid,int id,string obj,string key,string path,string detail,string flags="",IntPtr record=default) {
         sequence++;
         var file = (pid,obj);
         var fileKey = (pid,key);
+        if (pid==subject && externalPairs.Count>0) {
+            // A closed or reused pointer must not grant access to a different
+            // object's final name. Keep the original request in the report.
+            if (id is 10 or 11 && Valid(key)) expiredExternal.Add(key);
+            if (id is 12 or 14 or 30 && Valid(obj)) expiredExternal.Add(obj);
+        }
         if (id==10 || id==11) {
             if (pid==subject) pending.Remove(key); // file identity boundary
             if (id==10 && Valid(key)) names[fileKey]=path; else names.Remove(fileKey);
@@ -506,8 +557,14 @@ public sealed class KernelAuditReader {
             if (pid==control && path.Contains(token)) Add(Diagnostics,"canary/file-open/"+id);
             if (id==12) return; // opening an existing file is not a mutation
         }
+        bool externalCandidate=pid==subject && id==16;
+        string origin="direct";
+        bool mismatch=false;
         if (path=="" && objects.TryGetValue(file,out var found)) {
             path=found;
+            origin="file-object";
+            if (externalCandidate && names.TryGetValue(fileKey,out var before) && path!="" && before!="" && path!=before)
+                mismatch=true;
             // Cached/paging I/O may use a different FileObject from the open.
             // Link only through a matching FileKey on a same-PID file object
             // whose observed lifetime spans the write. Never cross a name
@@ -525,7 +582,10 @@ public sealed class KernelAuditReader {
             }
         }
         if (path!="" && Valid(key)) names[fileKey]=path;
-        if (path=="" && names.TryGetValue(fileKey,out var byName)) path=byName;
+        if (path=="" && names.TryGetValue(fileKey,out var byName)) {
+            path=byName;
+            origin="file-key";
+        }
         if (id==14) { objects.Remove(file); if (pid==subject) opened.Remove(obj); return; }
         if (id==13) return;
         if (id==27 && path!="" && Valid(obj)) objects[file]=path;
@@ -547,6 +607,8 @@ public sealed class KernelAuditReader {
         if (kind==null) return;
         if (id==17 && (detail=="14" || detail=="16")) return; // handle position and mode
         string group=Area(path);
+        if (externalCandidate && group=="external-other")
+            RecordExternal(path,origin,obj,key,flags,mismatch);
         RecordMutation(group,kind);
         if (id==16 && record!=IntPtr.Zero && !group.StartsWith("Minecraft/"))
             SummarizeStack(record,group);
@@ -699,6 +761,15 @@ public sealed class KernelAuditReader {
             if (RundownItems!=4 || MatchedMetadata!=2 || ContextErrors!=0 ||
                 PagingMatches["$mft"]!=7)
                 throw new InvalidOperationException("File context mismatch");
+            RecordExternal(@"\device\volume\personal-name.private","file-key","987","789","2",false);
+            PrepareRundown();
+            Event(36,@"\device\volume\$logfile::$data",8);
+            if (ExternalMatches["$logfile"]!=1 || ExternalDetails["suffix/other"]!=1 ||
+                ExternalDetails["path/other-device"]!=1 || PagingMatches["$mft"]!=7)
+                throw new InvalidOperationException("External request context mismatch");
+            FileEvent(subject,14,"987","","","");
+            if (ExternalMatches["lifetime-ended"]!=1)
+                throw new InvalidOperationException("Closed external file misattributed");
         } finally { Marshal.FreeHGlobal(record); }
     }
     public void SelfTest() {
