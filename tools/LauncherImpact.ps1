@@ -212,6 +212,7 @@ function Invoke-LauncherRustTests {
 function Get-VerifiedLauncherPipeline {
     param([string]$Base)
     $paths=@(
+        '.github/actions/cargo-cache/test_dependencies.py', 'tools/Test-LauncherCache.ps1',
         '.github/actions/cargo-cache/action.yml', '.github/actions/cargo-cache/dependencies.py',
         '.github/workflows/release.yml', '.github/workflows/rust-check.yml',
         'tools/LauncherCache.ps1', 'tools/LauncherImpact.ps1', 'tools/Test-LauncherChanges.ps1',

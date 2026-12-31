@@ -14,13 +14,17 @@ $plan = Get-LauncherImpact -BaseCommit $base -WorkingTree:(!$RustTestsOnly -and 
 Write-Host "Baseline $base. $($plan.Reason). Packages: $($plan.Packages -join ', ')"
 if ($PlanOnly) {return $plan}
 if ($Committed -and !$RustTestsOnly) {
-    $dirty = git -C $root status --porcelain --untracked-files=normal -- Rust Program Program.Tests .cargo tools/desktop-components.lock.json tools/LauncherImpact.ps1 tools/LauncherCache.ps1 tools/Test-LauncherChanges.ps1 tools/Test-LauncherImpact.ps1 .github
+    $dirty = git -C $root status --porcelain --untracked-files=normal -- Rust Program Program.Tests .cargo tools/desktop-components.lock.json tools/LauncherImpact.ps1 tools/LauncherCache.ps1 tools/Test-LauncherChanges.ps1 tools/Test-LauncherImpact.ps1 tools/Test-LauncherCache.ps1 .github
     if ($LASTEXITCODE -or $dirty) {throw "Release inputs differ from HEAD. Use the working-tree check or a clean checkout. $dirty"}
 }
+$build = $null
 $oldTarget = $env:CARGO_TARGET_DIR
 $oldCommit = $env:LANMINECRAFT_COMMIT
+$oldJobs = $env:CARGO_BUILD_JOBS
+$oldIncremental = $env:CARGO_PROFILE_TEST_INCREMENTAL
 Push-Location "$root/Rust"
 try {
+    if (!$oldJobs) {$env:CARGO_BUILD_JOBS = Get-LauncherBuildJobs}
     if (!$RustTestsOnly) {
         $run = Join-Path $root "artifacts/agent-runs/$TaskName"
         if (!(Test-Path "$run/RUN.json")) {
@@ -29,10 +33,24 @@ try {
               createdAt=[DateTimeOffset]::UtcNow;deleteBy=[DateTimeOffset]::UtcNow.AddHours(4)
               requiredResults=@('Test summaries')} | ConvertTo-Json | Set-Content "$run/RUN.json"
         }
+        # Incremental object files are local to this checkout. Release
+        # remains optimized with fat LTO and one codegen unit.
+        if (!$oldIncremental -and !$env:CI -and !$env:CARGO_INCREMENTAL) {
+            $env:CARGO_PROFILE_TEST_INCREMENTAL = 'true'
+        }
+        Write-Host "Cargo jobs: $env:CARGO_BUILD_JOBS"
         $env:CARGO_TARGET_DIR = Get-LauncherCacheTarget -Root $root
         $env:LANMINECRAFT_COMMIT = git rev-parse HEAD
         & "$PSScriptRoot/Test-LauncherImpact.ps1"
+        & "$PSScriptRoot/Test-LauncherCache.ps1"
         Invoke-CargoChecked fmt --all '--' --check
+        if (!$oldJobs -and [int]$env:CARGO_BUILD_JOBS -ge 6 -and
+            (Test-Path "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/deps" -PathType Container)) {
+            $jobs=[int]$env:CARGO_BUILD_JOBS
+            $background=[int][Math]::Floor($jobs/2)
+            $build=Start-LauncherReleaseBuild -Root $root -Run $run -Jobs $background
+            $env:CARGO_BUILD_JOBS=$jobs-$background
+        }
     }
     $packages = if ($plan.Full) {'--workspace'} else {foreach ($name in $plan.Packages) {'-p'; $name}}
     if (!$RustTestsOnly -or $Lint) {
@@ -50,7 +68,8 @@ try {
             Invoke-CargoChecked build --locked -p lm-bootstrap --example update_probe --features self-update
             & ./crates/bootstrap/tests/Test-UpdateMigration.ps1 -TaskName $TaskName -UseLauncherCache
         }
-        Invoke-CargoChecked build --locked --release -p lanminecraft --features self-update
+        if ($build) {Wait-LauncherReleaseBuild $build}
+        else {Invoke-CargoChecked build --locked --release -p lanminecraft --features self-update}
         $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/LANMinecraft.exe'
         $number = & ../Program/Get-ReleaseNumber.ps1
         & ../tools/Test-RustRelease.ps1 -ExecutablePath $exe -CommitSha $env:LANMINECRAFT_COMMIT -ReleaseNumber $number -ExpectUpdater
@@ -60,7 +79,14 @@ try {
         }
     }
 } finally {
+    if ($build) {
+        # Hold the cache lease even if a foreground check failed.
+        $build.Process.WaitForExit()
+        $build.Process.Dispose()
+    }
     Pop-Location
+    $env:CARGO_BUILD_JOBS = $oldJobs
+    $env:CARGO_PROFILE_TEST_INCREMENTAL = $oldIncremental
     $env:CARGO_TARGET_DIR = $oldTarget
     $env:LANMINECRAFT_COMMIT = $oldCommit
     if (!$RustTestsOnly) {Close-LauncherCache}

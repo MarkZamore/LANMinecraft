@@ -1,6 +1,51 @@
 #requires -Version 7.2
 # One local, exclusively leased target per checkout. Cargo still validates
 # features, profiles, dependency edges and build-script inputs on every run.
+function Get-LauncherBuildJobs {
+    param([int]$Processors = [Environment]::ProcessorCount, [long]$FreeBytes = -1)
+    if ($FreeBytes -lt 0) {
+        try {
+            $FreeBytes = [long](Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory -ErrorAction Stop).FreePhysicalMemory * 1KB
+        } catch {return [Math]::Clamp($Processors,1,4)}
+    }
+    # Cap compiler processes, not libtest threads. Leave room for the OS
+    # and the linker. Small hosted runners can still use all their cores.
+    $cpu = if ($Processors -gt 4) {$Processors - 1} else {$Processors}
+    $memory = [int][Math]::Floor(($FreeBytes - 2GB) / 1536MB)
+    [Math]::Clamp([Math]::Min($cpu,$memory),1,8)
+}
+
+# Only overlap independent profiles on roomy machines. The caller splits
+# the same Cargo worker budget and awaits both before verifying the PE.
+function Start-LauncherReleaseBuild {
+    param([string]$Root,[string]$Run,[int]$Jobs)
+    $log=Join-Path $Run 'cargo-release.log'
+    $argsForCargo=@('build','--locked','--release','-p','lanminecraft','--features','self-update','--jobs',$Jobs)
+    $cargo=(Get-Command cargo.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $proc=Start-Process -FilePath $cargo -WorkingDirectory "$Root/Rust" -ArgumentList $argsForCargo -WindowStyle Hidden -PassThru -RedirectStandardError $log
+    @{Process=$proc; Log=$log}
+}
+function Wait-LauncherReleaseBuild($Build) {
+    $Build.Process.WaitForExit()
+    Get-Content -LiteralPath $Build.Log -Tail 30 | Out-Host
+    if ($Build.Process.ExitCode -ne 0) {throw "Release build failed. See $($Build.Log)"}
+}
+
+function Test-LauncherPackageReset {
+    param($Previous, $Current, [long]$ClosedTicks, [long]$NowTicks)
+    if (!$Previous -or $Previous.Count -ne $Current.Count) {return $true}
+    foreach ($entry in $Current.GetEnumerator()) {
+        $key=$entry.Key
+        if (!$Previous.Contains($key)) {return $true}
+        if ($Previous[$key].hash -ceq $entry.Value.hash) {continue}
+        # Only trust ordinary edits that Cargo can detect. Checkout tools
+        # and archive restores can preserve an earlier timestamp.
+        if (!$ClosedTicks -or $entry.Value.ticks -le $ClosedTicks -or
+            $entry.Value.ticks -gt $NowTicks) {return $true}
+    }
+    return $false
+}
+
 function Get-LauncherCacheHash([string]$Base, [string[]]$Files, [string]$Salt = '') {
     $rows = foreach ($path in ($Files | Sort-Object -Unique)) {
         $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path -ErrorAction Stop).Hash
@@ -37,9 +82,15 @@ function Get-LauncherCacheInputs([string]$Root) {
         $paths = @((Split-Path -Parent $pkg.manifest_path))
         foreach ($extra in $extras[$pkg.name]) { $paths += "$Root/$extra" }
         $inputs = Get-ChildItem -LiteralPath $paths -Recurse -Force -File -ErrorAction Stop
-        $members[$pkg.name] = Get-LauncherCacheHash $Root $inputs.FullName
+        $files = @{}
+        foreach ($item in $inputs) {
+            $key=[IO.Path]::GetRelativePath($Root,$item.FullName)
+            $files[$key]=@{hash=(Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+                           ticks=$item.LastWriteTimeUtc.Ticks}
+        }
+        $members[$pkg.name] = $files
     }
-    $salt = @($Root, ($version -join ' '), $env:RUSTFLAGS, $env:CARGO_ENCODED_RUSTFLAGS) -join '|'
+    $salt = @('per-file-v1', $Root, ($version -join ' '), $env:RUSTFLAGS, $env:CARGO_ENCODED_RUSTFLAGS) -join '|'
     @{ key = Get-LauncherCacheHash $Root $config $salt; members = $members }
 }
 
@@ -100,7 +151,7 @@ function Get-LauncherCacheTarget {
     try {
         $previous = $null
         if ($handle.Length) {
-            $previous = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+            $previous = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json -AsHashtable
             if ($previous.owner -cne $owner) { throw 'Unowned Cargo cache record' }
         } elseif (Test-Path -LiteralPath $target) { throw 'Unowned Cargo target' }
         $size = Get-LauncherCacheSize $target
@@ -119,7 +170,9 @@ function Get-LauncherCacheTarget {
         }
         if ($size) {
             $argsToClean = foreach ($pkg in $inputs.members.Keys) {
-                if ($previous.members.$pkg -ne $inputs.members[$pkg]) { '--package'; $pkg }
+                if (Test-LauncherPackageReset $previous.members[$pkg] $inputs.members[$pkg] $previous.closedTicks $now.UtcTicks) {
+                    '--package'; $pkg
+                }
             }
             if ($argsToClean) {
                 & cargo clean --frozen --target-dir $target @argsToClean
@@ -156,6 +209,19 @@ function Close-LauncherCache {
                 if ($LASTEXITCODE) { throw 'Could not drop oversized Cargo cache' }
             } finally { Pop-Location }
         }
+        # A file edited during compilation could have been consumed by
+        # only some targets. Keep the lease dirty if inputs no longer match.
+        Push-Location "$($lease.Root)/Rust"
+        try {
+            $final = Get-LauncherCacheInputs $lease.Root
+            if ($final.key -ne $lease.Record.key) {throw 'Cargo configuration changed during verification'}
+            foreach ($pkg in $final.members.Keys) {
+                if (Test-LauncherPackageReset $lease.Record.members[$pkg] $final.members[$pkg] 0 0) {
+                    throw "Sources changed during verification: $pkg"
+                }
+            }
+        } finally {Pop-Location}
+        $lease.Record.closedTicks = [DateTime]::UtcNow.Ticks
         $lease.Record.active = $false
         Set-LauncherCacheRecord $lease
     } finally {

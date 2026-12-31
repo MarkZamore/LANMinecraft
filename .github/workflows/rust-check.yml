@@ -43,6 +43,10 @@ jobs:
 
       - name: Select pinned Rust toolchain and register scratch
         run: |
+          . ../tools/LauncherCache.ps1
+          if (!$env:CARGO_BUILD_JOBS) {
+            "CARGO_BUILD_JOBS=$(Get-LauncherBuildJobs)" >> $env:GITHUB_ENV
+          }
           $run = Split-Path $env:CARGO_TARGET_DIR -Parent
           [void][IO.Directory]::CreateDirectory($run)
           @{
@@ -56,6 +60,11 @@ jobs:
           rustup show active-toolchain
           if ($LASTEXITCODE) { throw 'Rust toolchain unavailable' }
           rustc -Vv
+
+      - name: Check build limits and cache isolation
+        run: |
+          & ../tools/Test-LauncherCache.ps1
+          python -B ../.github/actions/cargo-cache/test_dependencies.py
 
       - name: Restore check dependencies
         uses: ./.github/actions/cargo-cache
