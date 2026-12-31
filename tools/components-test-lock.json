@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "repository": "MarkZamore/LANMinecraft-Components",
-  "sourceCommit": "9b3d0bd5d7f7f81dee28861755e7a8df56171a4d",
-  "releaseTag": "components-4",
-  "catalogSha256": "702d1dddb0be0b4a036ec37f708fb5183cd981066f9bb90fae3ee5a1dc013f22"
+  "sourceCommit": "fca6159025c6f2c77131f5b01c400d369609d74c",
+  "releaseTag": "components-5",
+  "catalogSha256": "744692174e48a8b3e1da78e98411890d597bb7acca24ba765530b2315105f313"
 }
