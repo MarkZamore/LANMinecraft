@@ -16,11 +16,17 @@ permissions:
 
 jobs:
   rust-check:
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/rust-check.yml
     with:
       release: true
 
   verify:
+    permissions:
+      contents: read
+      actions: read
     runs-on: windows-latest
 
     steps:

@@ -64,4 +64,44 @@ function Test-MethodSelection {
     if (Get-LauncherFocus @argsForPlan) {throw 'Changed signature treated as method body'}
 }
 Test-MethodSelection
+function Test-PipelinePrefix {
+    $base='a'*40
+    $sha='b'*40
+    $ci="M`ttools/LauncherImpact.ps1"
+    $source="M`tRust/crates/desktop/src/paint.rs"
+    $prefix=@($ci)
+    $result='success'
+    $branch='main'
+    function git {
+        Set-Variable LASTEXITCODE -Scope 1 -Value 0
+        if ($args -contains 'merge-base') {return}
+        if ($args[0] -eq 'log') {return $sha}
+        if ($args -contains 'diff') {
+            if ($args -contains 'HEAD') {
+                if ($args -contains $base) {$prefix}
+                return $source
+            }
+            return $prefix
+        }
+        throw 'Unexpected Git command'
+    }
+    function gh {
+        Set-Variable LASTEXITCODE -Scope 1 -Value 0
+        @{workflow_runs=@(@{head_sha=$sha;head_branch=$branch;conclusion=$result;event='workflow_dispatch'
+          head_repository=@{full_name='MarkZamore/LANMinecraft'}})} | ConvertTo-Json -Depth 5
+    }
+    $plan=Get-LauncherImpact -BaseCommit $base
+    if ($plan.Reason -cne 'Focused: paint') {throw 'Independently verified CI affected a later paint-only update'}
+    $result='failure'
+    if (!(Get-LauncherImpact -BaseCommit $base).Full) {throw 'Failed CI accepted'}
+    $result='success'
+    $branch='other'
+    if (!(Get-LauncherImpact -BaseCommit $base).Full) {throw 'Another branch accepted'}
+    $branch='main'
+    foreach ($row in @($source,"M`tRust/Cargo.lock","D`ttools/LauncherImpact.ps1","M`tProgram/Changelog.md")) {
+        $prefix=@($ci,$row)
+        if (!(Get-LauncherImpact -BaseCommit $base).Full) {throw "Unexpected prefix accepted: $row"}
+    }
+}
+Test-PipelinePrefix
 Write-Host 'Launcher impact selection passed.'

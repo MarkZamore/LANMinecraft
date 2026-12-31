@@ -12,6 +12,17 @@ function Get-LauncherImpact {
         $end = if (!$WorkingTree) {$HeadCommit}
         $diff = @(git -c core.quotePath=true diff --no-renames --no-ext-diff --no-textconv --name-status $BaseCommit $end -- :/)
         if ($LASTEXITCODE) {return & $full 'Cannot read changes'}
+        # Pipeline maintenance can land independently of a launcher release.
+        # Only discount a separately verified, CI-only prefix. Recompute from
+        # that exact tree so later changes and local edits stay visible.
+        if ($HeadCommit -ceq 'HEAD' -and $diff -cmatch '^[AM]\t(\.github/|tools/.*Launcher|Rust/crates/bootstrap/tests/)') {
+            $verified = Get-VerifiedLauncherPipeline -Base $BaseCommit
+            if ($verified) {
+                $diff = @(git -c core.quotePath=true diff --no-renames --no-ext-diff --no-textconv --name-status $verified $end -- :/)
+                if ($LASTEXITCODE) {return & $full 'Cannot compare verified CI prefix'}
+                Write-Host "Verified CI-only prefix through $verified"
+            }
+        }
         if ($WorkingTree) {
             $extra = @(git -C .. ls-files --others --exclude-standard)
             if ($LASTEXITCODE) {return & $full 'Cannot read new files'}
@@ -196,4 +207,31 @@ function Invoke-LauncherRustTests {
         if ($skip) {Invoke-CargoChecked test --locked --all-features @packages '--' @skip}
         else {Invoke-CargoChecked test --locked --all-features @packages}
     }
+}
+
+function Get-VerifiedLauncherPipeline {
+    param([string]$Base)
+    $paths=@(
+        '.github/actions/cargo-cache/action.yml', '.github/actions/cargo-cache/dependencies.py',
+        '.github/workflows/release.yml', '.github/workflows/rust-check.yml',
+        'tools/LauncherCache.ps1', 'tools/LauncherImpact.ps1', 'tools/Test-LauncherChanges.ps1',
+        'tools/Test-LauncherImpact.ps1', 'tools/Test-LauncherHistory.ps1',
+        'Rust/crates/bootstrap/tests/Test-UpdateMigration.ps1'
+    )
+    $spec=$paths | ForEach-Object {":/$_"}
+    $sha=git log --first-parent -1 --format=%H "$Base..HEAD" -- @spec
+    if ($LASTEXITCODE -or !$sha -or $sha -cnotmatch '^[a-f0-9]{40}$') {return}
+    $rows=@(git diff --no-renames --no-ext-diff --no-textconv --name-status $Base $sha -- :/)
+    if ($LASTEXITCODE -or !$rows) {return}
+    $allowed=$paths+@('AGENTS.md','Program.Tests/TESTING.md','Program/Docs/CI-CHECKS.md')
+    foreach ($row in $rows) {
+        if ($row -cnotmatch '^[AM]\t' -or $row.Substring(2) -cnotin $allowed) {return}
+    }
+    try {
+        $response=gh api "repos/MarkZamore/LANMinecraft/actions/workflows/rust-check.yml/runs?head_sha=$sha&event=workflow_dispatch&status=success&per_page=1" 2>$null
+        if ($LASTEXITCODE) {return}
+        $run=($response | ConvertFrom-Json).workflow_runs[0]
+        if ($run.head_sha -ceq $sha -and $run.head_branch -ceq 'main' -and $run.conclusion -ceq 'success' -and
+            $run.event -ceq 'workflow_dispatch' -and $run.head_repository.full_name -ceq 'MarkZamore/LANMinecraft') {return $sha}
+    } catch {return}
 }
