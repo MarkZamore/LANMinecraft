@@ -204,9 +204,15 @@ impl Candidate {
                 target.to_owned(),
             ]);
             args.extend(sources.iter().cloned());
-            java::run_tool(ctx, &console, &args, timeout)
-                .await
-                .with_context(|| format!("Проверка класса {target}"))?;
+            java::run_tool(
+                ctx,
+                &console,
+                &args,
+                timeout,
+                &format!("Проверка класса {target}"),
+            )
+            .await
+            .with_context(|| format!("Проверка класса {target}"))?;
             if AUTHLIB[..4].contains(&target.as_str()) {
                 let scratch = OwnedPath::directory(&ctx.runtime, ".skin-test")?;
                 let registry = scratch.0.join("skin-preflight.properties");
@@ -229,7 +235,7 @@ impl Candidate {
                     other,
                     "https://textures.minecraft.net/texture/portable-preflight".into(),
                 ]);
-                java::run_tool(ctx, &console, &args, timeout)
+                java::run_tool(ctx, &console, &args, timeout, "Проверка локальных скинов")
                     .await
                     .context("Проверка локальных скинов")?;
             }

@@ -605,7 +605,14 @@ async fn forge(
         &restore.path,
         &json!({"profiles":{"portable":{"name":"Portable","type":"custom","lastVersionId":d.game}},"settings":{},"version":3}),
     )?;
-    let installed = java::run_tool(ctx, &java, &args, Duration::from_secs(900)).await;
+    let installed = java::run_tool(
+        ctx,
+        &java,
+        &args,
+        Duration::from_secs(900),
+        "Установка Forge/NeoForge",
+    )
+    .await;
     if let Some(error) = maven_error {
         installed.with_context(|| format!("Не удалось загрузить библиотеки Forge. {error:#}"))?;
     } else {

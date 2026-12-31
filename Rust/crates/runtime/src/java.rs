@@ -58,6 +58,7 @@ pub async fn run_tool(
     java: &Path,
     args: &[String],
     timeout: Duration,
+    stage: &str,
 ) -> Result<()> {
     let base = safe_join(
         &ctx.request.minecraft,
@@ -68,44 +69,67 @@ pub async fn run_tool(
     let home = scratch.0.join("Home");
     let mut cmd = Command::new(java);
     configure(&mut cmd, &temp, &home)?;
-    let log = scratch.0.join("console.txt");
-    let output = File::create(&log)?;
-    cmd.arg(format!("-Djava.io.tmpdir={}", temp.display()))
+    cmd.arg("-XX:ErrorFile=hs_err_pid%p.log")
+        .arg(format!("-Djava.io.tmpdir={}", temp.display()))
         .arg(format!("-Duser.home={}", home.display()))
-        .args(args)
-        .current_dir(&scratch.0)
+        .args(args);
+    execute_tool(ctx.request, scratch, cmd, timeout, stage).await
+}
+
+async fn execute_tool(
+    request: &crate::LaunchRequest,
+    scratch: OwnedPath,
+    mut cmd: Command,
+    timeout: Duration,
+    stage: &str,
+) -> Result<()> {
+    let output = File::create(scratch.0.join("console.txt"))?;
+    cmd.current_dir(&scratch.0)
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .stderr(output);
-    ctx.request.check()?;
+    request.check()?;
+    let failure = |pid, status: &str| match lm_steam::reports::save_java_failure(
+        &request.minecraft,
+        &scratch.0,
+        stage,
+        pid,
+        status,
+    ) {
+        Ok(tail) => anyhow::anyhow!("Ошибка Java ({status}) {tail}"),
+        Err(error) => {
+            anyhow::anyhow!("Ошибка Java ({status}). Не удалось сохранить диагностику: {error}")
+        }
+    };
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
-        .spawn()?;
+        .spawn()
+        .map_err(|e| failure(0, &format!("запуск: {e}")))?;
+    let pid = child.id().unwrap_or_default();
     let start = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| failure(pid, &format!("ожидание: {e}")))?
+        {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(failure(pid, &status.to_string()))
+            };
         }
-        if start.elapsed() > timeout || ctx.request.check().is_err() {
+        if start.elapsed() > timeout || request.check().is_err() {
             if let Err(e) = child.kill().await {
+                let error = failure(pid, &format!("остановка: {e}"));
                 // A running helper may still be using its profile.
                 scratch.release();
-                return Err(e.into());
+                return Err(error);
             }
-            ctx.request.check()?;
-            bail!("Время ожидания вспомогательной Java истекло");
+            request.check()?;
+            return Err(failure(pid, "Время ожидания вспомогательной Java истекло"));
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
-    };
-    if !status.success() {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = File::open(log)?;
-        f.seek(SeekFrom::Start(f.metadata()?.len().saturating_sub(3000)))?;
-        let mut tail = Vec::new();
-        f.take(3000).read_to_end(&mut tail)?;
-        bail!("Ошибка Java ({status}) {}", String::from_utf8_lossy(&tail));
     }
-    Ok(())
 }
 fn free_space(parent: &Path, required: u64) -> Result<()> {
     let wide: Vec<_> = parent.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -307,6 +331,7 @@ pub async fn ensure(ctx: &Preparation<'_>, c: &Components) -> Result<PathBuf> {
             &stage.0.join("bin/java.exe"),
             &flags,
             Duration::from_secs(20),
+            "Проверка среды Java",
         )
         .await?;
     }
@@ -346,4 +371,67 @@ pub async fn ensure(ctx: &Preparation<'_>, c: &Components) -> Result<PathBuf> {
         }
     }
     bail!("Ошибка установки Java")
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    #[test]
+    fn helper_exit() {
+        if std::env::var("LM_QA_HELPER").as_deref() == Ok("exit") {
+            let pid = std::process::id();
+            fs::write(
+                format!("hs_err_pid{pid}.log"),
+                "# EXCEPTION_ACCESS_VIOLATION\n",
+            )
+            .unwrap();
+            eprintln!("test-error password=should-not-leak");
+            std::process::exit(0xc0000005u32 as i32);
+        }
+    }
+
+    #[test]
+    fn helper_failure_survives_scratch_cleanup() -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let root = OwnedPath::directory(exe.parent().unwrap(), "java-qa")?;
+        let request =
+            crate::LaunchRequest::new(&root.0, "Packs/QA", "Personal/Instances/QA", "QA", "", 0, 2);
+        let scratch = OwnedPath::directory(&root.0, "java-tool")?;
+        let cwd = scratch.0.clone();
+        let mut cmd = Command::new(exe);
+        cmd.args(["--exact", "java::failure_tests::helper_exit", "--nocapture"])
+            .env("LM_QA_HELPER", "exit");
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(execute_tool(
+                &request,
+                scratch,
+                cmd,
+                Duration::from_secs(15),
+                "Проверка класса Test",
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(!cwd.exists());
+        assert!(
+            err.contains("0xc0000005")
+                && err.contains("test-error")
+                && !err.contains("should-not-leak"),
+            "{err}"
+        );
+        let path = fs::read_dir(root.0.join("Personal/Logs/JavaTools"))?
+            .next()
+            .unwrap()?
+            .path();
+        let saved = fs::read_to_string(path)?;
+        assert!(
+            saved.contains("Проверка класса Test")
+                && saved.contains("0xc0000005")
+                && saved.contains("EXCEPTION_ACCESS_VIOLATION")
+                && !saved.contains("should-not-leak")
+        );
+        Ok(())
+    }
 }

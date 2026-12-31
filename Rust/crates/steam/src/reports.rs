@@ -20,6 +20,9 @@ use std::{
 use uuid::Uuid;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+mod java_tools;
+pub use java_tools::save_java_failure;
+
 const MAX: u64 = 64 * 1024 * 1024;
 const RETENTION: u64 = 256 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(300);
@@ -185,29 +188,26 @@ fn bundle(report: &Report<'_>) -> io::Result<(Manifest, Vec<u8>)> {
     zip.start_file("environment.json", opts)?;
     serde_json::to_writer_pretty(&mut zip, &env)?;
     let mut files = vec!["environment.json".to_owned()];
-    report_logs::collect(
-        report.personal,
-        report.game,
-        report.account.id,
-        |name, text| {
-            if files.iter().any(|s| s.eq_ignore_ascii_case(name)) || !allowed(name) {
-                return Ok(());
-            }
-            let mut opened = false;
-            for line in text.lines() {
-                if let Some(clean) = sanitizer.line(line) {
-                    if !opened {
-                        zip.start_file(name, opts)?;
-                        files.push(name.into());
-                        opened = true;
-                    }
-                    zip.write_all(clean.as_bytes())?;
-                    zip.write_all(b"\r\n")?;
+    let mut add_log = |name: &str, text: &str| -> io::Result<()> {
+        if files.iter().any(|s| s.eq_ignore_ascii_case(name)) || !allowed(name) {
+            return Ok(());
+        }
+        let mut opened = false;
+        for line in text.lines() {
+            if let Some(clean) = sanitizer.line(line) {
+                if !opened {
+                    zip.start_file(name, opts)?;
+                    files.push(name.into());
+                    opened = true;
                 }
+                zip.write_all(clean.as_bytes())?;
+                zip.write_all(b"\r\n")?;
             }
-            Ok(())
-        },
-    )?;
+        }
+        Ok(())
+    };
+    java_tools::collect(report.personal, &mut add_log)?;
+    report_logs::collect(report.personal, report.game, report.account.id, add_log)?;
     let data = zip.finish()?.into_inner();
     if data.len() as u64 > MAX {
         return Err(invalid("Отчёт получился больше 64 МиБ."));
@@ -464,6 +464,7 @@ fn discard(dir: &Path) -> io::Result<()> {
 
 pub fn prune(personal: &Path) -> io::Result<()> {
     ordinary_dir(personal)?;
+    java_tools::prune(personal);
     let root = personal.join("BugReports");
     if !root.try_exists()? {
         return Ok(());
@@ -553,6 +554,118 @@ mod tests {
             },
             id,
         )
+    }
+    #[test]
+    fn java_failure_survives_scratch_cleanup_and_report_delivery_without_a_game() -> io::Result<()>
+    {
+        let mut sender = crate::tests::Fixture::new();
+        let personal = sender.0.join("Personal");
+        {
+            let mut scratch = crate::tests::Fixture::new();
+            let console = format!(
+                "preflight failed at {}\naccessToken=private-value\n[CHAT] private-chat",
+                sender.0.display()
+            );
+            for (name, text) in [
+                ("console.txt", console.as_str()),
+                (
+                    "hs_err_pid42.log",
+                    "# EXCEPTION_ACCESS_VIOLATION\n# Command Line: private-args\nEnvironment Variables:\nUSER=private-user",
+                ),
+                (
+                    "Temp/replay_pid42.log",
+                    "compile net/minecraft/Example main ()V\nprivate-data",
+                ),
+                ("hs_err_pid43.log", "# private-other-process"),
+                ("hs_err_pid42.dmp", "private-memory"),
+            ] {
+                let file = scratch.0.join(name);
+                fs::create_dir_all(file.parent().unwrap())?;
+                scratch.1.push(name.into());
+                fs::write(file, text)?;
+            }
+            scratch.1.push("Temp".into());
+            save_java_failure(
+                &sender.0,
+                &scratch.0,
+                "PortableIdentityPreflight",
+                42,
+                "0xc0000005",
+            )?;
+        }
+        let logs = personal.join("Logs/JavaTools");
+        let record = fs::read_dir(&logs)?.next().unwrap()?.path();
+        sender
+            .1
+            .push(record.strip_prefix(&sender.0).unwrap().into());
+        for dir in ["Personal/Logs/JavaTools", "Personal/Logs", "Personal"] {
+            sender.1.push(dir.into());
+        }
+        let local = fs::read_to_string(record)?;
+        assert!(!local.contains("private-"));
+        assert!(!local.contains(sender.0.file_name().unwrap().to_str().unwrap()));
+
+        let id = SteamId::new(76561198000000001).unwrap();
+        let (manifest, data) = bundle(&Report {
+            personal: &personal,
+            game: None,
+            account: &Account::new(id, "Test".into()),
+            nickname: "Player",
+            release: "567",
+            pack_name: "",
+            pack_hash: "",
+            message: "Java failure",
+            environment: json!({"gameRunning":false}),
+        })?;
+        let mut wire = Wire {
+            input: Cursor::new(data),
+            output: Vec::new(),
+        };
+        let mut receiver = crate::tests::Fixture::new();
+        let dest = receive(
+            &mut wire,
+            id,
+            "Test",
+            &serde_json::to_vec(&manifest)?,
+            &receiver.0,
+        )?;
+        let relative = dest.strip_prefix(&receiver.0).unwrap();
+        for item in [
+            "jvm/tool-1.log",
+            "jvm/tool-1-hs_err_pid42.log",
+            "jvm/tool-1-replay_pid42.log",
+            "jvm",
+            "README.md",
+            "report.txt",
+            "environment.json",
+            "steam/connection_log.txt",
+            "steam",
+        ] {
+            receiver.1.push(relative.join(item));
+        }
+        receiver.1.push(relative.to_owned());
+        receiver.1.push("BugReports".into());
+        assert_eq!(fs::read_dir(dest.join("jvm"))?.count(), 3);
+        for (name, needle) in [
+            ("jvm/tool-1.log", "preflight failed"),
+            (
+                "jvm/tool-1-hs_err_pid42.log",
+                "# EXCEPTION_ACCESS_VIOLATION",
+            ),
+            (
+                "jvm/tool-1-replay_pid42.log",
+                "compile net/minecraft/Example",
+            ),
+        ] {
+            assert!(manifest.files.iter().any(|file| file == name));
+            let text = fs::read_to_string(dest.join(name))?;
+            assert!(text.contains(needle));
+            assert!(!text.contains("private-"));
+        }
+        let summary = fs::read_to_string(dest.join("jvm/tool-1.log"))?;
+        assert!(summary.contains("PortableIdentityPreflight"));
+        assert!(summary.contains("0xc0000005"));
+        Ok(())
     }
     #[test]
     fn authenticated_transfer_acknowledges_only_a_verified_install() {

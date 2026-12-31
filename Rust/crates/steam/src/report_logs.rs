@@ -144,7 +144,7 @@ fn log_reader(p: &Path) -> io::Result<Box<dyn Read>> {
     )
 }
 
-fn read_log(p: &Path, max: usize) -> io::Result<String> {
+pub(crate) fn read_log(p: &Path, max: usize) -> io::Result<String> {
     if !ordinary_file(p) {
         return Err(io::Error::other("Недоступный журнал"));
     }
@@ -642,7 +642,8 @@ pub fn collect(
             add(&name, &text)?;
         }
     }
-    if let Some(logs) = steam_logs()
+    if !cfg!(test)
+        && let Some(logs) = steam_logs()
         && ordinary_dir(&logs).is_ok()
         && let Ok(reader) = log_reader(&logs.join("connection_log.txt"))
         && let Ok(text) = steam(reader, id)
