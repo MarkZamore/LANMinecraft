@@ -32,7 +32,7 @@ if (!(Get-LauncherImpact -BaseCommit '').Full) {throw 'Missing baseline accepted
 Test-ImpactCase @("M`tRust/crates/runtime/src/java.rs") @('lanminecraft','lm-runtime')
 Test-ImpactCase @("M`tRust/crates/steam/src/reports.rs") @('lanminecraft','lm-steam','lm-desktop')
 Test-ImpactCase @("M`tRust/crates/desktop/src/paint.rs") @('lanminecraft','lm-desktop')
-Test-ImpactCase @("M`tRust/crates/launcher/src/app/library.rs") @('lanminecraft')
+Test-ImpactCase @("M`tRust/crates/launcher/src/app/library.rs") @('lanminecraft','lm-packs','lm-desktop')
 Test-ImpactCase @("M`tRust/crates/launcher/src/maintenance.rs") @('lanminecraft')
 Test-ImpactCase @("M`tRust/crates/launcher/src/maintenance.rs","M`tRust/crates/bootstrap/src/update.rs") $core
 Test-ImpactCase @("M`tRust/crates/launcher/src/app/library.rs","M`tRust/crates/desktop/src/unknown.rs") ($core+'lm-desktop')
@@ -45,4 +45,23 @@ $suites.consumer=@('renamed')
 if (@(Get-LauncherTestExclusions -Plan $plan -Suites $suites -WarningAction SilentlyContinue).Count) {throw 'Missing filter accepted'}
 $suites.Remove('changed')
 if (@(Get-LauncherTestExclusions -Plan $plan -Suites $suites -WarningAction SilentlyContinue).Count) {throw 'Missing suite accepted'}
+function Test-MethodSelection {
+    $before = @('impl Controller {','    pub fn send_report(&self) -> Result<()> {','        Ok(())','    }','}')
+    function git {
+        Set-Variable LASTEXITCODE -Scope 1 -Value 0
+        if ($args[0] -ne 'show') {throw 'Expected a method comparison'}
+        if ($args[1].StartsWith('old:')) {$before} else {$after}
+    }
+    $after = $before.Replace('Ok(())','return Ok(());')
+    $argsForPlan = @{Files=@('Rust/crates/launcher/src/online.rs'); Base='old'; End='new'}
+    $plan = Get-LauncherFocus @argsForPlan
+    if (!$plan -or 'lm-steam' -notin $plan.Packages -or $plan.Filters.ContainsKey('lanminecraft')) {
+        throw 'Missing report consumer or incomplete launcher tests'
+    }
+    $after += 'const OTHER: usize = 42;'
+    if (Get-LauncherFocus @argsForPlan) {throw 'Unrelated edits were accepted as a method-only diff'}
+    $after = $before.Replace('send_report(&self)','send_report(&mut self)')
+    if (Get-LauncherFocus @argsForPlan) {throw 'Changed signature treated as method body'}
+}
+Test-MethodSelection
 Write-Host 'Launcher impact selection passed.'

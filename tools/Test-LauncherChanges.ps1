@@ -8,6 +8,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 if ($TaskName -notmatch '^[a-zA-Z0-9_-]+$') {throw 'Invalid scratch name'}
 . "$PSScriptRoot/LauncherCache.ps1"
+if ($BaseCommit -and !$PlanOnly -and !$RustTestsOnly) {throw 'Local release checks require the published baseline'}
 $base = if (!$Full) {if ($BaseCommit) {$BaseCommit} else {Get-PublishedLauncherCommit}}
 $plan = Get-LauncherImpact -BaseCommit $base -WorkingTree:(!$RustTestsOnly -and !$Committed)
 Write-Host "Baseline $base. $($plan.Reason). Packages: $($plan.Packages -join ', ')"

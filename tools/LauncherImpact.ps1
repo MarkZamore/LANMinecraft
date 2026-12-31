@@ -48,7 +48,14 @@ function Get-LauncherImpact {
             }
         } while ($count -ne $names.Count)
         $focus = if (!$PackageOnly) {Get-LauncherFocus -Files $files -Base $BaseCommit -End $end}
-        if ($focus -and !($focus.Packages | Where-Object {$_ -notin $names})) {return $focus}
+        if ($focus) {
+            # New reverse dependencies need review. A scenario can also
+            # require an existing provider outside the consumer closure.
+            $reviewed = @('lanminecraft','lm-bootstrap','lm-desktop','lm-runtime','lm-steam','lm-packs','lm-worlds')
+            $unknown = @($names | Where-Object {$_ -notin $reviewed})
+            $absent = @($focus.Packages | Where-Object {$_ -notin $meta.packages.name})
+            if (!$unknown -and !$absent) {return $focus}
+        }
         [pscustomobject]@{Full=$false; Reason='Rust package dependencies'; Packages=$names; Updater=$true; Filters=@{}}
     } catch {& $full $_.Exception.Message}
     finally {Pop-Location}
@@ -103,15 +110,23 @@ function Get-LauncherFocus {
     $filters=@{}
     $packages=@('lanminecraft')
     if (!($areas | Where-Object {$_ -notin 'reports','java','send'})) {
-        if ('reports' -in $areas) {
+        if ('reports' -in $areas -or 'send' -in $areas) {
             $packages+='lm-steam'
             $packages+='lm-desktop'
             $filters['lm-desktop']=@('report_owns_its_scroll')
+            if ('reports' -notin $areas) {$filters['lm-steam']=@('reports::','report_logs::')}
         }
         if ('java' -in $areas) {$packages+='lm-runtime'}
         if ('send' -notin $areas) {$filters.lanminecraft=@('app::','online::','maintenance::','diagnostic_switch')}
     } elseif (!($areas | Where-Object {$_ -notin 'paint','desktop','library'})) {
-        if ('paint' -in $areas -or 'desktop' -in $areas) {$packages+='lm-desktop'}
+        $packages+='lm-desktop'
+        if ('library' -in $areas) {
+            $packages+='lm-packs'
+            $filters['lm-packs']=@('catalog::')
+            if ('desktop' -notin $areas -and 'paint' -notin $areas) {
+                $filters['lm-desktop']=@('catalog','library','previews::')
+            }
+        }
         if ('library' -notin $areas -and 'desktop' -notin $areas) {$filters.lanminecraft=@('app::','startup::','native::')}
     } elseif ($areas | Where-Object {$_ -ne 'cleanup'}) {return}
     [pscustomobject]@{Full=$false; Reason="Focused: $(($areas | Sort-Object -Unique) -join ', ')"
