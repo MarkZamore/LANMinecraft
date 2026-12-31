@@ -52,7 +52,7 @@ try {
             $env:CARGO_BUILD_JOBS=$jobs-$background
         }
     }
-    $packages = if ($plan.Full) {'--workspace'} else {foreach ($name in $plan.Packages) {'-p'; $name}}
+    [string[]]$packages = if ($plan.Full) {'--workspace'} else {foreach ($name in $plan.Packages) {'-p'; $name}}
     if (!$RustTestsOnly -or $Lint) {
         Invoke-CargoChecked clippy --locked @packages --all-targets --all-features '--' -D warnings
         python -B ../tools/rust_notices.py
