@@ -222,7 +222,6 @@ pub enum Action {
     /// Emitted once, after the first successful Direct2D EndDraw.
     Ready,
     MaintenancePresented,
-    ConnectSteam,
     CardDetails(String),
     Play {
         editing_name: bool,
@@ -275,13 +274,9 @@ pub enum Action {
 }
 
 impl Model {
-    pub(crate) fn can_connect_steam(&self) -> bool {
-        self.steam_deferred && self.steam_name.is_none()
-    }
-
     pub(crate) fn steam_status(&self) -> String {
-        if self.can_connect_steam() {
-            return "Подключить Steam".into();
+        if self.steam_deferred && self.steam_name.is_none() {
+            return "Steam при запуске игры".into();
         }
         self.steam_name.as_ref().map_or_else(
             || "Нет подключения Steam".into(),

@@ -251,7 +251,7 @@ fn open_controller(
         network: routes::initial(&settings),
         steam_deferred: pending_install,
         steam_hint: if pending_install {
-            "Подключить Steam и создать папку Minecraft до запуска игры"
+            "Лаунчер подключится к Steam автоматически после нажатия «Играть»"
         } else {
             "Подключение к Steam…"
         }

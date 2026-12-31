@@ -320,42 +320,30 @@ fn transfer_press_survives_reordering_and_label_changes_by_id() {
 }
 
 #[test]
-fn deferred_steam_is_an_explicit_link_until_the_first_connection() {
+fn deferred_steam_is_status_only_and_play_requests_connection() {
     on_surface(|canvas| {
         let (tx, rx) = channel();
         let mut next = model();
         next.steam_deferred = true;
-        next.can_play = false;
-        let mut ui = Ui::new(next.clone(), tx);
+        next.can_play = true;
+        next.steam_name = None;
+        let mut ui = Ui::new(next, tx);
         draw(&mut ui, canvas, 806.);
         assert_eq!(ui.play_caption(), "Играть");
-        let link = ui
+        let status = ui
             .accessible_items()
             .into_iter()
-            .find(|item| item.name == "Подключить Steam")
+            .find(|item| item.name == "Steam при запуске игры")
             .unwrap();
-        assert!(link.enabled && link.invokes());
-        click(&mut ui, link.area);
-        assert!(matches!(rx.try_recv(), Ok(Action::ConnectSteam)));
-        ui.set_focus(Key::None);
-        for _ in 0..ui.hit.len() {
-            ui.key(9, false, false, false);
-            if ui.focus == Key::Steam {
-                break;
-            }
-        }
-        assert_eq!(ui.focus, Key::Steam);
-        ui.key(13, false, false, false);
-        assert!(matches!(rx.try_recv(), Ok(Action::ConnectSteam)));
-        next.steam_deferred = false;
-        ui.update(next);
-        ui.key(32, false, false, false);
-        draw(&mut ui, canvas, 806.);
-        assert_eq!(ui.play_caption(), "Включите Steam");
-        assert!(!hit(&ui, |k| *k == Key::Steam).enabled);
-        ui.accessible_action(&link, true);
-        click(&mut ui, link.area);
+        assert!(!status.enabled && !status.invokes());
+        click(&mut ui, status.area);
+        ui.accessible_action(&status, true);
         assert!(rx.try_recv().is_err());
+        let play = hit(&ui, |key| *key == Key::Play);
+        assert!(play.enabled);
+        let area = play.area;
+        click(&mut ui, area);
+        assert!(matches!(rx.try_recv(), Ok(Action::Play { .. })));
     });
 }
 

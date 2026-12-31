@@ -143,9 +143,6 @@ impl Controller {
                     answer(self, button.filter(|i| *i < p.message.buttons.len()))?;
                 }
             }
-            Action::ConnectSteam if self.model.steam_deferred => {
-                self.connect_first_session(None)?
-            }
             Action::Play { editing_name } if self.model.can_play => {
                 if self.model.steam_deferred {
                     self.connect_first_session(Some(editing_name))?;
