@@ -1,0 +1,74 @@
+name: Rust registry dependency cache
+description: Reuse compiled dependencies on Windows without archiving workspace binaries or Cargo home.
+inputs:
+  profile:
+    description: checks or release
+    required: true
+  target:
+    description: Absolute CARGO_TARGET_DIR used by this job
+    required: true
+  phase:
+    description: restore before compiling or save after all checks have succeeded
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Identify compatible dependencies
+      if: inputs.phase == 'restore'
+      id: identity
+      shell: pwsh
+      working-directory: ${{ github.workspace }}/Rust
+      env:
+        CACHE_PROFILE: ${{ inputs.profile }}
+        CACHE_TARGET: ${{ inputs.target }}
+        INPUT_HASH: ${{ hashFiles('Rust/**/Cargo.toml', 'Rust/Cargo.lock', 'Rust/rust-toolchain.toml', '.cargo/config*', 'Rust/.cargo/config*', '.github/actions/cargo-cache/**') }}
+      run: |
+        if ($env:CACHE_PROFILE -notin 'checks','release' -or !$env:INPUT_HASH) { throw 'Invalid cache inputs' }
+        $compiler = rustc -Vv
+        if ($LASTEXITCODE) { throw 'Rust toolchain unavailable' }
+        $flags = Get-ChildItem Env: | Where-Object Name -Match '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_PROFILE_.*|CARGO_TARGET_.*_RUSTFLAGS|CFLAGS|CXXFLAGS)$' | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }
+        $identity = @($compiler; $flags; $env:ImageOS; $env:RUNNER_ARCH; $env:CACHE_TARGET; $env:INPUT_HASH) -join "`n"
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identity)))
+        $key = "cargo-$env:CACHE_PROFILE-$hash"
+        "key=$key" >> $env:GITHUB_OUTPUT
+        "LM_CARGO_CACHE_KEY_$env:CACHE_PROFILE=$key" >> $env:GITHUB_ENV
+
+    - name: Restore exact registry build
+      if: inputs.phase == 'restore'
+      id: archive
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ steps.identity.outputs.key }}
+        path: ${{ runner.temp }}/registry-deps-${{ inputs.profile }}
+
+    - name: Import compatible dependencies
+      if: inputs.phase == 'restore' && steps.archive.outputs.cache-hit == 'true'
+      shell: pwsh
+      env:
+        CACHE_PROFILE: ${{ inputs.profile }}
+        CACHE_TARGET: ${{ inputs.target }}
+      run: |
+        python -B "$env:GITHUB_ACTION_PATH/dependencies.py" restore
+        if ($LASTEXITCODE) { throw 'Cannot restore dependency cache' }
+        "LM_CARGO_CACHE_KEY_$env:CACHE_PROFILE=" >> $env:GITHUB_ENV
+
+    - name: Stage registry dependencies only
+      id: stage
+      if: >-
+        inputs.phase == 'save' && env[format('LM_CARGO_CACHE_KEY_{0}', inputs.profile)] != '' &&
+        github.repository == 'MarkZamore/LANMinecraft' && github.ref == 'refs/heads/main' &&
+        (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      shell: pwsh
+      env:
+        CACHE_PROFILE: ${{ inputs.profile }}
+        CACHE_TARGET: ${{ inputs.target }}
+      run: |
+        python -B "$env:GITHUB_ACTION_PATH/dependencies.py" save
+        if ($LASTEXITCODE) { throw 'Cannot stage dependency cache' }
+
+    - name: Publish dependencies only from successful main jobs
+      if: inputs.phase == 'save' && steps.stage.outcome == 'success'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ env[format('LM_CARGO_CACHE_KEY_{0}', inputs.profile)] }}
+        path: ${{ runner.temp }}/registry-deps-${{ inputs.profile }}

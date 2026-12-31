@@ -3,6 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_-]+$')][string] $TaskName,
+    [switch] $UseLauncherCache,
     [string] $Release558,
     [string[]] $PackageDirectories,
     [ValidateSet('Compact','Local','Chain')][string] $Desktop,
@@ -12,7 +13,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $workspace = (Resolve-Path "$PSScriptRoot/../../../..").Path
 $base = Join-Path $workspace "artifacts/agent-runs/$TaskName"
-$probe = Join-Path $base 'target/x86_64-pc-windows-msvc/debug/examples/update_probe.exe'
+$probeBase = if ($UseLauncherCache) {Join-Path $workspace 'artifacts/agent-runs/launcher-cargo-cache'} else {$base}
+$probe = Join-Path $probeBase 'target/x86_64-pc-windows-msvc/debug/examples/update_probe.exe'
 $legacySha = '169a48dc12274c3fcb29dd6d9d9e89c6feb6d7ccba11826979e9d9913e95b1c4'
 $testRoot = Join-Path $base ('Переход QA ' + [guid]::NewGuid().ToString('N').Substring(0,8))
 $timeData = '{"older":334455667788}'

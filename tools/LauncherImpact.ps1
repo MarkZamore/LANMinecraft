@@ -1,14 +1,15 @@
 #requires -Version 7.2
 # Only a verified Rust-only diff may omit the legacy runtime tests.
 function Get-LauncherImpact {
-    param([string]$BaseCommit, [switch]$WorkingTree)
-    $full = {param($why) [pscustomobject]@{Full=$true; Reason=$why; Packages=@()}}
+    param([string]$BaseCommit, [switch]$WorkingTree, [string]$HeadCommit = "HEAD", [switch]$PackageOnly)
+    $full = {param($why) [pscustomobject]@{Full=$true; Reason=$why; Packages=@(); Updater=$true; Filters=@{}}}
     Push-Location (Join-Path $PSScriptRoot '../Rust')
     try {
         if ($BaseCommit -cnotmatch '^[0-9a-fA-F]{40}$') {return & $full 'Missing baseline'}
-        git merge-base --is-ancestor $BaseCommit HEAD 2>$null
+        if ($HeadCommit -cne 'HEAD' -and ($WorkingTree -or $HeadCommit -cnotmatch '^[0-9a-f]{40}$')) {return & $full 'Invalid head'}
+        git merge-base --is-ancestor $BaseCommit $HeadCommit 2>$null
         if ($LASTEXITCODE) {return & $full 'Unverified baseline'}
-        $end = if (!$WorkingTree) {'HEAD'}
+        $end = if (!$WorkingTree) {$HeadCommit}
         $diff = @(git -c core.quotePath=true diff --no-renames --no-ext-diff --no-textconv --name-status $BaseCommit $end -- :/)
         if ($LASTEXITCODE) {return & $full 'Cannot read changes'}
         if ($WorkingTree) {
@@ -17,12 +18,14 @@ function Get-LauncherImpact {
             foreach ($p in $extra) {$diff += "A" + [char]9 + $p}
         }
         $dirs = @()
+        $files = @()
         foreach ($row in $diff) {
             if ($row -cmatch '^[AM]\t(Program/Changelog\.md|Program/Docs/[\w./-]+\.md|AGENTS\.md)$') {continue}
             if ($row -cnotmatch '^[AM]\tRust/crates/([a-z0-9_-]+)/src/[\w./-]+\.rs$') {
                 return & $full "Shared, renamed or unknown path: $row"
             }
             $dirs += $Matches[1]
+            $files += $row.Substring(2)
         }
         if (!$dirs) {return & $full 'No verified source changes'}
         $meta = cargo metadata --format-version 1 --no-deps --locked --offline | ConvertFrom-Json
@@ -44,7 +47,9 @@ function Get-LauncherImpact {
                 }
             }
         } while ($count -ne $names.Count)
-        [pscustomobject]@{Full=$false; Reason='Rust source only'; Packages=$names}
+        $focus = if (!$PackageOnly) {Get-LauncherFocus -Files $files -Base $BaseCommit -End $end}
+        if ($focus -and !($focus.Packages | Where-Object {$_ -notin $names})) {return $focus}
+        [pscustomobject]@{Full=$false; Reason='Rust package dependencies'; Packages=$names; Updater=$true; Filters=@{}}
     } catch {& $full $_.Exception.Message}
     finally {Pop-Location}
 }
@@ -58,4 +63,122 @@ function Get-PublishedLauncherCommit {
             $json.releaseNumber -lt 1 -or $json.sizeBytes -le 0 -or $json.sha256 -notmatch '^[a-fA-F0-9]{64}$') {return ''}
         return [string]$json.commitSha
     } catch {return ''}
+}
+
+# Only specialize a method when everything outside its body (including
+# signature, attributes, imports and tests) stays unchanged.
+function Test-LauncherMethod {
+    param($File,$Base,$End,$Method)
+    $before = git show "$($Base):$File" 2>$null
+    if ($LASTEXITCODE) {return $false}
+    if ($End) {
+        $after = git show "$($End):$File" 2>$null
+        if ($LASTEXITCODE) {return $false}
+    } else {$after = Get-Content -LiteralPath "../$File"}
+    $pattern = '(?ms)(^    (?:pub(?:\([a-z]+\))? )?fn '+[regex]::Escape($Method)+'\([^\r\n]*\{)$.*?^    \}$'
+    $re = [regex]::new($pattern)
+    $old = $before -join [char]10
+    $new = $after -join [char]10
+    return $re.Matches($old).Count -eq 1 -and $re.Matches($new).Count -eq 1 -and
+        $re.Replace($old,'$1') -ceq $re.Replace($new,'$1')
+}
+
+function Get-LauncherFocus {
+    param([string[]]$Files,$Base,$End)
+    # Directly changed crates always keep all their tests. Only consumers
+    # may be narrowed. New or mixed surfaces fall back to the Cargo graph.
+    $areas = @()
+    foreach ($file in $Files) {
+        $src = $file.Substring('Rust/crates/'.Length)
+        if ($src -cmatch '^steam/src/(report_logs|reports|reports/java_tools)\.rs$') {$areas+='reports'}
+        elseif ($src -cmatch '^runtime/src/(java|loaders|mappings)\.rs$') {$areas+='java'}
+        elseif ($src -ceq 'launcher/src/online.rs' -and (Test-LauncherMethod $file $Base $End 'send_report')) {$areas+='send'}
+        elseif ($src -cmatch '^desktop/src/(paint|paint/previews)\.rs$') {$areas+='paint'}
+        elseif ($src -ceq 'desktop/src/host.rs' -and (Test-LauncherMethod $file $Base $End 'paint')) {$areas+='paint'}
+        elseif ($src -cmatch '^desktop/src/(host|host/(accessibility/tests|secondary|secondary/tests)|scene|scene/render/library)\.rs$') {$areas+='desktop'}
+        elseif ($src -ceq 'launcher/src/app/library.rs') {$areas+='library'}
+        elseif ($src -cmatch '^launcher/src/(maintenance|maintenance/tests/[a-z_]+)\.rs$') {$areas+='cleanup'}
+        else {return}
+    }
+    $filters=@{}
+    $packages=@('lanminecraft')
+    if (!($areas | Where-Object {$_ -notin 'reports','java','send'})) {
+        if ('reports' -in $areas) {
+            $packages+='lm-steam'
+            $packages+='lm-desktop'
+            $filters['lm-desktop']=@('report_owns_its_scroll')
+        }
+        if ('java' -in $areas) {$packages+='lm-runtime'}
+        if ('send' -notin $areas) {$filters.lanminecraft=@('app::','online::','maintenance::','diagnostic_switch')}
+    } elseif (!($areas | Where-Object {$_ -notin 'paint','desktop','library'})) {
+        if ('paint' -in $areas -or 'desktop' -in $areas) {$packages+='lm-desktop'}
+        if ('library' -notin $areas -and 'desktop' -notin $areas) {$filters.lanminecraft=@('app::','startup::','native::')}
+    } elseif ($areas | Where-Object {$_ -ne 'cleanup'}) {return}
+    [pscustomobject]@{Full=$false; Reason="Focused: $(($areas | Sort-Object -Unique) -join ', ')"
+        Packages=$packages; Updater=$false; Filters=$filters}
+}
+
+function Get-LauncherTestExclusions {
+    [CmdletBinding()]
+    param($Plan, [hashtable]$Suites)
+    $keep = @()
+    $drop = @()
+    foreach ($name in $Plan.Packages) {
+        $tests = $Suites[$name]
+        if (!$tests) {Write-Warning "Unknown test inventory for $name. Running all selected packages."; return}
+        $filters = $Plan.Filters[$name]
+        if (!$filters) {$keep += $tests; continue}
+        foreach ($part in $filters) {
+            if (!($tests -cmatch [regex]::Escape($part))) {
+                Write-Warning "Unmatched test selector $part. Running all selected packages."
+                return
+            }
+        }
+        $pattern = ($filters | ForEach-Object {[regex]::Escape($_)}) -join '|'
+        $keep += @($tests -cmatch $pattern)
+        $drop += @($tests -cnotmatch $pattern)
+    }
+    # libtest uses substring matching for --skip. Never suppress a name
+    # appearing anywhere in a protected test, including another package.
+    if (($drop -join ' ').Length + $drop.Count * 8 -gt 16000) {return}
+    foreach ($test in $drop) {
+        if (!($keep -cmatch [regex]::Escape($test))) {'--skip'; $test}
+    }
+}
+
+function Invoke-CargoChecked {
+    & cargo @args
+    if ($LASTEXITCODE) {throw "Cargo failed: $args"}
+}
+function Invoke-LauncherRustTests {
+    param($Plan)
+    $packages = foreach ($name in $plan.Packages) {'-p'; $name}
+    if ($plan.Full) {
+        Invoke-CargoChecked test --locked --workspace --all-features
+    } else {
+        $skip = @()
+        if ($plan.Filters.Count) {
+            # Keep one feature graph, even when different consumers need different tests.
+            $build = @(cargo test --locked --all-features @packages --no-run --message-format=json-render-diagnostics)
+            if ($LASTEXITCODE) {throw 'Test compilation failed'}
+            $suites = @{}
+            foreach ($row in $build) {
+                if ($row -notmatch '"executable":"') {continue}
+                $item = $row | ConvertFrom-Json
+                if (!$item.profile.test -or !$item.executable) {continue}
+                $name = $item.target.name.Replace('_','-').ToLowerInvariant()
+                if ($item.target.kind[0] -notin 'lib','bin' -or $name -notin $plan.Packages -or $suites.ContainsKey($name)) {
+                    $suites.Clear()
+                    break
+                }
+                # The Windows GUI test binary needs an explicit output pipe.
+                $list = @(& $item.executable --list | Out-String -Stream)
+                if ($LASTEXITCODE) {throw "Cannot enumerate $name tests"}
+                $suites[$name] = @($list | Where-Object {$_ -cmatch ': test$'} | ForEach-Object {$_.Substring(0,$_.Length-6)})
+            }
+            $skip = @(Get-LauncherTestExclusions -Plan $plan -Suites $suites)
+        }
+        if ($skip) {Invoke-CargoChecked test --locked --all-features @packages '--' @skip}
+        else {Invoke-CargoChecked test --locked --all-features @packages}
+    }
 }

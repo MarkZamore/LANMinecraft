@@ -151,6 +151,13 @@ jobs:
           "RELEASE_NUMBER=$releaseNumber" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "release-number=$releaseNumber" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
+      - name: Restore release dependencies
+        uses: ./.github/actions/cargo-cache
+        with:
+          phase: restore
+          profile: release
+          target: '${{ runner.temp }}\rust-release-target'
+
       - name: Build portable EXE
         shell: pwsh
         working-directory: Rust
@@ -222,6 +229,13 @@ jobs:
           if-no-files-found: error
           retention-days: 2
           compression-level: 0
+
+      - name: Save release dependencies
+        uses: ./.github/actions/cargo-cache
+        with:
+          phase: save
+          profile: release
+          target: '${{ runner.temp }}\rust-release-target'
 
   publish:
     needs: [verify, build, rust-check]

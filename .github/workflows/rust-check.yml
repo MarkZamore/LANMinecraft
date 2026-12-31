@@ -10,7 +10,14 @@ on:
       release:
         type: boolean
         default: false
+  schedule:
+    - cron: '17 2 * * 1'
   workflow_dispatch:
+    inputs:
+      benchmark:
+        description: Compare package and focused tests on the latest launcher after a full warm-up
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,36 +56,67 @@ jobs:
           if ($LASTEXITCODE) { throw 'Rust toolchain unavailable' }
           rustc -Vv
 
+      - name: Restore check dependencies
+        uses: ./.github/actions/cargo-cache
+        with:
+          phase: restore
+          profile: checks
+          target: '${{ env.CARGO_TARGET_DIR }}'
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Lint all targets
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Validate impact rules
+        if: inputs.release != true
+        run: |
+          & ../tools/Test-LauncherImpact.ps1
+          & ../tools/Test-LauncherHistory.ps1
 
-      - name: Verify dependency notices from the locked registry packages
-        run: python -B ../tools/rust_notices.py
-
-      - name: Test workspace with updater enabled
+      - name: Check affected packages and scenarios
+        id: tests
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_CHECK: ${{ inputs.release }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if ($env:RELEASE_CHECK -eq 'true') {
-            & ../tools/Test-LauncherChanges.ps1 -RustTestsOnly
+            & ../tools/Test-LauncherChanges.ps1 -RustTestsOnly -Lint
+          } elseif ($env:PR_BASE) {
+            & ../tools/Test-LauncherChanges.ps1 -RustTestsOnly -Lint -BaseCommit $env:PR_BASE
           } else {
+            cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+            if ($LASTEXITCODE) { throw 'Lint failed' }
+            python -B ../tools/rust_notices.py
+            if ($LASTEXITCODE) { throw 'Notices failed' }
             cargo test --locked --workspace --all-features
           }
 
       - name: Test disabled updater
+        if: steps.tests.outputs.updater != 'false'
         run: cargo test --locked -p lm-bootstrap --lib
 
       - name: Test local updater handoff
+        if: steps.tests.outputs.updater != 'false'
         run: |
           cargo build --locked -p lm-bootstrap --example update_probe --features self-update
           if ($LASTEXITCODE) { throw 'Updater fixture failed to build' }
           & .\crates\bootstrap\tests\Test-UpdateMigration.ps1 -TaskName rust-migration
 
+      - name: Compare the latest release on the same runner
+        if: github.event_name == 'workflow_dispatch' && inputs.benchmark
+        run: ../tools/Test-LauncherHistory.ps1 -Benchmark
+
+      - name: Restore release dependencies
+        if: inputs.release != true
+        uses: ./.github/actions/cargo-cache
+        with:
+          phase: restore
+          profile: release
+          target: '${{ runner.temp }}\rust-release-target'
+
       - name: Build and inspect without executing the launcher
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}\rust-release-target
         if: inputs.release != true
         run: |
           cargo build --locked --release -p lanminecraft --features self-update
@@ -86,3 +124,18 @@ jobs:
           $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\LANMinecraft.exe'
           $number = & ..\Program\Get-ReleaseNumber.ps1
           & ..\tools\Test-RustRelease.ps1 -ExecutablePath $exe -CommitSha $env:LANMINECRAFT_COMMIT -ReleaseNumber $number -ExpectUpdater
+
+      - name: Save check dependencies
+        uses: ./.github/actions/cargo-cache
+        with:
+          phase: save
+          profile: checks
+          target: '${{ env.CARGO_TARGET_DIR }}'
+
+      - name: Save release dependencies
+        if: inputs.release != true
+        uses: ./.github/actions/cargo-cache
+        with:
+          phase: save
+          profile: release
+          target: '${{ runner.temp }}\rust-release-target'

@@ -29,4 +29,20 @@ foreach ($row in @("D`tRust/crates/launcher/src/old.rs","M`tRust/Cargo.lock","M`
     Test-ImpactCase @($main,$row) @()
 }
 if (!(Get-LauncherImpact -BaseCommit '').Full) {throw 'Missing baseline accepted'}
+Test-ImpactCase @("M`tRust/crates/runtime/src/java.rs") @('lanminecraft','lm-runtime')
+Test-ImpactCase @("M`tRust/crates/steam/src/reports.rs") @('lanminecraft','lm-steam','lm-desktop')
+Test-ImpactCase @("M`tRust/crates/desktop/src/paint.rs") @('lanminecraft','lm-desktop')
+Test-ImpactCase @("M`tRust/crates/launcher/src/app/library.rs") @('lanminecraft')
+Test-ImpactCase @("M`tRust/crates/launcher/src/maintenance.rs") @('lanminecraft')
+Test-ImpactCase @("M`tRust/crates/launcher/src/maintenance.rs","M`tRust/crates/bootstrap/src/update.rs") $core
+Test-ImpactCase @("M`tRust/crates/launcher/src/app/library.rs","M`tRust/crates/desktop/src/unknown.rs") ($core+'lm-desktop')
+Test-ImpactCase @("M`tRust/crates/launcher/src/maintenance.rs") @() @('tools/unknown.ps1')
+$plan = @{Packages=@('changed','consumer'); Filters=@{consumer=@('keep')}}
+$suites = @{changed=@('keep_direct','outer::also_direct'); consumer=@('keep','drop','also_direct')}
+$skip = @(Get-LauncherTestExclusions -Plan $plan -Suites $suites)
+if (($skip -join ' ') -cne '--skip drop') {throw 'Exclusion suppressed a direct or overlapping test'}
+$suites.consumer=@('renamed')
+if (@(Get-LauncherTestExclusions -Plan $plan -Suites $suites -WarningAction SilentlyContinue).Count) {throw 'Missing filter accepted'}
+$suites.Remove('changed')
+if (@(Get-LauncherTestExclusions -Plan $plan -Suites $suites -WarningAction SilentlyContinue).Count) {throw 'Missing suite accepted'}
 Write-Host 'Launcher impact selection passed.'
