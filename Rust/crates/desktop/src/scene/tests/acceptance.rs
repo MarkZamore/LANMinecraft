@@ -716,7 +716,9 @@ fn network_route_selects_stable_adapter_and_requires_explicit_install() {
             label: "Radmin VPN".into(),
         });
         let mut ui = Ui::new(m.clone(), tx);
+        ui.motion = false;
         let redraw = |ui: &mut Ui| {
+            ui.tick();
             ui.draw(canvas, 804., 521.);
             canvas.end().unwrap();
         };
@@ -728,7 +730,8 @@ fn network_route_selects_stable_adapter_and_requires_explicit_install() {
         press(&mut ui, Key::Network(Open));
         assert!(matches!(rx.try_recv(), Ok(Action::RefreshNetwork)));
         redraw(&mut ui);
-        assert!(ui.hit.iter().all(|h| h.id != Key::Play));
+        assert!(ui.hit.iter().any(|h| h.id == Key::Play));
+        assert!(ui.hit.iter().any(|h| h.id == Key::Network(Open)));
         assert!(ui.model.network.allow_steam);
         assert_eq!(ui.route_name(), "Steam");
         press(&mut ui, Key::Combo(ROUTE));
@@ -806,7 +809,9 @@ fn network_panel_keeps_steam_and_busy_state_at_all_scales() {
             });
             let (tx, rx) = channel();
             let mut ui = Ui::new(m, tx);
+            ui.motion = false;
             ui.activate(Key::Network(Open));
+            ui.tick();
             assert!(matches!(rx.try_recv(), Ok(Action::RefreshNetwork)));
             ui.draw(&canvas, 820., 560.);
             canvas.end().unwrap();
@@ -833,7 +838,8 @@ fn network_list_owns_scroll_and_recovers_focus_after_refresh() {
             m.background = std::env::var_os("LANMINECRAFT_UI_BACKGROUND")
                 .unwrap()
                 .into();
-            m.changelog = history(568);
+            m.release = 569;
+            m.changelog = history(569);
             m.steam_name = Some("MarkZamore".into());
             m.recommended_gb = Some(10);
         }
@@ -858,6 +864,7 @@ fn network_list_owns_scroll_and_recovers_focus_after_refresh() {
             let (pw, ph) = ((w * dpi).ceil() as u32, (h * dpi).ceil() as u32);
             let (canvas, bitmap) = Canvas::offscreen(pw, ph, dpi, &m.background).unwrap();
             let draw = |ui: &mut Ui, scene: &str| {
+                ui.tick();
                 ui.draw(&canvas, w, h);
                 canvas.end().unwrap();
                 if let Some(output) = &capture {
@@ -929,6 +936,232 @@ fn network_list_owns_scroll_and_recovers_focus_after_refresh() {
             ui.activate(Key::Network(Installer(Vpn::Hamachi)));
             draw(&mut ui, "hamachi");
             assert!(rx.try_recv().is_err());
+        }
+    });
+}
+
+#[test]
+fn network_requests_require_a_selected_friend_and_fresh_consent() {
+    use NetworkKey::*;
+    let capture = std::env::var_os("LANMINECRAFT_UI_NETWORK").map(|_| qa_dir("diagnostics"));
+    on_surface(|_| {
+        let mut m = model();
+        m.release = 569;
+        if capture.is_some() {
+            m.background = std::env::var_os("LANMINECRAFT_UI_BACKGROUND")
+                .unwrap()
+                .into();
+            m.changelog = history(569);
+        }
+        m.running = true;
+        m.steam_name = Some("Player".into());
+        m.network.selected = "vpn".into();
+        m.network.routes.push(Choice {
+            id: "vpn".into(),
+            label: "Radmin VPN".into(),
+        });
+        m.network.friends = vec![
+            Choice {
+                id: "1001".into(),
+                label: "Игрок".into(),
+            },
+            Choice {
+                id: "1002".into(),
+                label: "Игрок".into(),
+            },
+        ];
+        m.network.diagnostics = (1..6)
+            .map(|i|format!("Игрок {i} · Гость · Radmin VPN\nПриём 1,25 · Отправка 0,60 Мбит/с\nПодтверждение 32 мс · 0 Б в очереди"))
+            .collect();
+        m.network.probe_status = "Проверка доступности и скорости по запросу.".into();
+        for scale in [1f32, 1.25, 1.5, 2.] {
+            let (w, h) = (804., 521.);
+            let (pw, ph) = ((scale * w).ceil() as u32, (scale * h).ceil() as u32);
+            let (canvas, bitmap) = Canvas::offscreen(pw, ph, scale, &m.background).unwrap();
+            let draw = |ui: &mut Ui, name: &str| {
+                ui.tick();
+                ui.draw(&canvas, w, h);
+                canvas.end().unwrap();
+                if let Some(output) = &capture {
+                    dump_png(&bitmap, pw, ph, output, &format!("{name}-{scale}"));
+                }
+            };
+            let (tx, rx) = channel();
+            let mut ui = Ui::new(m.clone(), tx);
+            ui.motion = false;
+            ui.activate(Key::Network(Open));
+            ui.activate(Key::Network(Diagnostics));
+            assert!(matches!(rx.try_recv(), Ok(Action::RefreshNetwork)));
+            assert!(matches!(rx.try_recv(), Ok(Action::WatchNetwork(true))));
+            draw(&mut ui, "peers");
+            assert!(!hit(&ui, |k| *k == Key::Network(Review)).enabled);
+            assert!(ui.selected[FRIEND].is_empty());
+            let clip = ui.scroll[NETWORK_SCROLL].clip;
+            let main_offset = ui.scroll[0].offset;
+            ui.wheel(clip.x + 16., clip.y + 16., -3.);
+            let offset = ui.scroll[NETWORK_SCROLL].offset;
+            assert!(offset > 0.);
+            assert_eq!(ui.scroll[0].offset, main_offset);
+            ui.wheel(clip.x, clip.bottom() + 24., -1.);
+            assert!(ui.scroll[0].offset > main_offset);
+            assert_eq!(ui.scroll[NETWORK_SCROLL].offset, offset);
+            ui.wheel(clip.x, clip.bottom() + 24., 1.);
+            ui.update(m.clone());
+            assert_eq!(offset, ui.scroll[NETWORK_SCROLL].offset);
+            let select = |ui: &mut Ui| {
+                ui.activate(Key::Combo(FRIEND));
+                ui.activate(Key::Choice(FRIEND, "1002".into()));
+                ui.activate(Key::Network(Review));
+            };
+            select(&mut ui);
+            draw(&mut ui, "review");
+            assert!(ui.network_detail().contains("1002"));
+            assert!(rx.try_recv().is_err());
+            let stale = ui
+                .accessible_items()
+                .into_iter()
+                .find(|k| k.name == "Отправить запрос")
+                .unwrap();
+            let mut changed = m.clone();
+            changed.network.friends.pop();
+            ui.update(changed);
+            ui.activate(Key::Network(Send));
+            assert!(rx.try_recv().is_err());
+            ui.update(m.clone());
+            select(&mut ui);
+            draw(&mut ui, "reconnected");
+            ui.accessible_action(&stale, true);
+            assert!(rx.try_recv().is_err());
+            ui.activate(Key::Network(Send));
+            assert!(matches!(rx.try_recv(),Ok(Action::ProbeNetwork{peer}) if peer=="1002"));
+            ui.key(27, false, false, false);
+            assert!(matches!(rx.try_recv(), Ok(Action::WatchNetwork(false))));
+            let mut steam = m.clone();
+            steam.network.selected.clear();
+            ui.update(steam);
+            ui.activate(Key::Network(Diagnostics));
+            draw(&mut ui, "steam");
+            assert!(!hit(&ui, |k| *k == Key::Combo(FRIEND)).enabled);
+            assert!(matches!(rx.try_recv(), Ok(Action::WatchNetwork(true))));
+            ui.key(27, false, false, false);
+            assert!(matches!(rx.try_recv(), Ok(Action::WatchNetwork(false))));
+            ui.update(m.clone());
+            ui.activate(Key::Network(Setup));
+            ui.activate(Key::Network(Guides));
+            draw(&mut ui, "guides");
+            let clip = ui.scroll[NETWORK_SCROLL].clip;
+            ui.wheel(clip.x + 16., clip.y + 16., -30.);
+            assert!(ui.scroll[NETWORK_SCROLL].offset > 0.);
+            draw(&mut ui, "guides-bottom");
+            ui.key(27, false, false, false);
+            ui.activate(Key::Network(Generate));
+            ui.activate(Key::Network(Share));
+            draw(&mut ui, "friends");
+            select(&mut ui);
+            draw(&mut ui, "share");
+            assert!(rx.try_recv().is_err());
+            ui.activate(Key::Network(Send));
+            let action = rx.try_recv().unwrap();
+            let Action::ShareNetwork { peer, credentials } = &action else {
+                panic!("missing share")
+            };
+            assert_eq!(peer, "1002");
+            assert!(
+                !credentials.password.is_empty()
+                    && !format!("{action:?}").contains(&credentials.password)
+            );
+            let mut accepted = m.clone();
+            accepted.network.received = Some(NetworkInvite {
+                sender: "Друг".into(),
+                name: credentials.name.clone(),
+                password: credentials.password.clone(),
+                sequence: 6,
+            });
+            assert!(!format!("{accepted:?}").contains(&credentials.password));
+            ui.update(accepted);
+            draw(&mut ui, "invite");
+            assert!(
+                ui.accessible_items()
+                    .iter()
+                    .all(|i| !i.name.contains(&credentials.password))
+            );
+            ui.activate(Key::Network(CopyPassword));
+            let mut copied = false;
+            ui.copy_network_value(|value| {
+                copied = value == credentials.password;
+                true
+            });
+            assert!(copied);
+            ui.key(27, false, false, false);
+            assert!(matches!(rx.try_recv(), Ok(Action::DismissInvite(6))));
+            assert!(rx.try_recv().is_err());
+        }
+    });
+}
+
+#[test]
+fn network_expansion_keeps_main_and_transfers_active() {
+    use NetworkKey::*;
+    let capture = std::env::var_os("LANMINECRAFT_UI_NETWORK").map(|_| qa_dir("inline"));
+    on_surface(|_| {
+        let mut m = model();
+        m.release = 569;
+        m.network.routes.push(Choice {
+            id: "vpn".into(),
+            label: "Radmin VPN".into(),
+        });
+        m.network.selected = "vpn".into();
+        m.network.status = "Сеть доступна. Steam подключён.".into();
+        m.steam_name = Some("Игрок".into());
+        m.recommended_gb = Some(8);
+        if capture.is_some() {
+            m.background = std::env::var_os("LANMINECRAFT_UI_BACKGROUND")
+                .unwrap()
+                .into();
+            m.changelog = history(569);
+        }
+        for (w, h, dpi) in [
+            (804., 521., 1f32),
+            (1024., 694., 1.25),
+            (820., 549., 1.5),
+            (820., 549., 2.),
+        ] {
+            let (pw, ph) = ((w * dpi).ceil() as u32, (h * dpi).ceil() as u32);
+            let (canvas, bitmap) = Canvas::offscreen(pw, ph, dpi, &m.background).unwrap();
+            let mut ui = Ui::new(m.clone(), channel().0);
+            let draw = |ui: &mut Ui| {
+                ui.draw(&canvas, w, h);
+                canvas.end().unwrap();
+            };
+            draw(&mut ui);
+            let header = hit(&ui, |k| *k == Key::Network(Open)).area;
+            click(&mut ui, header);
+            for amount in [0.05, 0.5, 1.] {
+                ui.reveal[4].value = amount;
+                draw(&mut ui);
+                assert_eq!(header, hit(&ui, |k| *k == Key::Network(Open)).area);
+            }
+            ui.motion = false;
+            ui.tick();
+            draw(&mut ui);
+            assert!(hit(&ui, |k| *k == Key::Library).enabled);
+            if let Some(out) = &capture {
+                dump_png(&bitmap, pw, ph, out, &format!("expanded-{dpi}"));
+            }
+            ui.wheel(header.x, header.y, -30.);
+            draw(&mut ui);
+            let world = hit(&ui, |k| *k == Key::Section(0));
+            click(&mut ui, world.area);
+            ui.tick();
+            draw(&mut ui);
+            assert!(ui.expanded[0] && ui.network.visible());
+            assert_eq!(world.area, hit(&ui, |k| *k == Key::Section(0)).area);
+            ui.wheel(header.x, header.y, 30.);
+            draw(&mut ui);
+            click(&mut ui, header);
+            ui.tick();
+            draw(&mut ui);
+            assert!(ui.expanded[0] && !ui.network.visible());
         }
     });
 }

@@ -183,6 +183,8 @@ impl Ui {
             1 => "Нет миров для передачи",
             3 => "Нет личных сборок для передачи",
             ROUTE => "Сеть недоступна",
+            FRIEND if items.is_empty() => "Нет доступных друзей",
+            FRIEND => "Выберите друга в Steam",
             4 if !items.is_empty() => "",
             _ => "Нет игроков в сети",
         };
@@ -202,7 +204,7 @@ impl Ui {
         self.chevron(
             c,
             rect(r.right() - 34., r.y, 32., r.h),
-            self.chevrons[if i == ROUTE { 10 } else { 3 + i }].value,
+            self.chevrons[if i >= ROUTE { 4 + i } else { 3 + i }].value,
             color,
         );
         self.hit(Key::Combo(i), r, active, &text);
@@ -391,9 +393,6 @@ impl Ui {
             self.library(c, w, h);
         } else {
             self.launcher(c, w, h, state);
-            if self.network.visible() {
-                self.draw_network(c, screen);
-            }
         }
         if self.popup.is_none()
             && self.time >= self.tip_time
@@ -414,6 +413,48 @@ impl Ui {
             c.outline(r, 8., BORDER);
             c.text(r.inset(12., 4.), &hit.tip, Caption, TEXT, Wrap);
         }
+    }
+    fn section(
+        &mut self,
+        c: &Canvas,
+        id: Key,
+        panel: Rect,
+        head: Rect,
+        title: &str,
+        rotation: f32,
+    ) {
+        c.fill(panel, 8., SURFACE);
+        c.outline(panel, 8., BORDER);
+        if self.hover == id || self.focus == id {
+            c.fill(
+                head,
+                8.,
+                if self.press == id {
+                    0x18000000
+                } else {
+                    0x0cffffff
+                },
+            );
+        }
+        c.text(head.inset(16., 0.), title, Button, TEXT, Left);
+        if id == Key::Network(NetworkKey::Open) && !self.network.visible() {
+            let route = self.route_name();
+            let width = c.metrics(route, Body, 4096.).0.ceil().min(head.w - 180.);
+            c.text(
+                rect(head.right() - 40. - width, head.y, width, head.h),
+                route,
+                Body,
+                MUTED,
+                Left,
+            );
+        }
+        self.chevron(
+            c,
+            rect(head.right() - 38., head.y, 34., head.h),
+            rotation,
+            TEXT,
+        );
+        self.hit(id, head, true, "");
     }
     fn launcher(&mut self, c: &Canvas, w: f32, h: f32, state: ControlState) {
         let main = ((w - 72.) * 2. / 3. * c.scale).round() / c.scale;
@@ -455,6 +496,44 @@ impl Ui {
         let label_width = if w < 960. { 56. } else { 72. };
         self.clip = body;
         c.push(body);
+        let gap = 1.;
+        let spacing = 8. + gap;
+        // Keep the four collapsed rows visible at minimum height.
+        let reserved = 148. + 3. * spacing + 2.;
+        let margin = if body.h >= reserved + 16. + 4. * 36. {
+            16.
+        } else {
+            8.
+        };
+        let header = (((body.h - reserved - margin) / 16.).floor() * 4.).clamp(36., 44.);
+        if self.network.visible() {
+            self.network.extent =
+                self.network_height(c, main - 32.) + 24. + c.scale.round() / c.scale;
+            // Like an accepted pack, an invitation or a page requested by the
+            // user is brought into view once. Opening the header stays anchored.
+            if self.network.reveal_page && self.reveal[4].value >= 1. {
+                let head_at = 149. + margin;
+                let delta = head_at + header + self.network.extent - body.h;
+                let min = delta.clamp(0., head_at);
+                let max = (delta + 3. * (header + spacing) + gap).clamp(min, head_at);
+                let scroll = &mut self.scroll[0];
+                if scroll.offset < min || scroll.offset > max {
+                    // Prefer landing on a whole settings row when a short
+                    // viewport needs to scroll to show the requested page.
+                    scroll.offset = [0., 53., 105., head_at]
+                        .into_iter()
+                        .filter(|v| (min..=max).contains(v))
+                        .min_by(|x, y| {
+                            (x - scroll.offset)
+                                .abs()
+                                .total_cmp(&(y - scroll.offset).abs())
+                        })
+                        .unwrap_or(min);
+                }
+                scroll.cancel_motion();
+                self.network.reveal_page = false;
+            }
+        }
         let y = body.y - self.scroll[0].shown();
         c.text(
             rect(24., y + 12., label_width, 20.),
@@ -481,7 +560,6 @@ impl Ui {
             editable,
         );
         // Preserve the collapsed layout throughout section animations.
-        let gap = 1.;
         let y = y + gap;
         c.text(
             rect(24., y + 64., label_width, 20.),
@@ -564,50 +642,53 @@ impl Ui {
             MUTED,
             Left,
         );
-        // Fit all four closed rows even in the 804 × 521 client. Size from
-        // the viewport alone so revealing transfer controls never shifts
-        // the settings or the network launcher above them.
-        let spacing = 8. + gap;
-        let reserved = 148. + 3. * spacing + 2. * gap;
-        let margin = if body.h >= reserved + 16. + 4. * 36. {
-            16.
-        } else {
-            8.
-        };
-        let header = (((body.h - reserved - margin) / 16.).floor() * 4.).clamp(36., 44.);
         let mut top = y + 148. + margin;
-        self.network_button(c, rect(24., top, main, header));
-        top += header + spacing;
+        let border = c.scale.round() / c.scale;
+        let head = rect(24., top, main, header);
+        let amount = self.reveal[4].value;
+        let network = rect(head.x, head.y, main, header + amount * self.network.extent);
+        self.section(
+            c,
+            Key::Network(NetworkKey::Open),
+            network,
+            head,
+            self.network_title(),
+            self.chevrons[12].value,
+        );
+        if amount > 0. && self.network.visible() {
+            c.push(network);
+            self.clip = body.clipped(network);
+            c.fade(self.clip, self.section_fade[4].value, || {
+                self.draw_network(
+                    c,
+                    rect(
+                        40.,
+                        head.bottom() + 8. + border,
+                        main - 32.,
+                        self.network.extent - 24. - border,
+                    ),
+                );
+            });
+            c.pop();
+            self.clip = body;
+        }
+        top += network.h + spacing;
         for (i, title) in ["Передача мира", "Передача сборки", "Передача логов"]
             .iter()
             .enumerate()
         {
             let amount = self.reveal[i].value;
-            let border = c.scale.round() / c.scale;
             let height = header + amount * (if i == 2 { 188. } else { 148. } + border);
             let panel = rect(24., top, main, height);
             let head = rect(24., top, main, header);
-            c.fill(panel, 8., SURFACE);
-            c.outline(panel, 8., BORDER);
-            if self.hover == Key::Section(i) || self.focus == Key::Section(i) {
-                c.fill(
-                    head,
-                    8.,
-                    if self.press == Key::Section(i) {
-                        0x18000000
-                    } else {
-                        0x0cffffff
-                    },
-                );
-            }
-            c.text(head.inset(16., 0.), title, Button, TEXT, Left);
-            self.chevron(
+            self.section(
                 c,
-                rect(head.right() - 38., head.y, 34., header),
+                Key::Section(i),
+                panel,
+                head,
+                title,
                 self.chevrons[i].value,
-                TEXT,
             );
-            self.hit(Key::Section(i), head, true, "");
             if i == 1 && self.reveal_incoming_pack && amount >= 1. {
                 let progress_y = head.bottom() + 8. + border + 88.;
                 let scroll = &mut self.scroll[0];

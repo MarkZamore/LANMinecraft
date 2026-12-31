@@ -3,70 +3,103 @@ use crate::scene::network::Page;
 use NetworkKey::*;
 
 impl Ui {
-    pub(super) fn network_button(&mut self, c: &Canvas, r: Rect) {
-        let id = Key::Network(Open);
-        self.surface(c, &id, r, true, false);
-        c.text(r.inset(16., 0.), "Сетевая игра", Button, TEXT, Left);
-        let name = self.route_name();
-        let width = c.metrics(name, Body, 4096.).0.ceil().min(r.w - 180.);
-        c.text(
-            rect(r.right() - 40. - width, r.y, width, r.h),
-            name,
-            Body,
-            MUTED,
-            Left,
-        );
-        self.chevron(c, rect(r.right() - 38., r.y, 34., r.h), 0., TEXT);
-        self.hit(id, r, true, "Выберите Steam, локальную сеть или VPN");
+    pub(super) fn network_height(&self, c: &Canvas, width: f32) -> f32 {
+        let lines = |s: &str| c.metrics(s, Caption, width).1.ceil();
+        match self.network.page {
+            Page::Closed => 0.,
+            Page::Settings => 132. + lines(self.network_help()) + 4. + lines(self.network_status()),
+            Page::Setup => lines(self.network_help()) + 176. + self.setup_feedback_height(),
+            Page::Confirm(_) => lines(self.network_help()) + 52.,
+            Page::Diagnostics => 204. + lines(self.probe_message()).max(48.),
+            Page::Guides => 260.,
+            Page::Share => 164. + lines(&self.model.network.share_status).max(48.),
+            Page::ReviewShare | Page::ReviewProbe => 132. + lines(self.network_help()),
+            Page::Invite(_) => 164. + lines(self.network_help()),
+        }
+    }
+    fn setup_feedback_height(&self) -> f32 {
+        if self.network.name.is_empty() && self.network.feedback.is_empty() {
+            0.
+        } else {
+            40.
+        }
     }
 
     fn network_control(&mut self, c: &Canvas, key: NetworkKey, r: Rect, enabled: bool) {
         self.button(c, Key::Network(key), r, &self.network_caption(key), enabled);
     }
 
-    pub(super) fn draw_network(&mut self, c: &Canvas, screen: Rect) {
-        self.hit.clear();
-        let page = self.network.page;
-        let height = if matches!(page, Page::Confirm(_)) {
-            228.
-        } else {
-            456.
-        };
-        let panel = rect(
-            ((screen.w - 600.) / 2.).round(),
-            ((screen.h - height) / 2.).round(),
-            600.,
-            height,
+    fn draw_network_rows(&mut self, c: &Canvas, viewport: Rect) {
+        let previous = self.clip;
+        self.clip = previous.clipped(viewport);
+        c.push(viewport);
+        let mut height = 0.;
+        for row in self.network_rows() {
+            let width = viewport.w - 40.;
+            let h = c.metrics(row, Paragraph, width).1.ceil();
+            let tile = rect(
+                viewport.x,
+                viewport.y + height - self.scroll[NETWORK_SCROLL].shown(),
+                viewport.w - 16.,
+                h + 16.,
+            );
+            if tile.bottom() > viewport.y && tile.y < viewport.bottom() {
+                c.framed(tile, SURFACE, BORDER);
+                c.text(tile.inset(12., 8.), row, Paragraph, TEXT, Wrap);
+            }
+            height += h + 24.;
+        }
+        c.pop();
+        self.clip = previous;
+        self.track(
+            c,
+            NETWORK_SCROLL,
+            viewport,
+            (height - 8.).max(0.),
+            rect(viewport.right() - 16., viewport.y, 16., viewport.h),
         );
-        c.fill(screen, 0., 0x99000000);
-        c.framed(panel, POPUP, BORDER);
-        let body = panel.inset(24., 24.);
-        let row = |y, height| rect(body.x, body.y + y, body.w, height);
+    }
+
+    pub(super) fn draw_network(&mut self, c: &Canvas, body: Rect) {
+        let page = self.network.page;
+        let row = |y, h| rect(body.x, body.y + y, body.w, h);
         let half = |y, right| {
+            let width = (body.w - 8.) * 0.5;
             rect(
-                body.x + if right { 280. } else { 0. },
+                body.x + if right { width + 8. } else { 0. },
                 body.y + y,
-                272.,
+                width,
                 36.,
             )
         };
-        let text = |y, h, s, color| c.text(row(y, h), s, Paragraph, color, Wrap);
+        let text = |y, h, s, color| c.text(row(y, h), s, Caption, color, Wrap);
+        let back = body.h - 36.;
         let ready = !self.model.network.busy;
-        c.text(row(0., 28.), self.network_title(), Heading, TEXT, Left);
         match page {
             Page::Closed => {}
             Page::Settings => {
-                text(40., 40., self.network_help(), MUTED);
-                self.combo(c, ROUTE, row(88., 44.), self.route_enabled());
+                c.text(rect(body.x, body.y, 72., 36.), "Сеть", Body, MUTED, Left);
+                self.combo(
+                    c,
+                    ROUTE,
+                    rect(body.x + 72., body.y, body.w - 176., 36.),
+                    self.route_enabled(),
+                );
+                self.network_control(
+                    c,
+                    Refresh,
+                    rect(body.right() - 96., body.y, 96., 36.),
+                    ready,
+                );
                 if self.model.network.selected.is_empty() {
                     text(
-                        148.,
-                        40.,
-                        "Чтобы играть через VPN, подключитесь к одной сети с друзьями и выберите её в списке.",
+                        44.,
+                        36.,
+                        "Для игры через VPN подключитесь к одной сети с друзьями и выберите её в списке.",
                         MUTED,
                     );
                 } else {
-                    let r = row(140., 36.);
+                    let r = row(44., 36.);
                     let id = Key::Network(ToggleSteam);
                     let enabled = self.route_enabled();
                     let fg = if enabled { TEXT } else { DISABLED };
@@ -90,46 +123,163 @@ impl Ui {
                         "Игроки с разными способами подключения смогут войти в один мир.",
                     );
                 }
-                text(196., 80., self.network_status(), TEXT);
-                self.network_control(c, Refresh, half(284., false), ready);
-                self.network_control(c, Check, half(284., true), ready);
-                self.network_control(c, Setup, row(328., 36.), true);
-                self.network_control(c, Back, row(372., 36.), true);
+                let third = (body.w - 16.) / 3.;
+                for (i, key) in [Check, Diagnostics, Setup].into_iter().enumerate() {
+                    self.network_control(
+                        c,
+                        key,
+                        rect(body.x + i as f32 * (third + 8.), body.y + 88., third, 36.),
+                        key != Check || ready,
+                    );
+                }
+                let info = c.metrics(self.network_help(), Caption, body.w).1.ceil();
+                text(132., info, self.network_help(), MUTED);
+                text(
+                    136. + info,
+                    body.h - 136. - info,
+                    self.network_status(),
+                    TEXT,
+                );
             }
             Page::Setup => {
-                text(40., 120., self.network_help(), MUTED);
+                let y = body.h - 168. - self.setup_feedback_height();
+                text(0., y - 8., self.network_help(), MUTED);
                 self.network_control(
                     c,
                     Installer(Vpn::Radmin),
-                    half(168., false),
+                    half(y, false),
                     self.route_enabled(),
                 );
                 self.network_control(
                     c,
                     Installer(Vpn::Hamachi),
-                    half(168., true),
+                    half(y, true),
                     self.route_enabled(),
                 );
-                self.network_control(c, Generate, row(220., 36.), true);
                 let created = !self.network.name.is_empty();
+                self.network_control(
+                    c,
+                    Generate,
+                    half(y + 44., false),
+                    !self.model.network.share_busy,
+                );
+                self.network_control(c, Share, half(y + 44., true), created);
                 if created {
-                    c.text(row(264., 20.), &self.network.name, Button, TEXT, Center);
+                    c.text(
+                        rect(body.x, body.y + y + 88., 132., 32.),
+                        &self.network.name,
+                        Button,
+                        TEXT,
+                        Left,
+                    );
                 }
-                self.network_control(c, CopyName, half(292., false), created);
-                self.network_control(c, CopyPassword, half(292., true), created);
                 c.text(
-                    row(336., 28.),
+                    rect(body.x + 140., body.y + y + 88., body.w - 140., 32.),
                     self.network.feedback,
                     Caption,
                     MUTED,
-                    Center,
+                    Wrap,
                 );
-                self.network_control(c, Back, row(372., 36.), true);
+                self.network_control(c, CopyName, half(back - 44., false), created);
+                self.network_control(c, CopyPassword, half(back - 44., true), created);
+                self.network_control(c, Guides, half(back, false), true);
+                self.network_control(c, Back, half(back, true), true);
             }
             Page::Confirm(vpn) => {
-                text(40., 88., self.network_help(), MUTED);
-                self.network_control(c, Back, half(144., false), true);
-                self.network_control(c, Confirm(vpn), half(144., true), self.route_enabled());
+                text(0., back - 16., self.network_help(), TEXT);
+                self.network_control(c, Back, half(back, false), true);
+                self.network_control(c, Confirm(vpn), half(back, true), self.route_enabled());
+            }
+            Page::Diagnostics => {
+                text(0., 32., self.network_help(), MUTED);
+                self.draw_network_rows(c, row(40., 112.));
+                self.combo(
+                    c,
+                    FRIEND,
+                    rect(body.x, body.y + 160., body.w - 224., 36.),
+                    self.local_route_available() && !self.model.network.probe_busy,
+                );
+                self.network_control(
+                    c,
+                    Review,
+                    rect(body.right() - 216., body.y + 160., 112., 36.),
+                    self.can_request(),
+                );
+                self.network_control(
+                    c,
+                    Back,
+                    rect(body.right() - 96., body.y + 160., 96., 36.),
+                    true,
+                );
+                text(204., body.h - 204., self.probe_message(), MUTED);
+            }
+            Page::Guides => {
+                text(0., 32., self.network_help(), MUTED);
+                self.draw_network_rows(c, row(40., 176.));
+                self.network_control(c, Back, row(back, 36.), true);
+            }
+            Page::Share => {
+                text(0., 40., self.network_help(), MUTED);
+                c.text(row(48., 20.), &self.network.name, Button, TEXT, Left);
+                self.combo(c, FRIEND, row(76., 36.), !self.model.network.share_busy);
+                text(120., body.h - 164., &self.model.network.share_status, TEXT);
+                self.network_control(c, Review, half(back, false), self.can_request());
+                self.network_control(c, Back, half(back, true), true);
+            }
+            Page::ReviewShare | Page::ReviewProbe => {
+                if let Some(friend) = self.selected_friend() {
+                    c.text(row(0., 20.), &friend.label, Button, TEXT, Left);
+                    c.text(
+                        row(24., 20.),
+                        &format!("Steam ID {}", friend.id),
+                        Body,
+                        TEXT,
+                        Left,
+                    );
+                }
+                if page == Page::ReviewShare {
+                    c.text(
+                        row(48., 20.),
+                        &format!("Сеть {}", self.network.name),
+                        Button,
+                        TEXT,
+                        Left,
+                    );
+                } else {
+                    c.text(row(48., 20.), self.route_name(), Button, TEXT, Left);
+                }
+                text(76., back - 88., self.network_help(), TEXT);
+                self.network_control(c, Back, half(back, false), true);
+                self.network_control(c, Send, half(back, true), self.can_request());
+            }
+            Page::Invite(_) => {
+                if let Some(invite) = &self.model.network.received {
+                    c.text(
+                        row(0., 20.),
+                        &format!("Отправитель {}", invite.sender),
+                        Button,
+                        TEXT,
+                        Left,
+                    );
+                    c.text(
+                        row(24., 20.),
+                        &format!("Сеть {}", invite.name),
+                        Body,
+                        TEXT,
+                        Left,
+                    );
+                }
+                text(52., body.h - 164., self.network_help(), MUTED);
+                self.network_control(c, CopyName, half(back - 68., false), true);
+                self.network_control(c, CopyPassword, half(back - 68., true), true);
+                c.text(
+                    row(back - 28., 20.),
+                    self.network.feedback,
+                    Caption,
+                    TEXT,
+                    Center,
+                );
+                self.network_control(c, Back, row(back, 36.), true);
             }
         }
     }

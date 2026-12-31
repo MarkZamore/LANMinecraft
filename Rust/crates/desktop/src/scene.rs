@@ -8,7 +8,7 @@ mod edit;
 mod network;
 mod render;
 use edit::Editor;
-use network::{NetworkKey, NetworkPanel, ROUTE};
+use network::{FRIEND, NETWORK_SCROLL, NetworkKey, NetworkPanel, ROUTE};
 #[cfg(test)]
 mod tests;
 
@@ -185,14 +185,14 @@ pub struct Ui {
     pub reset_previews: bool,
     maintenance_presented: bool,
     sent: Option<String>,
-    selected: [String; 7],
+    selected: [String; 8],
     network: NetworkPanel,
     expanded: [bool; 3],
     reveal_incoming_pack: bool,
     repositioned: bool,
-    reveal: [Motion; 4],
-    section_fade: [Motion; 4],
-    chevrons: [Motion; 11],
+    reveal: [Motion; 5],
+    section_fade: [Motion; 5],
+    chevrons: [Motion; 13],
     transitions: HashMap<String, f32>,
     hover: Key,
     press: Key,
@@ -209,7 +209,7 @@ pub struct Ui {
     offsets: HashMap<String, f32>,
     open: HashSet<String>,
     libraries: bool,
-    scroll: [Scroll; 7],
+    scroll: [Scroll; 8],
     clip: Rect,
     drag: f32,
     time: f32,
@@ -305,12 +305,18 @@ impl Ui {
     }
 
     pub fn update(&mut self, next: Model) {
+        let previous_invite = self
+            .model
+            .network
+            .received
+            .as_ref()
+            .map(|value| value.sequence);
         if next.maintenance != "100%" {
             self.maintenance_presented = false;
         }
         if next.pack_offers_accepted > self.model.pack_offers_accepted {
             self.deactivate();
-            self.network = NetworkPanel::default();
+            self.close_network();
             self.exit_card();
             self.catalog = false;
             self.expanded[1] = true;
@@ -372,6 +378,7 @@ impl Ui {
             self.press = Key::None;
         }
         self.model = next;
+        self.sync_network_panel(previous_invite);
         if self.network.visible() {
             self.refresh_routes();
         }
@@ -408,6 +415,7 @@ impl Ui {
             2 | 4 => &self.model.peers,
             3 => &self.model.personal,
             ROUTE => &self.network.routes,
+            FRIEND => &self.model.network.friends,
             _ => &self.model.diagnostic_peers,
         }
     }
@@ -475,8 +483,10 @@ impl Ui {
                 self.expanded[i]
             } else if i == 9 {
                 self.libraries
-            } else if i == 10 {
-                self.popup == Some(ROUTE)
+            } else if i == 12 {
+                self.network.visible()
+            } else if i >= 10 {
+                self.popup == Some(i - 4)
             } else {
                 self.popup == Some(i - 3)
             };
@@ -487,9 +497,11 @@ impl Ui {
             paint |= advance(value, opening, 0.12);
             *value > 0. && *value < 1.
         });
-        for i in 0..4 {
+        for i in 0..5 {
             let show = if i < 3 {
                 self.expanded[i]
+            } else if i == 4 {
+                self.network.visible()
             } else {
                 self.libraries
             };
@@ -621,12 +633,16 @@ impl Ui {
             4
         } else if self.notice.is_some() {
             5
-        } else if self.network.visible() {
-            return;
         } else if self.card.is_some() {
             3
         } else if self.catalog {
             2
+        } else if self.network.scrollable()
+            && self.scroll[NETWORK_SCROLL].max > 0.
+            && self.scroll[0].clip.contains(x, y)
+            && self.scroll[NETWORK_SCROLL].clip.contains(x, y)
+        {
+            NETWORK_SCROLL
         } else if self.scroll[6].max > 0. && matches!(self.find(x, y), Key::Draft | Key::Bar(6)) {
             6
         } else if self.scroll[1].clip.contains(x, y) {
@@ -664,6 +680,9 @@ impl Ui {
             }
             Key::Library => {
                 self.catalog = !self.catalog;
+                if self.network.watching() {
+                    self.send(Action::WatchNetwork(!self.catalog));
+                }
                 self.focus = Key::None;
             }
             Key::Back => self.exit_card(),
@@ -692,6 +711,7 @@ impl Ui {
                 }
                 self.popup = Some(i);
                 self.scroll[0].cancel_motion();
+                self.scroll[NETWORK_SCROLL].cancel_motion();
                 let y = (self.selected_index(i).unwrap_or(0) as f32 * 36. - 108.).max(0.);
                 self.scroll[4] = Scroll {
                     target: y,
@@ -904,7 +924,14 @@ impl Ui {
             return;
         }
         match vk {
-            27 if self.network.visible() => self.network_action(NetworkKey::Back),
+            27 if !self.catalog && self.network.visible() => self.network_action(NetworkKey::Back),
+            38 | 40
+                if !self.catalog
+                    && self.network.scrollable()
+                    && !matches!(self.focus, Key::Combo(_)) =>
+            {
+                self.scroll[NETWORK_SCROLL].wheel(if vk == 38 { 1. } else { -1. }, self.motion)
+            }
             27 if self.card.is_some() => self.exit_card(),
             27 if self.catalog => self.catalog = false,
             33 | 34 => self.wheel(

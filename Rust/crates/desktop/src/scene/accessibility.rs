@@ -83,12 +83,9 @@ impl Ui {
 
     pub(crate) fn accessible_items(&self) -> Vec<Item> {
         let mut items = Vec::new();
-        if self.network.visible() && self.popup.is_none() && self.notice.is_none() {
-            let detail = if self.network.page == network::Page::Settings {
-                self.network_status()
-            } else {
-                self.network.feedback
-            };
+        if !self.catalog && self.network.visible() && self.popup.is_none() && self.notice.is_none()
+        {
+            let detail = self.network_detail();
             items.push(Item {
                 name: format!(
                     "{}\n{}\n{}",
@@ -165,9 +162,7 @@ impl Ui {
                 Key::Skin => "Выбрать скин".into(),
                 Key::Preset => "Пресет управления".into(),
                 Key::Network(control) => {
-                    if *control == NetworkKey::ToggleSteam {
-                        target = self.model.network.selected.clone();
-                    }
+                    target = self.network_target(*control);
                     self.network_caption(*control)
                 }
                 Key::Update => "Обновить".into(),
@@ -182,7 +177,8 @@ impl Ui {
                             "Сборка",
                             "Игрок",
                             "Кому",
-                            "Способ подключения"
+                            "Способ подключения",
+                            "Друг в Steam",
                         ][*i],
                         hit.tip
                     )
