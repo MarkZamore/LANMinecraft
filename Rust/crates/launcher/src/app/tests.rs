@@ -1004,7 +1004,13 @@ async fn clean_profile_only_materializes_on_explicit_disk_use() -> Result<()> {
         app.service.take();
     } else {
         app.persist_first_session()?;
+        app.first_play = Some(false);
+        app.model.preparing = true;
+        app.model.play = progress("Проверка Steam", None);
+        assert_eq!(app.finish_steam_check(), Some(false));
+        assert_eq!(app.finish_steam_check(), None);
     }
+    assert!(!app.model.play.dots && app.model.play.fraction.is_none());
     while app.tasks > 0 {
         queue.recv_timeout(Duration::from_secs(10))?(&mut app)?;
     }

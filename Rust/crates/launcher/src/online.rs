@@ -146,10 +146,7 @@ impl Controller {
                 self.bind_account(Some(account));
                 self.network = Some(network);
                 self.publish();
-                let first_play = self.first_play.take();
-                if first_play.is_some() {
-                    self.model.preparing = false;
-                }
+                let first_play = self.finish_steam_check();
                 if needs_reload {
                     self.reload()?;
                 }
@@ -158,8 +155,7 @@ impl Controller {
                 }
             }
             OnlineEvent::Offline(message) => {
-                if self.first_play.take().is_some() {
-                    self.model.preparing = false;
+                if self.finish_steam_check().is_some() {
                     self.notice("Включите Steam", &message);
                 }
                 self.model.steam_hint = message;

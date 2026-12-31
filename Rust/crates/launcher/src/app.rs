@@ -72,7 +72,7 @@ pub(crate) struct Controller {
     // Keep file guards alive until after Steam shutdown.
     prepared: Option<Prepared>,
     pending_install: bool,
-    pub(crate) first_play: Option<bool>,
+    first_play: Option<bool>,
     pub tx: Queue,
     pub workers: Handle,
     pub stop: Arc<AtomicBool>,
@@ -522,6 +522,13 @@ impl Controller {
             self.model.play = progress("Проверка Steam", None);
         }
         Ok(())
+    }
+
+    pub(crate) fn finish_steam_check(&mut self) -> Option<bool> {
+        let editing_name = self.first_play.take()?;
+        self.model.preparing = false;
+        self.model.play = Progress::default();
+        Some(editing_name)
     }
 
     pub(crate) fn resume_first_play(&mut self, editing_name: bool) -> Result<()> {
