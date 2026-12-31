@@ -5,8 +5,10 @@ use std::{
 };
 pub(crate) mod accessibility;
 mod edit;
+mod network;
 mod render;
 use edit::Editor;
+use network::{NetworkKey, NetworkPanel, ROUTE};
 #[cfg(test)]
 mod tests;
 
@@ -24,6 +26,7 @@ pub enum Key {
     Skin,
     Preset,
     Update,
+    Network(NetworkKey),
     Combo(usize),
     Choice(usize, String),
     Trash(usize),
@@ -182,13 +185,14 @@ pub struct Ui {
     pub reset_previews: bool,
     maintenance_presented: bool,
     sent: Option<String>,
-    selected: [String; 6],
+    selected: [String; 7],
+    network: NetworkPanel,
     expanded: [bool; 3],
     reveal_incoming_pack: bool,
     repositioned: bool,
     reveal: [Motion; 4],
     section_fade: [Motion; 4],
-    chevrons: [Motion; 10],
+    chevrons: [Motion; 11],
     transitions: HashMap<String, f32>,
     hover: Key,
     press: Key,
@@ -235,6 +239,7 @@ impl Ui {
             draft: String::new(),
             sent: None,
             selected: Default::default(),
+            network: NetworkPanel::default(),
             expanded: [false; 3],
             reveal_incoming_pack: false,
             repositioned: false,
@@ -305,6 +310,7 @@ impl Ui {
         }
         if next.pack_offers_accepted > self.model.pack_offers_accepted {
             self.deactivate();
+            self.network = NetworkPanel::default();
             self.exit_card();
             self.catalog = false;
             self.expanded[1] = true;
@@ -359,7 +365,16 @@ impl Ui {
             self.history_rows.clear();
         }
         self.close |= next.close;
+        if self.network.visible()
+            && (self.model.network.selected != next.network.selected
+                || self.model.network.allow_steam != next.network.allow_steam)
+        {
+            self.press = Key::None;
+        }
         self.model = next;
+        if self.network.visible() {
+            self.refresh_routes();
+        }
         self.selected[0].clone_from(&self.model.selected_pack);
         self.selected[1].clone_from(&self.model.selected_world);
         for i in 0..6 {
@@ -392,6 +407,7 @@ impl Ui {
             1 => &self.model.worlds,
             2 | 4 => &self.model.peers,
             3 => &self.model.personal,
+            ROUTE => &self.network.routes,
             _ => &self.model.diagnostic_peers,
         }
     }
@@ -459,6 +475,8 @@ impl Ui {
                 self.expanded[i]
             } else if i == 9 {
                 self.libraries
+            } else if i == 10 {
+                self.popup == Some(ROUTE)
             } else {
                 self.popup == Some(i - 3)
             };
@@ -603,6 +621,8 @@ impl Ui {
             4
         } else if self.notice.is_some() {
             5
+        } else if self.network.visible() {
+            return;
         } else if self.card.is_some() {
             3
         } else if self.catalog {
@@ -664,6 +684,7 @@ impl Ui {
             }
             Key::Skin => self.pick_skin = true,
             Key::Preset => self.send(Action::ApplyPreset),
+            Key::Network(action) => self.network_action(action),
             Key::Update => self.send(Action::Update),
             Key::Combo(i) => {
                 if self.popup.take() == Some(i) || self.items(i).is_empty() {
@@ -682,8 +703,12 @@ impl Ui {
                 if self.popup == Some(i) && self.items(i).iter().any(|item| item.id == id) {
                     self.popup = None;
                     let changed = self.selected[i] != id;
-                    self.selected[i] = id.clone();
-                    if changed && i == 0 {
+                    if changed && i != ROUTE {
+                        self.selected[i] = id.clone();
+                    }
+                    if changed && i == ROUTE {
+                        self.select_route(id);
+                    } else if changed && i == 0 {
                         self.send(Action::SelectPack(id));
                     } else if changed && i == 1 {
                         self.send(Action::SelectWorld(id));
@@ -879,6 +904,7 @@ impl Ui {
             return;
         }
         match vk {
+            27 if self.network.visible() => self.network_action(NetworkKey::Back),
             27 if self.card.is_some() => self.exit_card(),
             27 if self.catalog => self.catalog = false,
             33 | 34 => self.wheel(

@@ -18,6 +18,7 @@ public sealed class IdentityAdapterSteamDiscoveryBehaviorTests
                 Path.Combine(common, "lib", "asm-tree-9.8.jar"));
             var arguments = new List<string> { "--release", "17", "-encoding", "UTF-8", "-cp", classPath, "-d", root,
                 Path.Combine(common, "PortableSteamDiscoveryHooks.java"), Path.Combine(common, "PortableSteamDiscoveryTransformer.java"),
+                Path.Combine(common, "PortableDirectListenerTransformer.java"),
                 Path.Combine(common, "PortableSteamLanEntryTransformer.java") };
             arguments.AddRange(Directory.EnumerateFiles(fixture, "*.java").Order(StringComparer.Ordinal));
             await Run("javac", arguments.ToArray());
@@ -25,6 +26,7 @@ public sealed class IdentityAdapterSteamDiscoveryBehaviorTests
             var output = await Run("java", "-Xverify:all", "-Dfile.encoding=UTF-8", "-cp", root + Path.PathSeparator + classPath,
                 "SteamDiscoveryBehaviorProbe");
             Assert.Contains("PASS: actual discovery hooks list one Steam world", output, StringComparison.Ordinal);
+            Assert.Contains("PASS: hybrid route and loopback policy", output, StringComparison.Ordinal);
             foreach (var version in new[] { "26.1", "26.2", "26.3" })
                 Assert.Contains($"PASS: {version} native publication announces a world once through both entry points", output, StringComparison.Ordinal);
             var adapter = Path.Combine(root, "native-preflight-adapter.jar");

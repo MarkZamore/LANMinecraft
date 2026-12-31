@@ -92,7 +92,49 @@ async fn play_priority_exit_trusts_child_and_retries_unreadable_sessions_on_wait
     assert!(checks.next().is_none());
 }
 
+fn direct_args(
+    adapter: &crate::net_adapters::Adapter,
+    allow_steam: bool,
+    exe: &Path,
+) -> Result<Vec<String>> {
+    let bind = match adapter.ip {
+        std::net::IpAddr::V6(ip) if ip.is_unicast_link_local() => format!("{ip}%{}", adapter.index),
+        ip => ip.to_string(),
+    };
+    let name = adapter.name.trim();
+    ensure!(
+        !name.is_empty() && !name.chars().any(char::is_control),
+        "Некорректное название сети"
+    );
+    Ok(vec![
+        format!("-Dlanminecraft.route={name}"),
+        format!("-Dlanminecraft.allowSteam={allow_steam}"),
+        format!("-Dlanminecraft.bind={bind}"),
+        format!("-Dlanminecraft.exe={}", exe.display()),
+    ])
+}
+#[test]
+fn scoped_address_uses_the_selected_local_interface() {
+    let selected = crate::net_adapters::Adapter {
+        id: "id".into(),
+        name: "Сеть 2".into(),
+        ip: "fe80::3".parse().unwrap(),
+        index: 7,
+    };
+    assert_eq!(
+        direct_args(&selected, false, Path::new("C:/Игры 2/app.exe")).unwrap(),
+        [
+            "-Dlanminecraft.route=Сеть 2",
+            "-Dlanminecraft.allowSteam=false",
+            "-Dlanminecraft.bind=fe80::3%7",
+            "-Dlanminecraft.exe=C:/Игры 2/app.exe"
+        ]
+    );
+}
+
 struct Job {
+    route: Option<crate::net_adapters::Adapter>,
+    allow_steam: bool,
     tx: Queue,
     mc: PathBuf,
     http: Http,
@@ -103,7 +145,11 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 impl Job {
-    async fn start(self) -> Result<Started> {
+    async fn start(mut self) -> Result<Started> {
+        if let Some(adapter) = self.route.as_mut() {
+            *adapter = adapter.resolve(&crate::net_adapters::list()?)?;
+            adapter.check()?;
+        }
         let captions = Captions::new(self.tx.clone());
         let pack = self
             .library
@@ -156,6 +202,12 @@ impl Job {
                 heap,
             );
             req.access_token = lm_steam::session_token(id, &nickname);
+            if let Some(adapter) = &self.route {
+                adapter.check()?;
+                req.extra_jvm = direct_args(adapter, self.allow_steam, &std::env::current_exe()?)?;
+                req.extra_jvm
+                    .push(format!("-Dlanminecraft.packHash={}", pack.hash));
+            }
             req.release = release;
             req.http = Some(self.http.clone());
             req.cancel = self.cancel.clone();
@@ -174,6 +226,11 @@ impl Job {
                 Ok(())
             });
             let latest = confirmed.await.context("Изменился аккаунт Steam")?;
+            if let Some(adapter) = &self.route {
+                adapter.check().context(
+                    "Сеть изменилась во время запуска. Проверьте подключение и повторите запуск.",
+                )?;
+            }
             if latest.0 == nickname && latest.1 == heap {
                 break (prepared, context);
             }
@@ -269,7 +326,16 @@ impl Controller {
             self.commit_name(&name)?;
         }
         self.launch_cancel = Arc::default();
+        ensure!(
+            !self.model.network.busy,
+            "Дождитесь окончания проверки сети"
+        );
         let job = Job {
+            route: serde_json::from_value(self.settings.data["lanRoute"].clone())
+                .context("Выберите сетевое подключение заново")?,
+            allow_steam: self.settings.data["lanAllowSteam"]
+                .as_bool()
+                .unwrap_or(true),
             tx: self.tx.clone(),
             mc: self.mc.clone(),
             library: self.library.clone(),

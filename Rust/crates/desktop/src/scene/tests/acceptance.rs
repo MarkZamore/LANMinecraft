@@ -704,3 +704,231 @@ fn expanding_a_section_does_not_move_controls_above_it() {
         }
     });
 }
+
+#[test]
+fn network_route_selects_stable_adapter_and_requires_explicit_install() {
+    use NetworkKey::*;
+    on_surface(|canvas| {
+        let (tx, rx) = channel();
+        let mut m = model();
+        m.network.routes.push(Choice {
+            id: "guid-a".into(),
+            label: "Radmin VPN".into(),
+        });
+        let mut ui = Ui::new(m.clone(), tx);
+        let redraw = |ui: &mut Ui| {
+            ui.draw(canvas, 804., 521.);
+            canvas.end().unwrap();
+        };
+        let press = |ui: &mut Ui, key| {
+            redraw(ui);
+            let area = hit(ui, |k| *k == key).area;
+            click(ui, area);
+        };
+        press(&mut ui, Key::Network(Open));
+        assert!(matches!(rx.try_recv(), Ok(Action::RefreshNetwork)));
+        redraw(&mut ui);
+        assert!(ui.hit.iter().all(|h| h.id != Key::Play));
+        assert!(ui.model.network.allow_steam);
+        assert_eq!(ui.route_name(), "Steam");
+        press(&mut ui, Key::Combo(ROUTE));
+        assert_eq!(ui.popup, Some(ROUTE));
+        ui.key(40, false, false, false);
+        assert!(
+            matches!(rx.try_recv(),Ok(Action::SelectNetwork{id,allow_steam:true}) if id=="guid-a")
+        );
+        m.network.selected = "guid-a".into();
+        ui.update(m.clone());
+        assert_eq!(ui.route_name(), "Radmin VPN");
+        press(&mut ui, Key::Network(ToggleSteam));
+        assert!(
+            matches!(rx.try_recv(),Ok(Action::SelectNetwork{id,allow_steam:false}) if id=="guid-a")
+        );
+        press(&mut ui, Key::Network(Check));
+        assert!(matches!(rx.try_recv(), Ok(Action::CheckNetwork)));
+        press(&mut ui, Key::Combo(ROUTE));
+        m.network.routes.clear();
+        ui.update(m.clone());
+        ui.activate(Key::Choice(ROUTE, "guid-a".into()));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.route_name(), "Сеть недоступна");
+        ui.key(27, false, false, false);
+        press(&mut ui, Key::Network(Setup));
+        assert!(canvas.metrics(ui.network_help(), Font::Paragraph, 552.).1 <= 120.);
+        press(&mut ui, Key::Network(Generate));
+        assert!(ui.network.name.starts_with("MC-"));
+        press(&mut ui, Key::Network(CopyPassword));
+        let mut copied = String::new();
+        ui.copy_network_value(|s| {
+            copied = s.into();
+            true
+        });
+        assert_eq!(copied.len(), 20);
+        assert!(
+            ui.accessible_items()
+                .iter()
+                .all(|v| !v.name.contains(&copied) && !v.hint.contains(&copied))
+        );
+        press(&mut ui, Key::Network(Installer(Vpn::Radmin)));
+        ui.key(27, false, false, false);
+        assert!(rx.try_recv().is_err());
+        press(&mut ui, Key::Network(Installer(Vpn::Hamachi)));
+        ui.activate(Key::Network(Confirm(Vpn::Radmin)));
+        assert!(rx.try_recv().is_err());
+        press(&mut ui, Key::Network(Confirm(Vpn::Hamachi)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::InstallVpn(Vpn::Hamachi))
+        ));
+        ui.key(27, false, false, false);
+        assert!(!ui.network.visible() && ui.network.name.is_empty());
+    });
+}
+
+#[test]
+fn network_panel_keeps_steam_and_busy_state_at_all_scales() {
+    use NetworkKey::*;
+    on_surface(|_| {
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let (canvas, _bitmap) = Canvas::offscreen(
+                (820. * dpi) as u32,
+                (560. * dpi) as u32,
+                dpi,
+                std::path::Path::new(""),
+            )
+            .unwrap();
+            let mut m = model();
+            m.running = true;
+            m.network.selected = "vpn".into();
+            m.network.routes.push(Choice {
+                id: "vpn".into(),
+                label: "Виртуальная сеть".into(),
+            });
+            let (tx, rx) = channel();
+            let mut ui = Ui::new(m, tx);
+            ui.activate(Key::Network(Open));
+            assert!(matches!(rx.try_recv(), Ok(Action::RefreshNetwork)));
+            ui.draw(&canvas, 820., 560.);
+            canvas.end().unwrap();
+            assert!(!hit(&ui, |k| *k == Key::Combo(ROUTE)).enabled);
+            assert!(!hit(&ui, |k| *k == Key::Network(ToggleSteam)).enabled);
+            assert!(hit(&ui, |k| *k == Key::Network(Check)).enabled);
+            ui.activate(Key::Network(Setup));
+            assert!(canvas.metrics(ui.network_help(), Font::Paragraph, 552.).1 <= 120.);
+            ui.draw(&canvas, 820., 560.);
+            canvas.end().unwrap();
+            assert!(!hit(&ui, |k| *k == Key::Network(Installer(Vpn::Hamachi))).enabled);
+            assert!(rx.try_recv().is_err());
+        }
+    });
+}
+
+#[test]
+fn network_list_owns_scroll_and_recovers_focus_after_refresh() {
+    use NetworkKey::*;
+    let capture = std::env::var_os("LANMINECRAFT_UI_NETWORK").map(|_| qa_dir("network"));
+    on_surface(|_| {
+        let mut m = model();
+        if capture.is_some() {
+            m.background = std::env::var_os("LANMINECRAFT_UI_BACKGROUND")
+                .unwrap()
+                .into();
+            m.changelog = history(568);
+            m.steam_name = Some("MarkZamore".into());
+            m.recommended_gb = Some(10);
+        }
+        m.network = Network {
+            selected: "1".into(),
+            status: "Radmin VPN · 26.1.2.3\nSteam подключён. Вход через Steam разрешён.".into(),
+            routes: (1..=24)
+                .map(|n| Choice {
+                    id: n.to_string(),
+                    label: match n {
+                        1 => "Radmin VPN".into(),
+                        2 => "Hamachi".into(),
+                        3 => "Wi-Fi".into(),
+                        _ => format!("Ethernet {n}"),
+                    },
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for dpi in [1f32, 1.25, 1.5, 2.] {
+            let (w, h) = (804., 521.);
+            let (pw, ph) = ((w * dpi).ceil() as u32, (h * dpi).ceil() as u32);
+            let (canvas, bitmap) = Canvas::offscreen(pw, ph, dpi, &m.background).unwrap();
+            let draw = |ui: &mut Ui, scene: &str| {
+                ui.draw(&canvas, w, h);
+                canvas.end().unwrap();
+                if let Some(output) = &capture {
+                    dump_png(&bitmap, pw, ph, output, &format!("{scene}-{dpi}"));
+                }
+            };
+            let (tx, rx) = channel();
+            let mut ui = Ui::new(m.clone(), tx);
+            ui.motion = false;
+            draw(&mut ui, "launcher");
+            let network = hit(&ui, |k| *k == Key::Network(Open));
+            assert_eq!(ui.scroll[0].max, 0.);
+            for section in 0..3 {
+                let transfer = hit(&ui, |k| *k == Key::Section(section));
+                assert_eq!(transfer.area.h, network.area.h);
+                assert_eq!(transfer.area.x, network.area.x);
+                assert_eq!(transfer.area.w, network.area.w);
+            }
+            click(&mut ui, network.area);
+            assert!(matches!(rx.try_recv(), Ok(Action::RefreshNetwork)));
+            draw(&mut ui, "settings");
+            ui.activate(Key::Combo(ROUTE));
+            let (anchor, height) = ui.dropdown_anchor().unwrap();
+            let origin = rect(anchor.x, anchor.bottom(), anchor.w, height);
+            ui.dropdown(&canvas, origin);
+            canvas.end().unwrap();
+            let cursor = (origin.x + 24., origin.y + 60.);
+            ui.pointer(cursor.0, cursor.1);
+            ui.wheel(cursor.0, cursor.1, -3.);
+            assert!(ui.scroll[4].offset > 0.);
+            assert_eq!(ui.scroll[0].offset, 0.);
+            ui.key(27, false, false, false);
+            assert_eq!(ui.focus, Key::Combo(ROUTE));
+            ui.activate(Key::Network(ToggleSteam));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Action::SelectNetwork {
+                    allow_steam: false,
+                    ..
+                })
+            ));
+            let mut changed = m.clone();
+            changed.network.allow_steam = false;
+            changed.network.busy = true;
+            changed.network.status = "Проверяем сетевые подключения…".into();
+            ui.update(changed.clone());
+            draw(&mut ui, "busy");
+            assert!(!hit(&ui, |k| *k == Key::Network(ToggleSteam)).enabled);
+            changed.network.busy = false;
+            changed.network.status = "Radmin VPN · 26.1.2.3".into();
+            ui.update(changed);
+            draw(&mut ui, "local");
+            let toggle = hit(&ui, |k| *k == Key::Network(ToggleSteam));
+            click(&mut ui, toggle.area);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Action::SelectNetwork {
+                    allow_steam: true,
+                    ..
+                })
+            ));
+            ui.activate(Key::Network(Setup));
+            draw(&mut ui, "setup");
+            ui.activate(Key::Network(Generate));
+            draw(&mut ui, "generated");
+            ui.activate(Key::Network(Installer(Vpn::Radmin)));
+            draw(&mut ui, "radmin");
+            ui.key(27, false, false, false);
+            ui.activate(Key::Network(Installer(Vpn::Hamachi)));
+            draw(&mut ui, "hamachi");
+            assert!(rx.try_recv().is_err());
+        }
+    });
+}

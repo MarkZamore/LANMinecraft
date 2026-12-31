@@ -26,10 +26,15 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 windows-sys-extension = { package = "windows", version = "0.62", features = ["Win32_Graphics_Dxgi"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util", "io-std"] }
 futures-util = "0.3"
 zip.workspace = true
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Environment", "Win32_System_LibraryLoader"] }
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+ring = "0.17"
+base64 = "0.22"
+subtle = "2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Environment", "Win32_System_LibraryLoader","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Networking_WinSock","Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust","Win32_Security_Cryptography","Win32_System_Registry"] }
 
 [build-dependencies]
 winresource = "0.1"

@@ -540,6 +540,19 @@ pub fn command(
             .map(str::trim)
             .filter(|s| s.starts_with('-'))
         {
+            ensure!(
+                !matches!(
+                    property(option),
+                    Some(
+                        "lanminecraft.route"
+                            | "lanminecraft.bind"
+                            | "lanminecraft.exe"
+                            | "lanminecraft.packHash"
+                            | "lanminecraft.allowSteam"
+                    )
+                ),
+                "Параметры подключения задаются в разделе «Сетевая игра»"
+            );
             if seen.insert(option) {
                 overrides.push(option.to_owned());
             }

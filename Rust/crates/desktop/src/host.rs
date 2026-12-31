@@ -370,12 +370,29 @@ fn choose_skin(hwnd: HWND) -> WinResult<PathBuf> {
     }
 }
 
-fn clipboard(hwnd: HWND, write: Option<&str>) -> Option<String> {
+fn clipboard(hwnd: HWND, write: Option<&str>, private: bool) -> Option<String> {
     unsafe {
         OpenClipboard(Some(hwnd)).ok()?;
         let result = (|| {
             let format = CF_UNICODETEXT.0 as u32;
             if let Some(text) = write {
+                if private {
+                    // Tell Windows not to add credentials to clipboard history
+                    // or sync them to other devices. Fail closed on error.
+                    let flag = RegisterClipboardFormatW(w!(
+                        "ExcludeClipboardContentFromMonitorProcessing"
+                    ));
+                    if flag == 0 {
+                        return None;
+                    }
+                    let marker = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4).ok()?;
+                    if EmptyClipboard().is_err()
+                        || SetClipboardData(flag, Some(HANDLE(marker.0))).is_err()
+                    {
+                        let _ = GlobalFree(Some(marker));
+                        return None;
+                    }
+                }
                 let data: Vec<_> = text.encode_utf16().chain([0]).collect();
                 let memory = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2).ok()?;
                 let target = GlobalLock(memory) as *mut u16;
@@ -385,7 +402,7 @@ fn clipboard(hwnd: HWND, write: Option<&str>) -> Option<String> {
                 }
                 std::ptr::copy_nonoverlapping(data.as_ptr(), target, data.len());
                 let _ = GlobalUnlock(memory);
-                if EmptyClipboard().is_err()
+                if (!private && EmptyClipboard().is_err())
                     || SetClipboardData(format, Some(HANDLE(memory.0))).is_err()
                 {
                     let _ = GlobalFree(Some(memory));
@@ -731,13 +748,13 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 let ctrl = held(VK_CONTROL);
                 match w.0 {
                     86 if ctrl => {
-                        if let Some(text) = clipboard(hwnd, None) {
+                        if let Some(text) = clipboard(hwnd, None, false) {
                             app.ui.input(&text.replace("\r\n", "\n"));
                         }
                     }
                     67 | 88 if ctrl => {
                         if let Some(text) = app.ui.selected_text()
-                            && clipboard(hwnd, Some(text)).is_some()
+                            && clipboard(hwnd, Some(text), false).is_some()
                             && w.0 == 88
                         {
                             app.ui.input("");
@@ -807,6 +824,8 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 return DefWindowProcW(hwnd, msg, w, l);
             }
         }
+        app.ui
+            .copy_network_value(|value| clipboard(hwnd, Some(value), true).is_some());
         if !app.ui.list_open() {
             app.popup.take();
         }

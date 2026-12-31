@@ -7,6 +7,34 @@ pub struct Choice {
     pub label: String,
 }
 
+/// The empty route is Steam. Adapter identifiers, never list positions, travel
+/// back to the launcher when the user selects a different network.
+#[derive(Clone, Debug)]
+pub struct Network {
+    pub routes: Vec<Choice>,
+    pub selected: String,
+    pub allow_steam: bool,
+    pub status: String,
+    pub busy: bool,
+}
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            routes: Vec::new(),
+            selected: String::new(),
+            allow_steam: true,
+            status: String::new(),
+            busy: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vpn {
+    Radmin,
+    Hamachi,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ModNode {
     pub name: String,
@@ -113,6 +141,7 @@ pub struct Model {
     pub diagnostic_peers: Vec<Choice>,
     pub steam_name: Option<String>,
     pub steam_hint: String,
+    pub network: Network,
     pub changelog: Arc<[(String, String)]>,
     pub library: Arc<[Card]>,
     pub loading_library: bool,
@@ -160,6 +189,13 @@ pub enum Action {
     SetMemory(u32),
     SelectSkin(PathBuf),
     ApplyPreset,
+    RefreshNetwork,
+    CheckNetwork,
+    SelectNetwork {
+        id: String,
+        allow_steam: bool,
+    },
+    InstallVpn(Vpn),
     ToggleMembership(String),
     RemovePack(String),
     RemovePersonal(String),

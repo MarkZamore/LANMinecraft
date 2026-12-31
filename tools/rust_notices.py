@@ -37,6 +37,10 @@ def collect() -> bytes:
         files = sorted(p for p in Path(pkg["manifest_path"]).parent.iterdir()
                        if p.is_file() and p.name.lower().startswith(
                            ("licen", "copying", "notice", "copyright", "third-party", "authors")))
+        # yasna 0.5.2 omits both files from the archive. Its published
+        # .cargo_vcs_info.json points to qnighy/yasna.rs@b7e65f9a4c317494cce2d18ea02b3d6eaaea7985.
+        if label == "yasna 0.5.2" and not files:
+            files = [ROOT.parent / "tools/notices/yasna-0.5.2/LICENSE-MIT"]
         if not files:
             raise ValueError(f"Missing notices for {label}")
         lines.append(f"{label}   {pkg['license']}")

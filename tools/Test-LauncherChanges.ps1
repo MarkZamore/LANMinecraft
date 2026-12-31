@@ -59,6 +59,11 @@ try {
         if ($LASTEXITCODE) {throw 'Notices failed'}
     }
     Invoke-LauncherRustTests -Plan $plan
+    if ($plan.Full -or ('lanminecraft' -in $plan.Packages -and !$plan.Filters['lanminecraft'])) {
+        Invoke-CargoChecked build --locked -p lanminecraft
+        python -B ../tools/test_hybrid_transport.py "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/debug/LANMinecraft.exe"
+        if ($LASTEXITCODE) {throw 'Hybrid transport tests failed'}
+    }
     if ($RustTestsOnly -and $env:GITHUB_ACTIONS -eq 'true' -and $env:GITHUB_OUTPUT) {
         "updater=$($plan.Updater.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
     }

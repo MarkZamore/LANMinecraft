@@ -495,6 +495,7 @@ impl RunningGame {
         if let Some(dir) = &self.notice_directory {
             for name in [
                 "session.json",
+                "portable-direct-agent.jar",
                 "notices.properties",
                 "style.properties",
                 "Roboto-Regular.ttf",

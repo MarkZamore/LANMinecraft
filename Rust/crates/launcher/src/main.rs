@@ -1,10 +1,15 @@
 #![windows_subsystem = "windows"]
 #[cfg(feature = "desktop")]
 mod app;
+mod direct;
 #[cfg(feature = "desktop")]
 mod maintenance;
 mod memory;
 mod native;
+#[cfg(feature = "desktop")]
+mod net_adapters;
+#[cfg(feature = "desktop")]
+mod net_setup;
 #[cfg(feature = "desktop")]
 mod online;
 mod settings;
@@ -17,6 +22,9 @@ const COMMIT: &str = env!("LAUNCHER_COMMIT");
 const RELEASE: &str = env!("LAUNCHER_RELEASE");
 
 fn main() {
+    if let Some(role) = direct::role(env::args_os().nth(1).as_deref()) {
+        std::process::exit(direct::run(role));
+    }
     if let Some(code) = lm_bootstrap::handle_command() {
         std::process::exit(code)
     }

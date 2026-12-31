@@ -356,6 +356,9 @@ impl Notices {
                     let _ = Queue::default().write(&dir);
                     let _ = publish(&dir, "style.properties", STYLE.as_bytes());
                 } else {
+                    if let Ok(agent) = path(&dir, "portable-direct-agent.jar") {
+                        let _ = fs::remove_file(agent);
+                    }
                     for (name, ..) in FONTS {
                         if let Ok(file) = path(&dir, name) {
                             let _ = fs::remove_file(file);

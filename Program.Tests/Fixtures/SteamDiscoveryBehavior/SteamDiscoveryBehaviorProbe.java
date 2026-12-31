@@ -7,6 +7,7 @@ import java.lang.reflect.*;
 import java.net.InetAddress;
 import minecraft.portable.identity.PortableSteamDiscoveryHooks;
 import minecraft.portable.identity.PortableSteamDiscoveryTransformer;
+import minecraft.portable.identity.PortableDirectBridgeHooks;
 import link.e4steam.steam.SteamRuntime;
 
 /** Executes actual discovery hooks with exact reflected fake transport API and no network. */
@@ -82,7 +83,13 @@ public final class SteamDiscoveryBehaviorProbe {
         runtime.lobbyManager.matchmaking.data.put(lobby,data);
     }
     public static void main(String[] args)throws Exception{
+        DirectListenerProbe.check();
         configure();
+        try (var runtime = new SteamRuntime()) {
+            SteamRuntime.INSTANCE = runtime;
+            hybrid(runtime);
+        }
+        System.out.println("PASS: hybrid route and loopback policy");
         try(var runtime=new SteamRuntime()){
             SteamRuntime.INSTANCE=runtime;
             lobby(runtime,101,201,101,"3",true);
@@ -172,6 +179,72 @@ public final class SteamDiscoveryBehaviorProbe {
             check(servers(unrelated).size()==1 && manual.size()==1, "Disabled integration and saved servers retain native behavior");
         }
         System.out.println("PASS: actual discovery hooks list one Steam world with launcher nickname/live world metadata, scope the UDP guard, preserve manual servers and route joins; publication uses live owner generation. No game, Steam or socket started.");
+    }
+    private static void hybrid(SteamRuntime runtime) throws Exception {
+        var manager = runtime.lobbyManager;
+        var mm = manager.matchmaking;
+        lobby(runtime, 101, 201, 101, "3", true);
+        lobby(runtime, 102, 202, 102, "3", true);
+        lobby(runtime, 103, 203, 103, "3", true);
+        mm.data.get(201L).put("lanminecraft_route", "1");
+        mm.data.get(202L).put("lanminecraft_route", "1");
+        mm.data.get(202L).put("lanminecraft_display", "2");
+        for (boolean direct : List.of(false, true)) {
+            if (direct) System.setProperty("lanminecraft.route", "Radmin VPN");
+            Object list = transformedList();
+            Screen screen = new Screen(list);
+            try {
+                PortableSteamDiscoveryHooks.begin(screen);
+                waitFor(() -> {
+                    try { synchronized (list) { return servers(list).size() == 2; } }
+                    catch (Exception e) { throw new AssertionError(e); }
+                }, "Wrong number of worlds for selected route");
+                synchronized (list) {
+                    LanServer hybrid = (LanServer) servers(list).get(0);
+                    LanServer other = (LanServer) servers(list).get(1);
+                    check(hybrid.address.equals("portable-steam-201.invalid") &&
+                        other.address.equals("portable-steam-" + (direct ? 202 : 203) + ".invalid"),
+                        "Duplicate hybrid world or incompatible route");
+                    for (LanServer row : List.of(hybrid, other)) {
+                        check(PortableSteamDiscoveryHooks.displayAddress(row.address, row)
+                            .equals(direct ? "Radmin VPN" : "Steam"), "Wrong route label");
+                    }
+                    manager.requestedJoins.clear();
+                    if (direct) {
+                        mm.owners.put(202L, 999L);
+                        PortableSteamDiscoveryHooks.join(screen, new ServerData(other.address));
+                    }
+                    check(PortableSteamDiscoveryHooks.join(screen, new ServerData(hybrid.address)), "Join not consumed");
+                }
+                waitFor(() -> manager.requestedJoins.contains(201L), "Steam join was bypassed");
+                check(manager.requestedJoins.equals(List.of(201L)) &&
+                    PortableDirectBridgeHooks.selected == (direct ? 101 : 0), "Wrong route or stale owner");
+            } finally {
+                PortableSteamDiscoveryHooks.end(screen);
+                System.clearProperty("lanminecraft.route");
+            }
+        }
+        System.setProperty("lanminecraft.route", "Private adapter name");
+        try {
+            for (boolean allow : List.of(true, false)) {
+                System.setProperty("lanminecraft.allowSteam", Boolean.toString(allow));
+                long id = allow ? 501 : 502;
+                var server = new Server();
+                Minecraft.INSTANCE.current = server;
+                manager.hostLobbyOwner = new Object();
+                manager.hostLobbyId = id;
+                runtime.hostRegistration = new SteamRuntime.HostRegistration(manager.hostLobbyOwner, 49441);
+                PortableSteamDiscoveryHooks.published(Minecraft.INSTANCE, server, 49441);
+                waitFor(() -> mm.data.getOrDefault(id, Map.of()).containsKey("lanminecraft_display"), "No route announcement");
+                var metadata = mm.data.get(id);
+                check(metadata.get("lanminecraft_display").equals(allow ? "1" : "2") &&
+                      metadata.get("lanminecraft_route").equals("1") && metadata.size() == 4 &&
+                      !metadata.containsValue("Private adapter name"), "Route privacy or hybrid availability");
+            }
+        } finally {
+            System.clearProperty("lanminecraft.allowSteam");
+            System.clearProperty("lanminecraft.route");
+        }
     }
     private static void legacyDescriptor(SteamRuntime runtime)throws Exception{
         Object list=transformedList(false);Screen screen=new Screen(list);

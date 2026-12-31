@@ -282,6 +282,39 @@ pub async fn prepare(
             "Нет адаптера для сохранения настроек мира при сетевой игре"
         );
     }
+    let direct = ctx
+        .request
+        .extra_jvm
+        .iter()
+        .any(|a| a.starts_with("-Dlanminecraft.route="));
+    let legacy = (ctx.desc.sharing && c.major == 8)
+        || (ctx.desc.loader == "legacyfabric" && ctx.desc.game == "1.6.4");
+    if direct && !legacy {
+        let matches = |k: &str, v: &str| {
+            args.iter()
+                .any(|a| a == &format!("-Dminecraft.portable.identity.{k}={v}"))
+        };
+        ensure!(
+            c.transport_version.is_some()
+                && matches("steamDiscoveryEnabled", "true")
+                && !matches("steamDiscoveryClientEnabled", "false")
+                && matches("lanPublishEnabled", "true"),
+            "Сетевой адаптер этой версии Minecraft не поддерживает прямое подключение. Выберите Steam."
+        );
+        let jar = c
+            .files
+            .get("identity-adapter")
+            .context("Нет сетевого адаптера Minecraft")?;
+        let mut archive = ZipArchive::new(File::open(jar)?)?;
+        for class in [
+            "PortableDirectBridgeTransformer",
+            "PortableDirectListenerTransformer",
+        ] {
+            archive
+                .by_name(&format!("minecraft/portable/identity/{class}.class"))
+                .context("Обновите адаптеры с подключением к интернету или выберите Steam.")?;
+        }
+    }
     args.push(format!("-Dlanminecraft.window.title={title}"));
     if let Some(jar) = icons(ctx, profile)? {
         args.push(format!("-Dlanminecraft.window.icons={}", jar.display()));
@@ -308,5 +341,85 @@ pub async fn prepare(
     } else {
         None
     };
+    if direct && legacy {
+        ensure!(
+            c.transport_version.is_some(),
+            "Нет сетевого компонента Steam для этой версии Minecraft"
+        );
+        let session = notice_dir
+            .as_ref()
+            .context("Не удалось подготовить каталог сетевого адаптера")?;
+        let overlay = c
+            .files
+            .get("notice-overlay")
+            .context("Нет компонента сетевой игры")?;
+        let temp = safe_join(
+            &ctx.request.minecraft,
+            &Path::new("Personal/Temp/Java").join(title),
+        )?;
+        let agent = unpack_direct(overlay, &session.0, &temp)?;
+        args.push(format!("-javaagent:{}", agent.display()));
+    }
     Ok(Hooks { args, notice_dir })
+}
+
+// The legacy agent is part of the pinned Java artifact. Only expose the exact
+// nested jar to this game and reuse the session's existing crash cleanup.
+fn unpack_direct(overlay: &Path, session: &Path, temp: &Path) -> Result<PathBuf> {
+    const MAX: u64 = 1024 * 1024;
+    const ENTRY: &str = "portable-direct-agent.jar";
+    let mut zip = ZipArchive::new(File::open(overlay)?)?;
+    let jar = zip
+        .by_name(ENTRY)
+        .context("Обновите сетевые компоненты через интернет или выберите Steam.")?;
+    ensure!(
+        (1..=MAX).contains(&jar.size()),
+        "Неверный размер сетевого адаптера"
+    );
+    let mut bytes = Vec::new();
+    jar.take(MAX + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX, "Слишком большой сетевой адаптер");
+    let mut archive = ZipArchive::new(Cursor::new(&bytes))?;
+    archive.by_name("META-INF/MANIFEST.MF")?;
+    let mut hooks = Vec::new();
+    archive
+        .by_name("portable-direct-hooks.jar")?
+        .take(MAX + 1)
+        .read_to_end(&mut hooks)?;
+    ensure!(
+        !hooks.is_empty() && hooks.len() <= MAX as usize,
+        "Неверный размер сетевых компонентов"
+    );
+    // On Java 8 for Windows the bootstrap loader may still hold the hooks
+    // open during deleteOnExit. Remove only byte-identical generated copies.
+    for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(temporary_direct_jar)
+            && let Ok(path) = safe_join(temp, Path::new(&name))
+            && matches(&path, Some(hooks.len() as u64), Some(&sha256(&hooks)))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let path = safe_join(session, Path::new(ENTRY))?;
+    write_atomic(&path, &bytes)?;
+    Ok(path)
+}
+
+fn temporary_direct_jar(name: &str) -> bool {
+    name.strip_prefix("portable-direct-hooks")
+        .and_then(|s| s.strip_suffix(".jar"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+#[test]
+fn only_numbered_bootstrap_copies_can_expire() {
+    assert!(temporary_direct_jar("portable-direct-hooks123.jar"));
+    for name in [
+        "portable-direct-hooks.jar",
+        "portable-direct-hooks1.zip",
+        "portable-direct-hooks-test.jar",
+        "my-portable-direct-hooks3.jar",
+    ] {
+        assert!(!temporary_direct_jar(name));
+    }
 }

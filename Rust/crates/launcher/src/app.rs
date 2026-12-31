@@ -22,6 +22,7 @@ use tokio::runtime::{Builder, Handle};
 mod actions;
 mod launch;
 mod library;
+mod routes;
 #[cfg(test)]
 mod tests;
 
@@ -194,6 +195,7 @@ fn load_controller(
         selected_pack: member.client_relative_path.clone(),
         selected_world: settings.get("selectedWorldRelativePath").into(),
         loading_library: true,
+        network: routes::initial(&settings),
         steam_hint: "Подключение к Steam…".into(),
         running,
         play: Progress {
@@ -510,7 +512,7 @@ impl Controller {
         let available = !m.busy && !m.preparing && !m.running && !self.sending && !self.closing;
         let online = self.account.is_some() && self.network.is_some();
         let ready = self.catalog_ready && !m.checking_pack && m.play_hint.is_empty();
-        m.can_play = available && online && ready && !m.selected_pack.is_empty();
+        m.can_play = available && online && ready && !m.network.busy && !m.selected_pack.is_empty();
         if !m.preparing && !m.running {
             m.play.caption = if !ready && !m.selected_pack.is_empty() {
                 if self.startup || m.checking_pack {

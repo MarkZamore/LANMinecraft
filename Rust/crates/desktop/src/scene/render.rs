@@ -3,6 +3,7 @@ use Align::{Center, Left, Wrap};
 use Font::{Body, Button, Caption, Heading, Paragraph, Tag};
 mod dialog;
 pub(super) mod library;
+mod network;
 
 /// Presentation flags which WPF initially reads from MainWindow.xaml and
 /// refreshes separately in RefreshUi after the application's handlers run.
@@ -181,6 +182,7 @@ impl Ui {
             0 => "Сборки в библиотеке",
             1 => "Нет миров для передачи",
             3 => "Нет личных сборок для передачи",
+            ROUTE => "Сеть недоступна",
             4 if !items.is_empty() => "",
             _ => "Нет игроков в сети",
         };
@@ -200,7 +202,7 @@ impl Ui {
         self.chevron(
             c,
             rect(r.right() - 34., r.y, 32., r.h),
-            self.chevrons[3 + i].value,
+            self.chevrons[if i == ROUTE { 10 } else { 3 + i }].value,
             color,
         );
         self.hit(Key::Combo(i), r, active, &text);
@@ -389,6 +391,9 @@ impl Ui {
             self.library(c, w, h);
         } else {
             self.launcher(c, w, h, state);
+            if self.network.visible() {
+                self.draw_network(c, screen);
+            }
         }
         if self.popup.is_none()
             && self.time >= self.tip_time
@@ -559,16 +564,29 @@ impl Ui {
             MUTED,
             Left,
         );
-        let mut top = y + 164.;
+        // Fit all four closed rows even in the 804 × 521 client. Size from
+        // the viewport alone so revealing transfer controls never shifts
+        // the settings or the network launcher above them.
+        let spacing = 8. + gap;
+        let reserved = 148. + 3. * spacing + 2. * gap;
+        let margin = if body.h >= reserved + 16. + 4. * 36. {
+            16.
+        } else {
+            8.
+        };
+        let header = (((body.h - reserved - margin) / 16.).floor() * 4.).clamp(36., 44.);
+        let mut top = y + 148. + margin;
+        self.network_button(c, rect(24., top, main, header));
+        top += header + spacing;
         for (i, title) in ["Передача мира", "Передача сборки", "Передача логов"]
             .iter()
             .enumerate()
         {
             let amount = self.reveal[i].value;
             let border = c.scale.round() / c.scale;
-            let height = 44. + amount * (if i == 2 { 188. } else { 148. } + border);
+            let height = header + amount * (if i == 2 { 188. } else { 148. } + border);
             let panel = rect(24., top, main, height);
-            let head = rect(24., top, main, 44.);
+            let head = rect(24., top, main, header);
             c.fill(panel, 8., SURFACE);
             c.outline(panel, 8., BORDER);
             if self.hover == Key::Section(i) || self.focus == Key::Section(i) {
@@ -585,13 +603,13 @@ impl Ui {
             c.text(head.inset(16., 0.), title, Button, TEXT, Left);
             self.chevron(
                 c,
-                rect(head.right() - 38., head.y, 34., 44.),
+                rect(head.right() - 38., head.y, 34., header),
                 self.chevrons[i].value,
                 TEXT,
             );
             self.hit(Key::Section(i), head, true, "");
             if i == 1 && self.reveal_incoming_pack && amount >= 1. {
-                let progress_y = top + 52. + border + 88.;
+                let progress_y = head.bottom() + 8. + border + 88.;
                 let scroll = &mut self.scroll[0];
                 let delta = if progress_y < body.y {
                     progress_y - body.y
@@ -610,14 +628,19 @@ impl Ui {
                     self.transfer(
                         c,
                         i,
-                        rect(40., top + 52. + border, main - 32., height - 68. - border),
+                        rect(
+                            40.,
+                            head.bottom() + 8. + border,
+                            main - 32.,
+                            height - header - 24. - border,
+                        ),
                         state,
                     )
                 });
                 c.pop();
                 self.clip = body;
             }
-            top += height + 8. + gap;
+            top += height + spacing;
         }
         c.pop();
         self.clip = rect(0., 0., w, h);

@@ -91,6 +91,9 @@ impl Controller {
                 log(&self.mc, &self.trace.describe());
                 update::confirm(&self.root)?;
                 self.check_updates();
+                if !self.model.network.selected.is_empty() {
+                    self.refresh_routes(false);
+                }
             }
             Action::MaintenancePresented => {
                 if self.model.maintenance == "100%" && self.hide_maintenance.is_none() {
@@ -98,6 +101,10 @@ impl Controller {
                 }
             }
             Action::CardDetails(id) => self.load_card_details(id),
+            Action::RefreshNetwork => self.refresh_routes(false),
+            Action::CheckNetwork => self.refresh_routes(true),
+            Action::SelectNetwork { id, allow_steam } => self.choose_route(id, allow_steam)?,
+            Action::InstallVpn(vpn) => self.install_vpn(vpn),
             Action::Close => self.close(),
             Action::Answer { sequence, button } => {
                 if self

@@ -83,6 +83,28 @@ impl Ui {
 
     pub(crate) fn accessible_items(&self) -> Vec<Item> {
         let mut items = Vec::new();
+        if self.network.visible() && self.popup.is_none() && self.notice.is_none() {
+            let detail = if self.network.page == network::Page::Settings {
+                self.network_status()
+            } else {
+                self.network.feedback
+            };
+            items.push(Item {
+                name: format!(
+                    "{}\n{}\n{}",
+                    self.network_title(),
+                    self.network_help(),
+                    detail
+                ),
+                key: Key::None,
+                target: String::new(),
+                hint: String::new(),
+                kind: Kind::Text,
+                area: self.clip,
+                focused: false,
+                enabled: true,
+            });
+        }
         let message = self.notice.as_ref().or(self.toast.as_ref());
         if let Some(msg) = message {
             items.push(Item {
@@ -142,12 +164,26 @@ impl Ui {
                     .unwrap_or_else(|| "Рекомендуемая память".into()),
                 Key::Skin => "Выбрать скин".into(),
                 Key::Preset => "Пресет управления".into(),
+                Key::Network(control) => {
+                    if *control == NetworkKey::ToggleSteam {
+                        target = self.model.network.selected.clone();
+                    }
+                    self.network_caption(*control)
+                }
                 Key::Update => "Обновить".into(),
                 Key::Combo(i) => {
                     kind = Kind::Combo;
                     format!(
                         "{} {}",
-                        ["Сборка", "Мир", "Игрок", "Сборка", "Игрок", "Кому"][*i],
+                        [
+                            "Сборка",
+                            "Мир",
+                            "Игрок",
+                            "Сборка",
+                            "Игрок",
+                            "Кому",
+                            "Способ подключения"
+                        ][*i],
                         hit.tip
                     )
                 }

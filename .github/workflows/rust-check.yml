@@ -99,6 +99,10 @@ jobs:
             python -B ../tools/rust_notices.py
             if ($LASTEXITCODE) { throw 'Notices failed' }
             cargo test --locked --workspace --all-features
+            if ($LASTEXITCODE) { throw 'Rust tests failed' }
+            cargo build --locked -p lanminecraft
+            if ($LASTEXITCODE) { throw 'Debug launcher failed to build' }
+            python -B ../tools/test_hybrid_transport.py "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/debug/LANMinecraft.exe"
           }
 
       - name: Test disabled updater
