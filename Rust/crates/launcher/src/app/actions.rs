@@ -145,6 +145,10 @@ impl Controller {
             }
             Action::Play { editing_name } if self.model.can_play => {
                 if self.model.steam_deferred {
+                    if !steam_preview::running() {
+                        self.preview_steam(None);
+                        return Ok(());
+                    }
                     self.connect_first_session(Some(editing_name))?;
                 } else {
                     self.play(editing_name)?;

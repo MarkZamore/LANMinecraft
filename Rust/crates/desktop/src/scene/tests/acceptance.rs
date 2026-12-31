@@ -325,15 +325,21 @@ fn deferred_steam_is_status_only_and_play_requests_connection() {
         let (tx, rx) = channel();
         let mut next = model();
         next.steam_deferred = true;
-        next.can_play = true;
+        next.can_play = false;
         next.steam_name = None;
-        let mut ui = Ui::new(next, tx);
+        let mut ui = Ui::new(next.clone(), tx);
+        draw(&mut ui, canvas, 806.);
+        assert_eq!(ui.play_caption(), "Включите Steam");
+        assert!(!hit(&ui, |k| *k == Key::Play).enabled);
+        next.can_play = true;
+        next.steam_preview = Some("LocalUser".into());
+        ui.update(next);
         draw(&mut ui, canvas, 806.);
         assert_eq!(ui.play_caption(), "Играть");
         let status = ui
             .accessible_items()
             .into_iter()
-            .find(|item| item.name == "Steam при запуске игры")
+            .find(|item| item.name == "Steam: LocalUser")
             .unwrap();
         assert!(!status.enabled && !status.invokes());
         click(&mut ui, status.area);

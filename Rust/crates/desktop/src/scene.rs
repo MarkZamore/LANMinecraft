@@ -290,7 +290,7 @@ impl Ui {
             "Игра запущена"
         } else if !self.model.preparing
             && !self.play_enabled()
-            && !self.model.steam_deferred
+            && !(self.model.steam_deferred && self.model.steam_preview.is_some())
             && self.model.steam_name.is_none()
         {
             "Включите Steam"

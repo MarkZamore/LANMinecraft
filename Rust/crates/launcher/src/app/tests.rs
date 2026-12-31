@@ -983,6 +983,24 @@ async fn clean_profile_only_materializes_on_explicit_disk_use() -> Result<()> {
     }
     app.tick();
     app.refresh();
+    assert!(!app.model.can_play);
+    app.action(Action::Play {
+        editing_name: false,
+    })?;
+    assert!(!app.mc.exists());
+    app.preview_steam(Some("Preview".into()));
+    app.refresh();
+    assert!(app.account.is_none() && app.model.steam_name.is_none());
+    assert_eq!(app.nickname(), "NewPlayer");
+    app.preview_steam(None);
+    app.refresh();
+    assert!(!app.model.can_play);
+    app.preview_steam(Some(String::new()));
+    app.refresh();
+    assert!(app.model.can_play);
+    app.preview_steam(Some("Other".into()));
+    app.refresh();
+    assert!(app.account.is_none() && !app.model.can_send_report);
     assert!(
         app.model.can_play && app.model.steam_deferred,
         "{}",
@@ -994,6 +1012,10 @@ async fn clean_profile_only_materializes_on_explicit_disk_use() -> Result<()> {
         app.action(Action::Play {
             editing_name: false,
         })?;
+        assert!(!app.model.can_play || app.model.steam_preview.is_none());
+        assert!(!app.mc.exists());
+        // Exercise the Steamworks refusal independently of the UI precheck.
+        app.connect_first_session(Some(false))?;
         assert!(app.model.preparing && app.first_play.is_some());
         let until = Instant::now() + Duration::from_secs(20);
         while app.first_play.is_some() {

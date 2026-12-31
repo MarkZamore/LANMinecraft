@@ -24,6 +24,7 @@ mod diagnostics;
 mod launch;
 mod library;
 mod routes;
+mod steam_preview;
 #[cfg(test)]
 mod tests;
 
@@ -251,7 +252,7 @@ fn open_controller(
         network: routes::initial(&settings),
         steam_deferred: pending_install,
         steam_hint: if pending_install {
-            "Лаунчер подключится к Steam автоматически после нажатия «Играть»"
+            "Запустите Steam и войдите в аккаунт"
         } else {
             "Подключение к Steam…"
         }
@@ -380,8 +381,12 @@ fn run(
             if !live.is_empty() {
                 app.resume(live);
             }
+            let mut preview = app.pending_install.then(steam_preview::Watch::default);
             let mut last = Instant::now() - Duration::from_secs(1);
             loop {
+                if !app.pending_install || app.closing {
+                    preview = None;
+                }
                 if app.closing && app.tasks == 0 {
                     let _ = updates.send(app.model.clone());
                     break;
@@ -389,6 +394,9 @@ fn run(
                 // A stream of download or network messages can prevent a
                 // receive timeout for minutes. Service timers independently.
                 if !app.closing && app.next_check <= Instant::now() {
+                    if let Some(status) = preview.as_mut().and_then(steam_preview::Watch::update) {
+                        app.preview_steam(status);
+                    }
                     app.tick();
                     app.next_check = Instant::now() + Duration::from_secs(2);
                 }
@@ -504,6 +512,21 @@ impl Controller {
         Ok(())
     }
 
+    fn preview_steam(&mut self, name: Option<String>) {
+        if self.model.steam_deferred && self.model.steam_preview != name {
+            self.model.steam_hint = match name.as_deref() {
+                None => "Запустите Steam и войдите в аккаунт",
+                Some("") => "Лаунчер проверит аккаунт после нажатия «Играть»",
+                Some(_) => {
+                    "Имя из локальных данных Steam. Лаунчер проверит аккаунт после нажатия «Играть»"
+                }
+            }
+            .into();
+            self.model.steam_preview = name;
+            self.changed = true;
+        }
+    }
+
     fn connect_first_session(&mut self, play: Option<bool>) -> Result<()> {
         lm_bootstrap::private_temp(&self.root)?;
         self.persist_first_session()?;
@@ -514,6 +537,7 @@ impl Controller {
             .steam_dll
             .clone();
         self.start_network(&dll)?;
+        self.model.steam_preview = None;
         self.model.steam_deferred = false;
         self.model.steam_hint = "Подключение к Steam…".into();
         self.first_play = play;
@@ -648,7 +672,7 @@ impl Controller {
         let online = self.account.is_some() && self.network.is_some();
         let ready = self.catalog_ready && !m.checking_pack && m.play_hint.is_empty();
         m.can_play = available
-            && (online || m.steam_deferred)
+            && (online || (m.steam_deferred && m.steam_preview.is_some()))
             && ready
             && !m.network.busy
             && !m.selected_pack.is_empty();

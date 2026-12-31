@@ -184,6 +184,8 @@ pub struct Model {
     pub steam_name: Option<String>,
     /// Steamworks has not been materialized yet on a portable first run.
     pub steam_deferred: bool,
+    /// Display only. Some("") means a live client with no reliable local name.
+    pub steam_preview: Option<String>,
     pub steam_hint: String,
     pub network: Network,
     pub changelog: Arc<[(String, String)]>,
@@ -276,7 +278,11 @@ pub enum Action {
 impl Model {
     pub(crate) fn steam_status(&self) -> String {
         if self.steam_deferred && self.steam_name.is_none() {
-            return "Steam при запуске игры".into();
+            return match self.steam_preview.as_deref() {
+                None => "Нет подключения Steam".into(),
+                Some("") => "Steam запущен".into(),
+                Some(name) => format!("Steam: {name}"),
+            };
         }
         self.steam_name.as_ref().map_or_else(
             || "Нет подключения Steam".into(),
