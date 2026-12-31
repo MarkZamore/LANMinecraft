@@ -20,6 +20,7 @@ use std::{
 };
 use tokio::runtime::{Builder, Handle};
 mod actions;
+mod diagnostics;
 mod launch;
 mod library;
 mod routes;
@@ -65,6 +66,7 @@ pub(crate) struct Controller {
     pub account: Option<Account>,
     pub network: Option<PeerNetwork>,
     pub peers: Vec<Peer>,
+    watch: Option<Arc<AtomicBool>>,
     pub notices: lm_steam::notices::Notices,
     pub service: Option<Online>,
     pub tx: Queue,
@@ -217,6 +219,7 @@ fn load_controller(
     let tx = Queue(sender);
     let notices = lm_steam::notices::Notices::new(&mc);
     let mut app = Controller {
+        watch: None,
         notices,
         http: Http::with_limits(lm_io::Limits::for_path(&mc))?,
         root: root.into(),
@@ -412,6 +415,7 @@ pub fn desktop(
 
 impl Controller {
     pub fn close(&mut self) {
+        self.watch_network(false);
         self.closing = true;
         self.model.close = true;
         self.stop.store(true, Ordering::Release);

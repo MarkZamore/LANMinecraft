@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 
 pub const PROTOCOL_VERSION: u32 = lm_io::PORTABLE_FORMAT;
 pub const MAX_JSON_FRAME: usize = 12 * 1024 * 1024;
+pub const NETWORK: &str = "MinecraftPortableNetwork1";
 pub const WORLD: &str = "MinecraftPortableWorld";
 pub const PACK: &str = "MinecraftPortablePack";
 pub const WAYPOINTS: &str = "MinecraftPortableWaypoints";

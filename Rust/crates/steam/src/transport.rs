@@ -387,6 +387,7 @@ impl Link {
                         | protocol::REPORT
                         | protocol::SKIN
                         | protocol::WAYPOINTS
+                        | protocol::NETWORK
                         | protocol::WORLD
                 ) {
                     return Err(invalid("Протокол не поддерживается"));

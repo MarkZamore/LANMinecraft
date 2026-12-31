@@ -575,6 +575,72 @@ fn steam(reader: Box<dyn Read>, id: SteamId) -> io::Result<String> {
     )
 }
 
+// A private transport invitation contains an endpoint and key material. Never
+// attach arbitrary text from network.log, even if it looks like a log message.
+fn network_sample(line: &str) -> Option<String> {
+    if line.len() > 512 {
+        return None;
+    }
+    let sample: Value = serde_json::from_str(line).ok()?;
+    let mode = sample.get("mode")?.as_str()?;
+    if !matches!(mode, "direct" | "steam") {
+        return None;
+    }
+    let mut result = format!("[network] mode={mode}");
+    let mut accepted = 1;
+    for (field, limit, required) in [
+        ("tx", 1_i64 << 40, true),
+        ("rx", 1 << 40, true),
+        ("ping", 86_400_000, true),
+        ("pending", 1 << 40, true),
+        ("tps100", 1_000_000, true),
+        ("msptUs", 86_400_000_000, true),
+        ("maxPing", 86_400_000, false),
+        ("avgPing", 86_400_000, false),
+        ("jitter", 86_400_000, false),
+        ("reconnects", u32::MAX as i64, false),
+        ("retransBytes", 1 << 50, false),
+        ("queueUs", 86_400_000_000, false),
+    ] {
+        if !required && sample.get(field).is_none() {
+            continue;
+        }
+        let n = sample.get(field)?.as_i64()?;
+        if !(-1..=limit).contains(&n) {
+            return None;
+        }
+        result.push_str(&format!(" {field}={n}"));
+        accepted += 1;
+    }
+    (sample.as_object()?.len() == accepted).then_some(result)
+}
+
+fn network_tail(personal: &Path) -> io::Result<String> {
+    const LIMIT: u64 = 64 * 1024;
+    let path =
+        lm_io::safe_join(personal, Path::new("Logs/network.log")).map_err(io::Error::other)?;
+    if !ordinary_file(&path) {
+        return Ok(String::new());
+    }
+    let mut file = File::open(path)?;
+    let offset = file.metadata()?.len().saturating_sub(LIMIT);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    file.take(LIMIT).read_to_end(&mut buf)?;
+    // Ignore a partial row at either end while the writer is active.
+    let mut rows = buf.split_inclusive(|&b| b == b'\n');
+    if offset > 0 {
+        rows.next();
+    }
+    let mut samples = rows
+        .rev()
+        .filter_map(|row| network_sample(std::str::from_utf8(row.strip_suffix(b"\n")?).ok()?))
+        .take(120)
+        .collect::<Vec<_>>();
+    samples.reverse();
+    Ok(samples.join("\n"))
+}
+
 pub fn collect(
     personal: &Path,
     game: Option<&Path>,
@@ -583,11 +649,19 @@ pub fn collect(
 ) -> io::Result<()> {
     let mut files = Vec::new();
     if ordinary_dir(&personal.join("Logs")).is_ok() {
-        files.push((
-            "launcher/logs.log".to_owned(),
-            personal.join("Logs/logs.log"),
-            LIVE,
-        ));
+        // Reuse the existing archive name for older report receivers.
+        let mut logs = read_log(&personal.join("Logs/logs.log"), LIVE).unwrap_or_default();
+        if let Ok(network) = network_tail(personal)
+            && !network.is_empty()
+        {
+            if !logs.is_empty() {
+                logs.push('\n');
+            }
+            logs.push_str(&network);
+        }
+        if !logs.is_empty() {
+            add("launcher/logs.log", &logs)?;
+        }
     }
     if let Some(game) = game
         && ordinary_dir(game).is_ok()
@@ -745,6 +819,81 @@ pub fn mods(root: &Path, pack: &str, game: Option<&Path>) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const SAMPLE: &str =
+        r#"{"mode":"direct","tx":100,"rx":200,"ping":-1,"pending":3,"tps100":1950,"msptUs":12000}"#;
+
+    #[test]
+    fn network_samples_only_allow_known_counters() {
+        assert_eq!(
+            network_sample(SAMPLE).as_deref(),
+            Some("[network] mode=direct tx=100 rx=200 ping=-1 pending=3 tps100=1950 msptUs=12000")
+        );
+        assert!(network_sample(&SAMPLE.replace("direct", "steam")).is_some());
+        let extended = SAMPLE.replace(
+            "200,",
+            r#"200,"maxPing":84,"avgPing":71,"jitter":4,"reconnects":1,"retransBytes":4194304,"queueUs":-1,"#,
+        );
+        assert!(network_sample(&extended).unwrap().ends_with(
+            "maxPing=84 avgPing=71 jitter=4 reconnects=1 retransBytes=4194304 queueUs=-1"
+        ));
+        for invalid in [
+            extended.replace("4194304", "\"my-vpn\""),
+            extended.replace("4194304", "null"),
+            SAMPLE.replace("direct", "127.0.0.1"),
+            SAMPLE.replace("200,", "76561198000000001,"),
+            SAMPLE.replace("200,", "-2,"),
+            SAMPLE.replace("200,", "1.5,"),
+            SAMPLE.replace("200,", "\"v1,127.0.0.1:1,cert,secret\","),
+            SAMPLE.replace("200,", "200,\"token\":\"private\","),
+            SAMPLE.replace("200,", "200,\"other\":-1,"),
+            SAMPLE.replace("\"tx\":100,", ""),
+        ] {
+            assert!(network_sample(&invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn network_report_keeps_recent_complete_samples_even_without_game() -> io::Result<()> {
+        let mut root = crate::tests::Fixture::new();
+        root.1 = ["Logs/network.log", "Logs/logs.log", "Logs"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let logs = root.0.join("Logs");
+        fs::create_dir(&logs)?;
+        let record = format!(
+            "{}\n{}\n{}\nv1,127.0.0.1:1,cert,secret\n{}\r\n{SAMPLE}",
+            "x".repeat(70_000),
+            SAMPLE.replace("direct", "steam"),
+            format!("{SAMPLE}\n").repeat(120),
+            SAMPLE.replace("100,", "101,")
+        );
+        fs::write(logs.join("network.log"), record)?;
+        for with_launcher in [false, true] {
+            if with_launcher {
+                fs::write(logs.join("logs.log"), "existing launcher line")?;
+            }
+            let mut captured = Vec::new();
+            collect(
+                &root.0,
+                None,
+                SteamId::new(BASE + 1).unwrap(),
+                |name, text| {
+                    captured.push((name.to_owned(), text.to_owned()));
+                    Ok(())
+                },
+            )?;
+            assert_eq!(captured.len(), 1);
+            let (name, text) = &captured[0];
+            assert_eq!(name, "launcher/logs.log");
+            assert_eq!(text.starts_with("existing launcher line\n"), with_launcher);
+            assert_eq!(text.matches("[network]").count(), 120);
+            assert!(text.lines().last().unwrap().contains("tx=101 "));
+            assert!(!text.contains("secret") && !text.contains("steam"));
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_exact_launcher_pid_is_included() {
         assert_eq!(

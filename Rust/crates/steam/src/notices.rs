@@ -186,6 +186,34 @@ fn bounded_file(dir: &Path, file: &str) -> Option<String> {
         .ok()?;
     (text.len() <= 4096).then_some(text)
 }
+pub fn network_session_file(name: &str) -> bool {
+    let numbered = |prefix: &str, suffix: &str| {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|id| {
+                !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
+    matches!(name, "network.request" | "network.tsv")
+        || numbered("direct-", ".tsv")
+        || numbered("network-", ".tmp")
+}
+
+pub fn live_sessions(mc: &Path) -> Vec<PathBuf> {
+    path(mc, SESSIONS)
+        .and_then(fs::read_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|d| {
+            valid_dir(d)
+                && ordinary_dir(d).is_ok()
+                && session(d)
+                    .is_some_and(|s| windows::started(s.process_id) == Some(s.started_utc_ticks))
+        })
+        .take(8)
+        .collect()
+}
 fn session(dir: &Path) -> Option<Session> {
     let metadata = bounded_file(dir, "session.json")?;
     let value: Session = serde_json::from_str(metadata.trim_start_matches('\u{feff}')).ok()?;
@@ -358,6 +386,20 @@ impl Notices {
                 } else {
                     if let Ok(agent) = path(&dir, "portable-direct-agent.jar") {
                         let _ = fs::remove_file(agent);
+                    }
+                    for file in fs::read_dir(&dir)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.file_name())
+                    {
+                        let Some(file) = file.to_str().filter(|name| network_session_file(name))
+                        else {
+                            continue;
+                        };
+                        if let Ok(file) = path(&dir, file) {
+                            let _ = fs::remove_file(file);
+                        }
                     }
                     for (name, ..) in FONTS {
                         if let Ok(file) = path(&dir, name) {

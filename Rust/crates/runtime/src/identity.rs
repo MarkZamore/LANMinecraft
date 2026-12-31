@@ -16,6 +16,8 @@ pub struct Hooks {
     pub notice_dir: Option<OwnedPath>,
 }
 
+const TRAFFIC: &str = "minecraft/portable/identity/PortableTrafficTransformer.class";
+
 pub(super) fn config_hash(state: &Value) -> Result<String> {
     let mut data = String::new();
     for name in [
@@ -246,6 +248,7 @@ pub async fn prepare(
 ) -> Result<Hooks> {
     let title = ctx.request.name()?;
     let mut args = Vec::new();
+    let mut traffic = false;
     if ctx.desc.sharing && c.major == 8 {
         args.extend([
             "-Dlink.e4steam.launcherManagedLan=true".into(),
@@ -270,6 +273,11 @@ pub async fn prepare(
             crate::mappings::resolve(ctx, c, profile, java, agent, title).await?
         };
         if !props.is_empty() {
+            if c.transport_version.is_some() {
+                traffic = ZipArchive::new(File::open(agent)?)?
+                    .index_for_name(TRAFFIC)
+                    .is_some();
+            }
             args.push("-Dminecraft.portable.identity.enabled=true".into());
             for (k, v) in props {
                 args.push(format!("-Dminecraft.portable.identity.{k}={v}"));
@@ -322,7 +330,7 @@ pub async fn prepare(
     let overlay = || -> Result<(OwnedPath, Vec<String>)> {
         let agent = c.files.get("notice-overlay").context("Нет уведомлений")?;
         let dir = safe_join(
-            &ctx.launcher,
+            &std::path::absolute(&ctx.launcher)?,
             &Path::new("NoticeOverlay/Sessions").join(&sha256(nonce().as_bytes())[..32]),
         )?;
         fs::create_dir_all(dir.parent().context("Неизвестный путь")?)?;
@@ -341,7 +349,7 @@ pub async fn prepare(
     } else {
         None
     };
-    if direct && legacy {
+    if legacy && (direct || (notice_dir.is_some() && c.transport_version.is_some())) {
         ensure!(
             c.transport_version.is_some(),
             "Нет сетевого компонента Steam для этой версии Minecraft"
@@ -357,18 +365,36 @@ pub async fn prepare(
             &ctx.request.minecraft,
             &Path::new("Personal/Temp/Java").join(title),
         )?;
-        let agent = unpack_direct(overlay, &session.0, &temp)?;
-        args.push(format!("-javaagent:{}", agent.display()));
+        if let Some((agent, supported)) = unpack_direct(overlay, &session.0, &temp, direct)? {
+            traffic = supported;
+            args.push(format!("-javaagent:{}", agent.display()));
+        }
+    }
+    ensure!(
+        !direct || traffic,
+        "Для прямого входа обновите сетевые компоненты с подключением к интернету. Для игры через Steam выберите Steam."
+    );
+    if traffic {
+        args.push("-Dlanminecraft.telemetry=true".into());
+        args.push("-Dlanminecraft.tickets=true".into());
     }
     Ok(Hooks { args, notice_dir })
 }
 
 // The legacy agent is part of the pinned Java artifact. Only expose the exact
 // nested jar to this game and reuse the session's existing crash cleanup.
-fn unpack_direct(overlay: &Path, session: &Path, temp: &Path) -> Result<PathBuf> {
+fn unpack_direct(
+    overlay: &Path,
+    session: &Path,
+    temp: &Path,
+    direct: bool,
+) -> Result<Option<(PathBuf, bool)>> {
     const MAX: u64 = 1024 * 1024;
     const ENTRY: &str = "portable-direct-agent.jar";
     let mut zip = ZipArchive::new(File::open(overlay)?)?;
+    if !direct && zip.index_for_name(ENTRY).is_none() {
+        return Ok(None);
+    }
     let jar = zip
         .by_name(ENTRY)
         .context("Обновите сетевые компоненты через интернет или выберите Steam.")?;
@@ -380,6 +406,15 @@ fn unpack_direct(overlay: &Path, session: &Path, temp: &Path) -> Result<PathBuf>
     jar.take(MAX + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX, "Слишком большой сетевой адаптер");
     let mut archive = ZipArchive::new(Cursor::new(&bytes))?;
+    // A 569 client cannot silently negotiate the ticketless 568 protocol.
+    let traffic = archive.index_for_name(TRAFFIC).is_some();
+    ensure!(
+        !direct || traffic,
+        "Обновите сетевой адаптер с подключением к интернету или выберите Steam."
+    );
+    if !traffic {
+        return Ok(None);
+    }
     archive.by_name("META-INF/MANIFEST.MF")?;
     let mut hooks = Vec::new();
     archive
@@ -403,7 +438,7 @@ fn unpack_direct(overlay: &Path, session: &Path, temp: &Path) -> Result<PathBuf>
     }
     let path = safe_join(session, Path::new(ENTRY))?;
     write_atomic(&path, &bytes)?;
-    Ok(path)
+    Ok(Some((path, traffic)))
 }
 
 fn temporary_direct_jar(name: &str) -> bool {
@@ -411,6 +446,45 @@ fn temporary_direct_jar(name: &str) -> bool {
         .and_then(|s| s.strip_suffix(".jar"))
         .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
+
+#[test]
+fn legacy_steam_only_installs_the_new_agent_and_direct_requires_tickets() -> Result<()> {
+    let dir = OwnedPath::directory(std::env::current_exe()?.parent().unwrap(), "network-agent")?;
+    let overlay = dir.0.join("agent.jar");
+    let agent = dir.0.join("portable-direct-agent.jar");
+    let temp = dir.0.join("tmp");
+    for supported in [false, true] {
+        let mut inner = ZipWriter::new(Cursor::new(Vec::new()));
+        inner.start_file("META-INF/MANIFEST.MF", SimpleFileOptions::default())?;
+        inner.start_file("portable-direct-hooks.jar", SimpleFileOptions::default())?;
+        inner.write_all(b"inner hooks")?;
+        if supported {
+            inner.start_file(TRAFFIC, SimpleFileOptions::default())?;
+        }
+        let bytes = inner.finish()?.into_inner();
+        let mut outer = ZipWriter::new(Cursor::new(Vec::new()));
+        outer.start_file("portable-direct-agent.jar", SimpleFileOptions::default())?;
+        outer.write_all(&bytes)?;
+        write_atomic(&overlay, &outer.finish()?.into_inner())?;
+        for direct in [false, true] {
+            let result = unpack_direct(&overlay, &dir.0, &temp, direct);
+            if direct && !supported {
+                assert!(result.is_err() && !agent.exists());
+                continue;
+            }
+            let result = result?;
+            if supported {
+                assert_eq!(result, Some((agent.clone(), supported)));
+                assert_eq!(fs::read(&agent)?, bytes);
+                fs::remove_file(&agent)?;
+            } else {
+                assert!(result.is_none() && !agent.exists());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn only_numbered_bootstrap_copies_can_expire() {
     assert!(temporary_direct_jar("portable-direct-hooks123.jar"));

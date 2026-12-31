@@ -38,7 +38,7 @@ pub(super) fn fixture(request: &LaunchRequest) -> Result<(Preparation<'_>, Compo
     let launcher = request.minecraft.join("Launcher");
     let shared = launcher.join("Shared");
     let agent = launcher.join("Components/agent.jar");
-    write_atomic(&agent, b"fixture")?;
+    jar(&agent, &[])?;
     jar(&shared.join("versions/1.18.2/1.18.2.jar"), &[])?;
     write_json(
         &shared.join("assets/indexes/test.json"),
@@ -174,6 +174,37 @@ async fn prepare(
     state["configurationSha256"] = json!(identity::config_hash(&state)?);
     write_json(&identity::state_path(ctx)?, &state)?;
     identity::prepare(ctx, c, profile, &ctx.shared.join("missing-java")).await
+}
+
+#[tokio::test]
+async fn network_features_follow_the_selected_adapter_not_the_launcher_version() -> Result<()> {
+    let root = OwnedPath::directory(std::env::current_exe()?.parent().unwrap(), "network-hooks")?;
+    let request = request(&root.0);
+    let (ctx, mut c, profile) = fixture(&request)?;
+    c.files
+        .insert("notice-overlay".into(), ctx.launcher.join("notice.jar"));
+    for enabled in [false, true] {
+        if enabled {
+            jar(
+                &c.files["identity-adapter"],
+                &["minecraft/portable/identity/PortableTrafficTransformer"],
+            )?;
+        }
+        let hooks = prepare(&ctx, &c, &profile, state(&ctx, &c)?).await?;
+        for key in ["telemetry", "tickets"] {
+            assert_eq!(
+                hooks.args.contains(&format!("-Dlanminecraft.{key}=true")),
+                enabled
+            );
+        }
+        let notice = hooks
+            .args
+            .iter()
+            .find_map(|a| a.strip_prefix("-Dlanminecraft.notice.directory="))
+            .context("notice directory missing")?;
+        assert!(Path::new(notice).is_absolute());
+    }
+    Ok(())
 }
 
 #[tokio::test]

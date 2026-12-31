@@ -468,6 +468,28 @@ impl PreparedGame {
         Ok(game)
     }
 }
+use lm_steam::notices::network_session_file;
+#[test]
+fn only_session_owned_network_files_are_removed() {
+    for file in [
+        "network.request",
+        "network.tsv",
+        "direct-76561198000000001.tsv",
+        "network-19683.tmp",
+    ] {
+        assert!(network_session_file(file));
+    }
+    for file in [
+        "network.log",
+        "direct-.tsv",
+        "direct-123.tsv.bak",
+        "direct-user.tsv",
+        "network-data.tmp",
+    ] {
+        assert!(!network_session_file(file));
+    }
+}
+
 impl RunningGame {
     pub fn id(&self) -> u32 {
         self.session.process_id
@@ -492,7 +514,17 @@ impl RunningGame {
         {
             let _ = fs::remove_file(&self.path);
         }
-        if let Some(dir) = &self.notice_directory {
+        if let Some(dir) = &self.notice_directory
+            && safe_join(dir, Path::new("session.json")).is_ok()
+        {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(network_session_file)
+                    && let Ok(path) = safe_join(dir, Path::new(&name))
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
             for name in [
                 "session.json",
                 "portable-direct-agent.jar",

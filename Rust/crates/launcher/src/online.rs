@@ -12,17 +12,34 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod network;
 fn ask(tx: &Queue, world: bool, detail: String, stream: &lm_steam::PeerStream) -> bool {
+    confirm(tx, world, detail, stream, None)
+}
+fn confirm(
+    tx: &Queue,
+    world: bool,
+    detail: String,
+    stream: &lm_steam::PeerStream,
+    custom: Option<&'static str>,
+) -> bool {
     let (answer, wait) = mpsc::sync_channel(1);
     let id = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let sequence = id.clone();
     let channel = stream.clone();
-    let deadline = Instant::now() + Duration::from_secs(if world { 90 } else { 120 });
-    let title = if world {
+    let deadline = Instant::now()
+        + Duration::from_secs(if custom.is_some() {
+            45
+        } else if world {
+            90
+        } else {
+            120
+        });
+    let title = custom.unwrap_or(if world {
         "Принять мир от друга?"
     } else {
         "Принять сборку от друга?"
-    };
+    });
     tx.post(move |app| {
         if app.closing || app.account.is_none() || channel.is_closed() || Instant::now() >= deadline
         {
@@ -174,6 +191,7 @@ impl Controller {
                     .iter()
                     .map(|p| choice(&p.id.to_string(), &p.name()))
                     .collect();
+                self.model.network.friends = self.model.diagnostic_peers.clone();
                 self.peers = peers;
                 for n in notices {
                     self.toast(n.title, n.body);
@@ -261,6 +279,7 @@ impl Controller {
         let (tx, mc, stop) = (self.tx.clone(), self.mc.clone(), self.stop.clone());
         let busy = self.transfer_busy();
         match data.protocol.as_str() {
+            protocol::NETWORK => self.network_request(data)?,
             protocol::REPORT => {
                 self.workers.spawn_blocking(move || {
                     let result = reports::receive(

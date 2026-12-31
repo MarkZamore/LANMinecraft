@@ -16,6 +16,14 @@ pub struct Network {
     pub allow_steam: bool,
     pub status: String,
     pub busy: bool,
+    pub friends: Vec<Choice>,
+    pub diagnostics: Vec<String>,
+    pub probe_status: String,
+    pub probe_busy: bool,
+    pub share_status: String,
+    pub share_busy: bool,
+    /// Supplied only after the recipient has accepted the invitation.
+    pub received: Option<NetworkInvite>,
 }
 impl Default for Network {
     fn default() -> Self {
@@ -25,7 +33,40 @@ impl Default for Network {
             allow_steam: true,
             status: String::new(),
             busy: false,
+            friends: Vec::new(),
+            diagnostics: Vec::new(),
+            probe_status: String::new(),
+            probe_busy: false,
+            share_status: String::new(),
+            share_busy: false,
+            received: None,
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct NetworkCredentials {
+    pub name: String,
+    pub password: String,
+}
+
+#[derive(Clone)]
+pub struct NetworkInvite {
+    pub sender: String,
+    pub name: String,
+    pub password: String,
+    pub sequence: u64,
+}
+
+impl std::fmt::Debug for NetworkCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NetworkCredentials [private]")
+    }
+}
+
+impl std::fmt::Debug for NetworkInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NetworkInvite [private]")
     }
 }
 
@@ -191,6 +232,15 @@ pub enum Action {
     ApplyPreset,
     RefreshNetwork,
     CheckNetwork,
+    WatchNetwork(bool),
+    ProbeNetwork {
+        peer: String,
+    },
+    ShareNetwork {
+        peer: String,
+        credentials: NetworkCredentials,
+    },
+    DismissInvite(u64),
     SelectNetwork {
         id: String,
         allow_steam: bool,

@@ -9,6 +9,10 @@ mod native;
 #[cfg(feature = "desktop")]
 mod net_adapters;
 #[cfg(feature = "desktop")]
+mod net_path;
+#[cfg(feature = "desktop")]
+mod net_probe;
+#[cfg(feature = "desktop")]
 mod net_setup;
 #[cfg(feature = "desktop")]
 mod online;

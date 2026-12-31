@@ -101,6 +101,22 @@ impl Controller {
                 }
             }
             Action::CardDetails(id) => self.load_card_details(id),
+            Action::WatchNetwork(open) => self.watch_network(open),
+            Action::ProbeNetwork { peer } => self.network_send(&peer, None)?,
+            Action::ShareNetwork { peer, credentials } => {
+                self.network_send(&peer, Some(credentials))?
+            }
+            Action::DismissInvite(sequence) => {
+                if self
+                    .model
+                    .network
+                    .received
+                    .as_ref()
+                    .is_some_and(|i| i.sequence == sequence)
+                {
+                    self.model.network.received = None;
+                }
+            }
             Action::RefreshNetwork => self.refresh_routes(false),
             Action::CheckNetwork => self.refresh_routes(true),
             Action::SelectNetwork { id, allow_steam } => self.choose_route(id, allow_steam)?,

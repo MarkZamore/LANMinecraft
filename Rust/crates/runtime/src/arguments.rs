@@ -69,6 +69,21 @@ fn property(arg: &str) -> Option<&str> {
         .map(|v| v.split('=').next().unwrap_or_default())
         .filter(|s| !s.is_empty())
 }
+fn managed_network_option(option: &str) -> bool {
+    matches!(
+        property(option),
+        Some(
+            "lanminecraft.route"
+                | "lanminecraft.bind"
+                | "lanminecraft.exe"
+                | "lanminecraft.packHash"
+                | "lanminecraft.allowSteam"
+                | "lanminecraft.telemetry"
+                | "lanminecraft.tickets"
+                | "lanminecraft.notice.directory"
+        )
+    )
+}
 fn merge(base: Vec<String>, main: &str, extras: Vec<String>) -> Result<Vec<String>> {
     let mut positions = base.iter().enumerate().filter(|(_, v)| *v == main);
     let (mut boundary, _) = positions
@@ -541,16 +556,7 @@ pub fn command(
             .filter(|s| s.starts_with('-'))
         {
             ensure!(
-                !matches!(
-                    property(option),
-                    Some(
-                        "lanminecraft.route"
-                            | "lanminecraft.bind"
-                            | "lanminecraft.exe"
-                            | "lanminecraft.packHash"
-                            | "lanminecraft.allowSteam"
-                    )
-                ),
+                !managed_network_option(option),
                 "Параметры подключения задаются в разделе «Сетевая игра»"
             );
             if seen.insert(option) {
@@ -751,6 +757,22 @@ mod tests {
         assert_eq!(cmd.get_current_dir(), short.get_current_dir());
         assert!(cmd.get_envs().eq(short.get_envs()));
         Ok(())
+    }
+    #[test]
+    fn pack_cannot_redirect_or_switch_off_network_hooks() {
+        for key in [
+            "telemetry",
+            "tickets",
+            "notice.directory",
+            "route",
+            "allowSteam",
+        ] {
+            assert!(managed_network_option(&format!(
+                "-Dlanminecraft.{key}=false"
+            )));
+            assert!(managed_network_option(&format!("-Dlanminecraft.{key}")));
+        }
+        assert!(!managed_network_option("-Dlanminecraft.ticketsExtra=true"));
     }
     #[test]
     fn heap_matches_558() {

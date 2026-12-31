@@ -33,7 +33,7 @@ fn default_provider() -> tokio_rustls::rustls::crypto::CryptoProvider {
 mod stream;
 const DOMAIN: &str = "lanminecraft.invalid";
 const HELLO: &[u8; 4] = b"LMD1";
-type Channel = TlsStream<tokio::net::TcpStream>;
+pub(crate) type Channel = TlsStream<tokio::net::TcpStream>;
 
 #[derive(Copy, Clone)]
 pub enum Role {
@@ -61,7 +61,7 @@ pub fn run(role: Role) -> i32 {
     if result.is_ok() { 0 } else { 1 }
 }
 
-enum Endpoint {
+pub(crate) enum Endpoint {
     Host {
         listener: TcpListener,
         tls: TlsAcceptor,
@@ -97,7 +97,7 @@ fn valid_addr(a: SocketAddr) -> Result<()> {
     Ok(())
 }
 impl Endpoint {
-    async fn host(local: SocketAddr) -> Result<(Self, String)> {
+    pub(crate) async fn host(local: SocketAddr) -> Result<(Self, String)> {
         let listener = TcpListener::bind(local).await?;
         let cert = rcgen::generate_simple_self_signed(vec![DOMAIN.into()])?;
         let mut secret = [0; 32];
@@ -127,7 +127,7 @@ impl Endpoint {
             offer,
         ))
     }
-    fn guest(local: SocketAddr, offer: &str) -> Result<Self> {
+    pub(crate) fn guest(local: SocketAddr, offer: &str) -> Result<Self> {
         let mut parts = offer.split(',');
         ensure!(parts.next() == Some("v1"), "version");
         let mut peer = parts.next().context("peer")?.parse::<SocketAddr>()?;
@@ -166,7 +166,7 @@ impl Endpoint {
             secret,
         })
     }
-    async fn open(&self) -> Result<Channel> {
+    pub(crate) async fn open(&self) -> Result<Channel> {
         match self {
             Self::Host {
                 listener,
@@ -245,7 +245,7 @@ async fn session(role: Role) -> Result<()> {
     );
     stdout.write_all(b"OK\n").await?;
     stdout.flush().await?;
-    let mut state = stream::Session::default();
+    let mut state = stream::Session::start();
     loop {
         if state.pump(channel, &mut stdin, &mut stdout).await? {
             eprintln!(
@@ -260,12 +260,38 @@ async fn session(role: Role) -> Result<()> {
             state.received, state.base
         );
         channel = timeout(Duration::from_secs(10), endpoint.connect()).await??;
+        state.reconnected();
         eprintln!(
             "[LANMinecraft] LAN reconnected in {} ms",
             interrupted.elapsed().as_millis()
         );
     }
 }
+// Session-local presence hint only. The scoped, expiring request file remains
+// authoritative. No handles, disk probes or timers retained by an idle bridge.
+#[cfg(feature = "desktop")]
+pub(crate) fn monitoring(publish: bool) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::{
+        os::windows::io::{FromRawHandle, OwnedHandle},
+        ptr,
+    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, OpenEventW};
+    let name = windows_sys::core::w!("Local\\LANMinecraft.NetworkDiagnostics.569");
+    // SAFETY: the static name is nul terminated. Both APIs return an owned
+    // kernel handle on success, immediately wrapped for automatic close.
+    let raw = unsafe {
+        if publish {
+            CreateEventW(ptr::null(), 1, 0, name)
+        } else {
+            OpenEventW(EVENT_MODIFY_STATE, 0, name)
+        }
+    };
+    if raw.is_null() {
+        return None;
+    }
+    Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

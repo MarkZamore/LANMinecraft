@@ -281,6 +281,15 @@ impl Job {
 
 impl Controller {
     pub(crate) fn bind_account(&mut self, account: Option<Account>) {
+        if self.account.as_ref().map(|a| a.id) != account.as_ref().map(|a| a.id) {
+            let n = &mut self.model.network;
+            n.friends.clear();
+            n.received = None;
+            n.share_busy = false;
+            n.probe_busy = false;
+            n.share_status.clear();
+            n.probe_status.clear();
+        }
         self.model.steam_name = account.as_ref().map(|a| a.persona.clone());
         if account.is_none() {
             self.launch_cancel.store(true, Ordering::Release);
