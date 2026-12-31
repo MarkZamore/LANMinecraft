@@ -1,7 +1,7 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LauncherCache.ps1"
-foreach ($case in @(@(1,1GB,1),@(4,12GB,4),@(16,16GB,8),@(8,5GB,2),@(32,2GB,1))) {
+foreach ($case in @(@(1,1GB,1),@(4,12GB,4),@(6,16GB,5),@(7,11GB,6),@(7,(11GB-1),5),@(16,16GB,8),@(8,5GB,2),@(32,2GB,1))) {
     if ((Get-LauncherBuildJobs $case[0] $case[1]) -ne $case[2]) {throw "Unexpected build limit: $case"}
 }
 
