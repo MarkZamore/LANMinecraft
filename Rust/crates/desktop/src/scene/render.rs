@@ -773,12 +773,22 @@ impl Ui {
             );
         }
         let steam = self.model.steam_status();
-        let steam_rect = rect(side.x, h - 44., side.w, 20.);
-        c.text(steam_rect, &steam, Body, TEXT, Left);
+        let connect = self.model.can_connect_steam();
+        let mut steam_rect = rect(side.x, h - 44., side.w, 20.);
+        let mut color = TEXT;
+        if connect {
+            steam_rect.w = c.metrics(&steam, Body, side.w).0.ceil().min(side.w);
+            if self.hover == Key::Steam || self.focus == Key::Steam {
+                color = self.accent;
+                let y = steam_rect.bottom() - 2.;
+                c.line((steam_rect.x, y), (steam_rect.x + steam_rect.w, y), color);
+            }
+        }
+        c.text(steam_rect, &steam, Body, color, Left);
         self.hit(
             Key::Steam,
             steam_rect,
-            false,
+            connect,
             &self.model.steam_hint.clone(),
         );
     }

@@ -183,15 +183,7 @@ impl Store {
         if m.release_number < self.release_floor || !m.available(current) || self.rejected(m)? {
             return Ok(false);
         }
-        // A rebuilt pointer with another commit but the same EXE would
-        // otherwise reach schedule() on every startup and fail before UI.
-        if let Some(file) = self.root.read(&self.name)?
-            && file.metadata()?.len() == m.size_bytes
-            && file_hash(&file)?.eq_ignore_ascii_case(&m.sha256)
-        {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!same_exe(&self.root, &self.name, m)?)
     }
 
     fn staged(&self, include_ready: bool) -> Result<Vec<(Arc<Dir>, Manifest)>> {
@@ -391,6 +383,15 @@ impl Store {
     }
 }
 
+// A rebuilt pointer with another commit but the same EXE must not
+// trigger staging, including on the first run without an update store.
+fn same_exe(root: &Dir, name: &str, m: &Manifest) -> Result<bool> {
+    let Some(file) = root.read(name)? else {
+        return Ok(false);
+    };
+    Ok(file.metadata()?.len() == m.size_bytes && file_hash(&file)?.eq_ignore_ascii_case(&m.sha256))
+}
+
 fn pair(dir: &Dir) -> Result<Option<Manifest>> {
     let Some(file) = dir.read(POINTER)? else {
         return Ok(None);
@@ -502,7 +503,7 @@ impl Transaction {
 }
 
 pub fn prestart(root: &Path, current: &str, game_in_use: bool) -> Result<Startup> {
-    if current.is_empty() {
+    if current.is_empty() || !root.join("Minecraft").try_exists()? {
         return Ok(Startup::Continue);
     }
     let store = Store::current(root)?;
@@ -658,6 +659,9 @@ fn schedule(store: &Store, target: Manifest, restart: bool) -> Result<()> {
 }
 
 pub fn confirm(root: &Path) -> Result<()> {
+    if !root.join("Minecraft").try_exists()? {
+        return Ok(());
+    }
     let store = Store::current(root)?;
     confirm_store(&store)
 }
@@ -938,17 +942,61 @@ pub fn check(
     if current.is_empty() {
         return Ok(None);
     }
+    if !root.join("Minecraft").try_exists()? {
+        let exe = env::current_exe()?.canonicalize()?;
+        let dir = Dir::replacement_root(root)?;
+        ensure!(
+            exe.parent() == Some(&dir.path),
+            "Приложение запущено из другой папки"
+        );
+        let name = exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Имя приложения")?;
+        return check_channel(
+            ChannelState::Fresh {
+                root: &dir,
+                name,
+                floor: env!("LAUNCHER_RELEASE").parse()?,
+                prepare: &|| crate::private_temp(root),
+            },
+            current,
+            progress,
+            lm_io::Http::new,
+        );
+    }
     let store = Store::current(root)?;
     check_with(&store, current, progress, lm_io::Http::new)
+}
+
+// A fresh launcher has no update journal, rejected digest or offline
+// candidate. Do not create any of those directories to read the pointer.
+enum ChannelState<'a> {
+    Existing(&'a Store),
+    Fresh {
+        root: &'a Dir,
+        name: &'a str,
+        floor: u32,
+        prepare: &'a dyn Fn() -> Result<()>,
+    },
 }
 
 fn check_with<S: Source>(
     store: &Store,
     current: &str,
+    progress: impl FnMut(Progress) -> bool,
+    source: impl FnOnce() -> Result<S>,
+) -> Result<Option<Manifest>> {
+    check_channel(ChannelState::Existing(store), current, progress, source)
+}
+
+fn check_channel<S: Source>(
+    state: ChannelState<'_>,
+    current: &str,
     mut progress: impl FnMut(Progress) -> bool,
     source: impl FnOnce() -> Result<S>,
 ) -> Result<Option<Manifest>> {
-    let cached = {
+    let cached = if let ChannelState::Existing(store) = state {
         let _guard = store
             .gate
             .lock(5000)?
@@ -958,6 +1006,8 @@ fn check_with<S: Source>(
             "Обновление ожидает подтверждения"
         );
         store.ready(current)?
+    } else {
+        None
     };
     let cancel = AtomicBool::new(false);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -990,7 +1040,13 @@ fn check_with<S: Source>(
             return Err(Cancelled.into());
         }
         let m = Manifest::parse(&data)?;
-        if !store.eligible(&m, current)?
+        let eligible = match state {
+            ChannelState::Existing(store) => store.eligible(&m, current)?,
+            ChannelState::Fresh {
+                root, name, floor, ..
+            } => m.release_number >= floor && m.available(current) && !same_exe(root, name, &m)?,
+        };
+        if !eligible
             || cached.as_ref().is_some_and(|old| {
                 old.release_number > m.release_number
                     || (old.commit_sha.eq_ignore_ascii_case(&m.commit_sha)
@@ -1009,6 +1065,33 @@ fn check_with<S: Source>(
         if !progress(starting) {
             return Err(Cancelled.into());
         }
+        let opened;
+        let store = match state {
+            ChannelState::Existing(store) => store,
+            ChannelState::Fresh {
+                root,
+                name,
+                prepare,
+                ..
+            } => {
+                // Play may have initialized the same installation while the
+                // manifest was in flight. Recheck under the usual update lock.
+                prepare()?;
+                opened = Store::open(&root.path, name)?;
+                let _guard = opened
+                    .gate
+                    .lock(5000)?
+                    .context("Установка обновления занята")?;
+                ensure!(
+                    opened.transaction()?.is_none() && !opened.legacy_active()?,
+                    "Установка уже выполняется"
+                );
+                if !opened.eligible(&m, current)? {
+                    return Ok(None);
+                }
+                &opened
+            }
+        };
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir = store
             .updates
@@ -1074,7 +1157,9 @@ fn check_with<S: Source>(
             if !progress(checking) {
                 return Err(Cancelled.into());
             }
-            if cached.is_some() {
+            if let ChannelState::Existing(store) = state
+                && cached.is_some()
+            {
                 let _guard = store
                     .gate
                     .lock(5000)?

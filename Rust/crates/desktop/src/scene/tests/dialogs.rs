@@ -92,14 +92,14 @@ fn cases() -> [(&'static str, Message); 8] {
 #[ignore = "Requires a managed UI run. See tools/RustUiBaseline."]
 fn capture_dialogs() {
     let output = qa_dir("native-dialogs");
-    let bg = PathBuf::from(std::env::var_os("LANMINECRAFT_UI_BACKGROUND").unwrap());
+    let bg = reference_background();
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
     for scale in [1f32, 1.25, 1.5, 2.] {
         let width = 568.;
         let pw = (width * scale).ceil() as u32;
-        let (measure, _) = Canvas::offscreen(pw, 1, scale, std::path::Path::new("")).unwrap();
+        let (measure, _) = Canvas::offscreen(pw, 1, scale, &[]).unwrap();
         for (id, message) in cases() {
             let mut ui = Ui::new(
                 Model {
@@ -110,7 +110,7 @@ fn capture_dialogs() {
             );
             let height = ui.dialog_height(&measure, width);
             let ph = (height * scale).ceil() as u32;
-            let (canvas, bitmap) = Canvas::offscreen(pw, ph, scale, &bg).unwrap();
+            let (canvas, bitmap) = Canvas::offscreen(pw, ph, scale, bg).unwrap();
             ui.draw_secondary(&canvas, width, height);
             canvas.end().unwrap();
             dump_png(&bitmap, pw, ph, &output, &format!("{id}-{scale}x"));

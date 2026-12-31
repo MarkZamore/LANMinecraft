@@ -396,6 +396,106 @@ fn channel(store: &Store) -> Channel<'_> {
         concurrent_version: None,
     }
 }
+
+#[test]
+fn r04_first_run_reads_channel_without_creating_any_directory() -> Result<()> {
+    let root = Fixture::new();
+    let dir = Dir::replacement_root(&root.0)?;
+    dir.write_atomic(EXE, b"installed version")?;
+    let current = format!("{:040x}", 559);
+    let minecraft = root.0.join("Minecraft");
+    assert_eq!(prestart(&root.0, &current, false)?, Startup::Continue);
+    confirm(&root.0)?;
+    assert!(!minecraft.try_exists()?);
+    let (_source_root, source_store) = fixture();
+    let fresh = || ChannelState::Fresh {
+        root: &dir,
+        name: EXE,
+        floor: 559,
+        prepare: &|| panic!("unexpected staging"),
+    };
+    for pointer in [
+        release(558, b"older"),
+        release(559, b"current"),
+        release(560, b"installed version"),
+    ] {
+        let source = Channel {
+            pointer,
+            delivery: Delivery::Forbid,
+            ..channel(&source_store)
+        };
+        assert!(check_channel(fresh(), &current, |_| true, || Ok(source))?.is_none());
+        assert!(!minecraft.try_exists()?);
+    }
+    assert!(
+        check_channel::<Channel>(fresh(), &current, |_| true, || anyhow::bail!("offline")).is_err()
+    );
+    assert!(!minecraft.try_exists()?);
+    let err = check_channel(
+        fresh(),
+        &current,
+        |p| !matches!(p.stage, Stage::Starting(_)),
+        || Ok(channel(&source_store)),
+    )
+    .unwrap_err();
+    assert!(err.is::<Cancelled>());
+    assert!(!minecraft.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn r04_first_update_creates_store_only_after_selection_even_if_play_races() -> Result<()> {
+    let (_source_root, source_store) = fixture();
+    let next = env!("LAUNCHER_RELEASE").parse::<u32>()? + 1;
+    for play in [false, true] {
+        let root = Fixture::new();
+        let dir = Dir::replacement_root(&root.0)?;
+        dir.write_atomic(EXE, b"installed version")?;
+        let minecraft = root.0.join("Minecraft");
+        let pointer = release(next, b"new bytes");
+        let source = Channel {
+            pointer: pointer.clone(),
+            ..channel(&source_store)
+        };
+        let prepare = || {
+            dir.personal()?.child("Temp")?;
+            Ok(())
+        };
+        let state = ChannelState::Fresh {
+            root: &dir,
+            name: EXE,
+            floor: next - 1,
+            prepare: &prepare,
+        };
+        let result = check_channel(
+            state,
+            "current",
+            |p| {
+                if matches!(p.stage, Stage::Starting(_)) {
+                    assert!(!minecraft.exists());
+                    if play {
+                        dir.personal()
+                            .unwrap()
+                            .write_atomic("settings.json", b"saved")
+                            .unwrap();
+                    }
+                }
+                true
+            },
+            || Ok(source),
+        )?;
+        assert_eq!(result, Some(pointer));
+        assert_eq!(Store::open(&root.0, EXE)?.ready("current")?, result);
+        assert!(minecraft.join("Personal/Temp").is_dir());
+        if play {
+            assert_eq!(
+                fs::read(minecraft.join("Personal/settings.json"))?,
+                b"saved"
+            );
+        }
+    }
+    Ok(())
+}
 fn assert_no_staging(store: &Store) {
     assert!(fs::read_dir(&store.updates.path).unwrap().all(|e| {
         !e.unwrap()

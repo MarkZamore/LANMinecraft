@@ -83,7 +83,7 @@ try {
         }
         $name
     })
-    foreach ($name in 'kernel32.dll','user32.dll','winhttp.dll') {
+    foreach ($name in 'kernel32.dll','user32.dll') {
         if ($name -notin $dlls) { throw "Missing Windows dependency $name" }
     }
     # Only these desktop dependencies may be deferred. A delay descriptor
@@ -146,7 +146,27 @@ try {
     if ($requested.level -cne 'asInvoker' -or $requested.uiAccess -cne 'false' -or $dpi.InnerText -cne 'PerMonitorV2') {
         throw 'Invalid privilege level or DPI policy'
     }
-    $ascii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+    $image = [IO.File]::ReadAllBytes($exe)
+    $ascii = [Text.Encoding]::ASCII.GetString($image)
+    # The old WinHTTP bootstrap is gone. Require the two actual offline
+    # payloads in the final artifact, not just their names or pin strings.
+    $lock = Get-Content -LiteralPath "$PSScriptRoot/desktop-components.lock.json" -Raw | ConvertFrom-Json
+    $offsets = [regex]::Matches($ascii, 'LMHOST01')
+    foreach ($kind in 'assets','steam-native') {
+        $pins = @($lock.components | Where-Object kind -CEQ $kind)
+        if ($pins.Count -ne 1) { throw "Missing or duplicate desktop pin $kind" }
+        $pin = $pins[0]
+        $found = 0
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            foreach ($match in $offsets) {
+                if ($match.Index + $pin.sizeBytes -gt $image.Length) { continue }
+                $digest = $sha.ComputeHash($image, $match.Index, $pin.sizeBytes)
+                if ([Convert]::ToHexString($digest).ToLowerInvariant() -ceq $pin.sha256) { $found++ }
+            }
+        } finally { $sha.Dispose() }
+        if ($found -ne 1) { throw "Expected exactly one verified embedded packet for $kind, found $found" }
+    }
     if ($ascii.Contains("## 558`r`n- ") -or $ascii.Contains("## 558`n- ")) {
         throw 'The release history must be fetched on demand, not embedded'
     }

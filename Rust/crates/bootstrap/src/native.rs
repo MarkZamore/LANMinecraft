@@ -278,17 +278,6 @@ impl Dir {
         .context("Не удалось создать файл")
     }
 
-    pub fn partial(&self, name: &str) -> Result<File> {
-        self.relative(
-            name,
-            FILE_READ_DATA | FILE_WRITE_DATA | DELETE,
-            0,
-            nt::FILE_OPEN_IF,
-            false,
-        )?
-        .context("Не удалось открыть временный файл")
-    }
-
     pub fn remove(&self, name: &str) -> Result<()> {
         if let Some(f) = self.relative(name, DELETE, 0, nt::FILE_OPEN, false)? {
             discard(&f)?;

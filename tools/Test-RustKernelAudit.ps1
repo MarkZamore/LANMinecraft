@@ -6,7 +6,7 @@
 param(
     [Parameter(Mandatory,ParameterSetName='Run')][string] $ExecutablePath,
     [Parameter(Mandatory,ParameterSetName='Run')][ValidatePattern('^[A-Za-z0-9_-]+$')][string] $TaskName,
-    [Parameter(ParameterSetName='Run')][ValidateSet('Launcher','TrackPlaytime','PrunePlaytime')][string] $Scenario = 'Launcher',
+    [Parameter(ParameterSetName='Run')][ValidateSet('Launcher','ExistingLauncher','TrackPlaytime','PrunePlaytime')][string] $Scenario = 'Launcher',
     [Parameter(Mandatory,ParameterSetName='Test')][switch] $SelfTest
 )
 
@@ -135,12 +135,15 @@ $game = $null
 $stages = [Collections.Generic.List[string]]::new()
 $report = [ordered]@{
     mode = 'Windows-ETW-real-time'; version = $pe.ProductVersion; sha256 = $pe.Sha256
-    scenario = 'empty fixture, bootstrap, main window, 8 seconds idle, WM_CLOSE'
+    scenario = 'empty fixture, main window, 8 seconds idle, WM_CLOSE'
     scope = 'launcher PID only, controller PID for two canaries; no Java, Steam peer or updater'
     semantics = 'file requests and successful registry mutations; no inference for other PIDs'
     rawBytes = 0; maxBufferMiB = 16; traceStopped = $false; removed = $false
 }
-if ($Scenario -ne 'Launcher') {
+$ui = $Scenario -in 'Launcher','ExistingLauncher'
+if ($Scenario -eq 'ExistingLauncher') {
+    $report.scenario = 'existing profile, offline bootstrap, main window, 8 seconds idle, WM_CLOSE'
+} elseif (!$ui) {
     $report.scenario = $Scenario
     $report.scope = 'playtime helper PID, controller for canaries; isolated counters, no game, network or UI startup'
     $report.helperExitOk = $false
@@ -153,7 +156,12 @@ try {
     [IO.File]::Copy($source,$exe,$false)
     if ((Get-FileHash -LiteralPath $exe).Hash -ine $pe.Sha256) { throw 'Staged binary differs' }
     $stage = 'create suspended launcher'
-    if ($Scenario -eq 'Launcher') {
+    if ($ui) {
+        if ($Scenario -eq 'ExistingLauncher') {
+            $personal = Join-Path $install 'Minecraft/Personal'
+            [void][IO.Directory]::CreateDirectory($personal)
+            [IO.File]::WriteAllText((Join-Path $personal 'time.json'),'{"QaPrevious":17}')
+        }
         $trace = [LauncherKernelAudit]::new($exe)
     } else {
         $stage = 'seed isolated counters'
@@ -199,7 +207,7 @@ try {
         Invoke-Control 'start'
         $stage = "run $Scenario and verify termination"
         try {
-            if ($Scenario -eq 'Launcher') { $trace.Run() }
+            if ($ui) { $trace.Run() }
             else {
                 $trace.RunHelper()
                 $report.helperExitOk = $true
@@ -264,18 +272,27 @@ try {
     $report.needsReview = $reader.RequiresReview
     $report.byCategory = $reader.Counts
     if ($trace.Lost -or $trace.Wrapped -or $reader.OtherPid -or $reader.BadDecode -or $reader.UnknownSchema -or
-        $reader.Proofs -ne 4 -or !$reader.SubjectFileWrites -or !$reader.SubjectRegistryEvents) {
+        $reader.Proofs -ne 4 -or $reader.SubjectEvents -le $reader.SubjectRegistryEvents -or !$reader.SubjectRegistryEvents) {
         $stages.Add('incomplete attribution or provider coverage')
     }
     if ($reader.ContextErrors) { $stages.Add('unsupported classic ETW context') }
     if ($reader.ProductOutside -or $reader.ContextProduct) { $stages.Add('observed product write outside Minecraft') }
     if ((Get-FileHash -LiteralPath $exe).Hash -ine $pe.Sha256) { $stages.Add('executable changed') }
-    $stage = 'verify the private temporary directory'
-    $privateTemp = Join-Path $install 'Minecraft/Personal/Temp'
-    Assert-PlainPath $privateTemp
-    if (!(Test-Path -LiteralPath $privateTemp -PathType Container)) { throw 'Missing private temporary directory' }
-    $report.privateTempCreated = $true
-    if ($Scenario -ne 'Launcher') {
+    if ($ui -and (!$trace.SawMain -or $trace.SawBootstrap)) { $stages.Add('unexpected startup window sequence') }
+    if ($Scenario -eq 'Launcher') {
+        $stage = 'verify no installation before first disk operation'
+        if ($reader.SubjectFileWrites -or (Get-ChildItem -Force -LiteralPath $install | Where-Object Name -CNE 'LANMinecraft.exe')) {
+            throw 'Unexpected disk state before first action'
+        }
+        $report.privateTempCreated = $false
+    } else {
+        $stage = 'verify the private temporary directory'
+        $privateTemp = Join-Path $install 'Minecraft/Personal/Temp'
+        Assert-PlainPath $privateTemp
+        if (!$reader.SubjectFileWrites -or !(Test-Path -LiteralPath $privateTemp -PathType Container)) { throw 'Missing private writes or temporary directory' }
+        $report.privateTempCreated = $true
+    }
+    if (!$ui) {
         $stage = 'verify isolated counters'
         Assert-PlainPath $timeFile
         if ((Get-FileHash -LiteralPath $timeFile).Hash -eq $initialHash -or

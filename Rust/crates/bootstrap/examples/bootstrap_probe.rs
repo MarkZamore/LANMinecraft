@@ -1,4 +1,4 @@
-//! QA host for Test-PlaytimeObserver.ps1 and real pinned bootstrap downloads.
+//! QA host for Test-PlaytimeObserver.ps1 and embedded bootstrap preparation.
 //! Run only after copying the executable into an isolated project QA directory.
 use anyhow::{Context, Result, ensure};
 

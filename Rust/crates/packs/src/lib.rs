@@ -44,10 +44,14 @@ pub use maintenance::{launch_priority, maintenance_lease, published_pack, try_ma
 pub use manifest::*;
 pub use migration::RemovalPlan;
 
+type EmbeddedSeed = fn(&str) -> Result<&'static [u8]>;
+
 #[derive(Clone)]
 pub struct Library {
     minecraft: PathBuf,
     assets: Option<PathBuf>,
+    embedded: Option<EmbeddedSeed>,
+    deferred: catalog::deferred::Cache,
     steam: Arc<Value>,
     previews: Arc<Mutex<HashMap<String, Option<Preset>>>>,
     hashes: Arc<Mutex<hashes::Memo>>,
@@ -85,6 +89,8 @@ impl Library {
         Ok(Self {
             minecraft,
             assets: None,
+            embedded: None,
+            deferred: Default::default(),
             steam: Arc::new(Value::Null),
             previews: Default::default(),
             hashes: Default::default(),

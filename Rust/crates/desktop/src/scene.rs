@@ -288,7 +288,11 @@ impl Ui {
     fn play_caption(&self) -> &str {
         if self.model.running {
             "Игра запущена"
-        } else if !self.model.preparing && !self.play_enabled() && self.model.steam_name.is_none() {
+        } else if !self.model.preparing
+            && !self.play_enabled()
+            && !self.model.steam_deferred
+            && self.model.steam_name.is_none()
+        {
             "Включите Steam"
         } else if self.model.play.caption.is_empty() {
             "Играть"
@@ -555,6 +559,7 @@ impl Ui {
     }
     pub fn hover_link(&self) -> bool {
         matches!(self.hover, Key::Link { .. } | Key::Card(_))
+            || (self.hover == Key::Steam && self.model.can_connect_steam())
     }
     pub fn awaiting_initial_cards(&self) -> bool {
         self.model.loading_library && self.model.library.is_empty() && self.time < 0.25
@@ -703,6 +708,7 @@ impl Ui {
             }
             Key::Skin => self.pick_skin = true,
             Key::Preset => self.send(Action::ApplyPreset),
+            Key::Steam if self.model.can_connect_steam() => self.send(Action::ConnectSteam),
             Key::Network(action) => self.network_action(action),
             Key::Update => self.send(Action::Update),
             Key::Combo(i) => {

@@ -127,6 +127,16 @@ impl Plan {
         root: &Path,
         stage: Option<&Path>,
     ) -> Result<Option<Self>> {
+        Self::read_metadata(library, entries, root, stage, None)
+    }
+
+    pub(crate) fn read_metadata(
+        library: &Library,
+        entries: &[PackFile],
+        root: &Path,
+        stage: Option<&Path>,
+        memory: Option<&HashMap<String, Vec<u8>>>,
+    ) -> Result<Option<Self>> {
         if !entries.iter().any(|f| f.path == LOCAL) {
             return Ok(None);
         }
@@ -142,7 +152,13 @@ impl Plan {
                     path = p;
                 }
             }
-            let b = read(&path, max)?;
+            let b = match memory.and_then(|cache| cache.get(name)) {
+                Some(bytes) => {
+                    ensure!(bytes.len() as u64 <= max, "Превышен размер {name}");
+                    bytes.clone()
+                }
+                None => read(&path, max)?,
+            };
             ensure!(eq(&spec.sha256, &sha(&b)), "Изменились параметры ИИ");
             Ok(b)
         };

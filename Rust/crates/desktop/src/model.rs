@@ -162,7 +162,8 @@ impl Message {
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     pub release: u32,
-    pub background: PathBuf,
+    /// PNG in the launcher image. Empty for windows without a backdrop.
+    pub background: &'static [u8],
     pub placement: PathBuf,
     pub name: String,
     pub memory_gb: u32,
@@ -181,6 +182,8 @@ pub struct Model {
     pub unavailable_peers: Vec<String>,
     pub diagnostic_peers: Vec<Choice>,
     pub steam_name: Option<String>,
+    /// Steamworks has not been materialized yet on a portable first run.
+    pub steam_deferred: bool,
     pub steam_hint: String,
     pub network: Network,
     pub changelog: Arc<[(String, String)]>,
@@ -219,6 +222,7 @@ pub enum Action {
     /// Emitted once, after the first successful Direct2D EndDraw.
     Ready,
     MaintenancePresented,
+    ConnectSteam,
     CardDetails(String),
     Play {
         editing_name: bool,
@@ -271,7 +275,14 @@ pub enum Action {
 }
 
 impl Model {
+    pub(crate) fn can_connect_steam(&self) -> bool {
+        self.steam_deferred && self.steam_name.is_none()
+    }
+
     pub(crate) fn steam_status(&self) -> String {
+        if self.can_connect_steam() {
+            return "Подключить Steam".into();
+        }
         self.steam_name.as_ref().map_or_else(
             || "Нет подключения Steam".into(),
             |name| format!("Steam: {name}"),

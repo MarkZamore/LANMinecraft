@@ -230,7 +230,11 @@ impl Ui {
                     button.clone()
                 }
                 Key::Steam => {
-                    kind = Kind::Text;
+                    kind = if self.model.can_connect_steam() {
+                        Kind::Link
+                    } else {
+                        Kind::Text
+                    };
                     self.model.steam_status()
                 }
                 Key::None | Key::Bar(_) | Key::Card(_) | Key::Dismiss => continue,

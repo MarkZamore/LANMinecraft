@@ -1,5 +1,5 @@
 //! Direct2D scene in DIPs. COM and device objects stay on the creating thread.
-use std::{cell::RefCell, collections::HashMap, path::Path};
+use std::{cell::RefCell, collections::HashMap};
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -21,14 +21,13 @@ pub(crate) use textbox::Textbox;
 /// the normal synchronous path, including its error reporting, intact.
 pub(crate) struct Background(std::thread::JoinHandle<Option<previews::Pixels>>);
 impl Background {
-    pub fn start(path: &Path) -> Option<Self> {
-        if path.as_os_str().is_empty() {
+    pub fn start(bytes: &'static [u8]) -> Option<Self> {
+        if bytes.is_empty() {
             return None;
         }
-        let path = path.to_owned();
         std::thread::Builder::new()
             .name("launcher-background".into())
-            .spawn(move || previews::background(&path))
+            .spawn(move || previews::background(bytes))
             .ok()
             .map(Self)
     }
@@ -254,7 +253,7 @@ struct Measurements {
     count: usize,
 }
 impl Canvas {
-    pub fn window(hwnd: HWND, width: u32, height: u32, scale: f32, path: &Path) -> Result<Self> {
+    pub fn window(hwnd: HWND, width: u32, height: u32, scale: f32, bytes: &[u8]) -> Result<Self> {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let target = d2d.CreateHwndRenderTarget(
@@ -265,7 +264,7 @@ impl Canvas {
                     ..Default::default()
                 },
             )?;
-            let mut canvas = Self::new(target.cast()?, scale, path)?;
+            let mut canvas = Self::new(target.cast()?, scale, bytes)?;
             canvas.hwnd_target = Some(target);
             Ok(canvas)
         }
@@ -275,28 +274,22 @@ impl Canvas {
         width: u32,
         height: u32,
         scale: f32,
-        path: &Path,
+        bytes: &[u8],
         warm: Option<Background>,
     ) -> Result<Self> {
-        let mut canvas = Self::window(hwnd, width, height, scale, Path::new(""))?;
-        if !path.as_os_str().is_empty() {
+        let mut canvas = Self::window(hwnd, width, height, scale, &[])?;
+        if !bytes.is_empty() {
             canvas.background = Some(
                 match warm
                     .and_then(|job| job.0.join().ok().flatten())
                     .and_then(|pixels| pixels.upload(&canvas.target).ok())
                 {
                     Some(bitmap) => bitmap,
-                    None => canvas.read_background(path)?,
+                    None => canvas.decode(bytes)?,
                 },
             );
         }
         Ok(canvas)
-    }
-    fn read_background(&self, path: &Path) -> Result<ID2D1Bitmap> {
-        let data = std::fs::read(path).map_err(|err| {
-            windows::core::Error::new(windows::Win32::Foundation::E_FAIL, err.to_string())
-        })?;
-        self.decode(&data)
     }
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<()> {
         unsafe {
@@ -330,7 +323,7 @@ impl Canvas {
         width: u32,
         height: u32,
         scale: f32,
-        path: &Path,
+        bytes: &[u8],
     ) -> Result<(Self, IWICBitmap)> {
         unsafe {
             let wic: IWICImagingFactory =
@@ -343,10 +336,10 @@ impl Canvas {
             )?;
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let target = factory.CreateWicBitmapRenderTarget(&bitmap, &Self::properties(scale))?;
-            Ok((Self::new(target, scale, path)?, bitmap))
+            Ok((Self::new(target, scale, bytes)?, bitmap))
         }
     }
-    fn new(target: ID2D1RenderTarget, scale: f32, path: &Path) -> Result<Self> {
+    fn new(target: ID2D1RenderTarget, scale: f32, bytes: &[u8]) -> Result<Self> {
         unsafe {
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = target.CreateSolidColorBrush(&rgba(TEXT), None)?;
@@ -375,8 +368,8 @@ impl Canvas {
                 measures: Default::default(),
                 scale,
             };
-            if !path.as_os_str().is_empty() {
-                result.background = Some(result.read_background(path)?);
+            if !bytes.is_empty() {
+                result.background = Some(result.decode(bytes)?);
             }
             Ok(result)
         }

@@ -49,6 +49,13 @@ jobs:
         run: |
           $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\LANMinecraft.exe'
           & ./tools/Test-RustKernelAudit.ps1 -ExecutablePath $exe -TaskName rust-migration
+      - name: Verify private writes with an existing portable profile
+        if: always() && !cancelled() && steps.local-build.outcome == 'success'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\LANMinecraft.exe'
+          & ./tools/Test-RustKernelAudit.ps1 -ExecutablePath $exe -TaskName rust-migration -Scenario ExistingLauncher
       - name: Trace the playtime observer until its synthetic process exits
         if: always() && !cancelled() && steps.local-build.outcome == 'success'
         shell: pwsh

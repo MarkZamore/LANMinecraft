@@ -215,14 +215,34 @@ pub(super) fn unpack(
     files: &HashMap<&str, &PackFile>,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let mut required: HashSet<_> = asset.covers.iter().map(String::as_str).collect();
     if asset.kind == "jar" {
         let dst = under(target, &asset.covers[0])?;
         fs::create_dir_all(dst.parent().unwrap())?;
         fs::rename(archive, dst)?;
         return Ok(());
     }
-    let mut zip = zip::ZipArchive::new(File::open(archive)?)?;
+    unpack_zip(
+        File::open(archive)?,
+        asset,
+        files,
+        cancel,
+        |name, entry, size| {
+            let dst = under(target, name)?;
+            fs::create_dir_all(dst.parent().unwrap())?;
+            copy_checked(entry, File::create_new(&dst)?, size, cancel)
+        },
+    )
+}
+
+pub(super) fn unpack_zip(
+    archive: impl Read + std::io::Seek,
+    asset: &Asset,
+    files: &HashMap<&str, &PackFile>,
+    cancel: &AtomicBool,
+    mut extract: impl FnMut(&str, &mut dyn Read, u64) -> Result<String>,
+) -> Result<()> {
+    let mut required: HashSet<_> = asset.covers.iter().map(String::as_str).collect();
+    let mut zip = zip::ZipArchive::new(archive)?;
     ensure!(zip.len() <= 100_000, "Избыточное число записей ZIP");
     for i in 0..zip.len() {
         check(cancel)?;
@@ -242,9 +262,7 @@ pub(super) fn unpack(
             spec.size_bytes == entry.size(),
             "Размер файла {name} не совпадает"
         );
-        let dst = under(target, &name)?;
-        fs::create_dir_all(dst.parent().unwrap())?;
-        let digest = copy_checked(&mut entry, File::create_new(&dst)?, spec.size_bytes, cancel)?;
+        let digest = extract(&name, &mut entry, spec.size_bytes)?;
         ensure!(
             digest.eq_ignore_ascii_case(&spec.sha256),
             "Повреждён файл {name}"

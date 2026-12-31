@@ -120,7 +120,17 @@ impl Controller {
             Action::RefreshNetwork => self.refresh_routes(false),
             Action::CheckNetwork => self.refresh_routes(true),
             Action::SelectNetwork { id, allow_steam } => self.choose_route(id, allow_steam)?,
-            Action::InstallVpn(vpn) => self.install_vpn(vpn),
+            Action::InstallVpn(vpn) => {
+                if self.model.steam_deferred
+                    && !self.model.network.busy
+                    && !self.model.preparing
+                    && !self.model.running
+                    && !self.model.busy
+                {
+                    self.connect_first_session(None)?;
+                }
+                self.install_vpn(vpn)
+            }
             Action::Close => self.close(),
             Action::Answer { sequence, button } => {
                 if self
@@ -133,7 +143,16 @@ impl Controller {
                     answer(self, button.filter(|i| *i < p.message.buttons.len()))?;
                 }
             }
-            Action::Play { editing_name } if self.model.can_play => self.play(editing_name)?,
+            Action::ConnectSteam if self.model.steam_deferred => {
+                self.connect_first_session(None)?
+            }
+            Action::Play { editing_name } if self.model.can_play => {
+                if self.model.steam_deferred {
+                    self.connect_first_session(Some(editing_name))?;
+                } else {
+                    self.play(editing_name)?;
+                }
+            }
             Action::Update if self.install => {
                 self.restart = true;
                 if !self.model.running && !self.model.preparing {

@@ -69,6 +69,10 @@ pub(crate) struct Controller {
     watch: Option<Arc<AtomicBool>>,
     pub notices: lm_steam::notices::Notices,
     pub service: Option<Online>,
+    // Keep file guards alive until after Steam shutdown.
+    prepared: Option<Prepared>,
+    pending_install: bool,
+    pub(crate) first_play: Option<bool>,
     pub tx: Queue,
     pub workers: Handle,
     pub stop: Arc<AtomicBool>,
@@ -130,27 +134,63 @@ pub(crate) fn progress(text: &str, fraction: Option<f64>) -> Progress {
         dots: fraction.is_none(),
     }
 }
+// A launcher process owns one installation. Keep early diagnostics bounded
+// and associate them with the original path even in multi-profile tests.
+static EARLY_LOG: std::sync::Mutex<std::collections::VecDeque<(PathBuf, String)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
 pub(crate) fn log(mc: &Path, text: &str) {
+    let safe = text.split('?').next().unwrap_or_default();
+    let line = format!(
+        "{} {}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        safe
+    );
+    if !mc.is_dir() {
+        let mut pending = EARLY_LOG.lock().unwrap_or_else(|err| err.into_inner());
+        if !mc.is_dir() {
+            if pending.len() == 128 {
+                pending.pop_front();
+            }
+            pending.push_back((mc.into(), line.chars().take(2048).collect()));
+            return;
+        }
+    }
     if let Ok(path) = safe_join(mc, Path::new("Personal/Logs/logs.log")) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let safe = text.split('?').next().unwrap_or_default();
         if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(
-                file,
-                "{} {}",
-                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-                safe
-            );
+            let mut pending = EARLY_LOG.lock().unwrap_or_else(|err| err.into_inner());
+            pending.retain(|(root, early)| {
+                if root == mc {
+                    let _ = writeln!(file, "{early}");
+                    false
+                } else {
+                    true
+                }
+            });
+            drop(pending);
+            let _ = writeln!(file, "{line}");
         }
     }
 }
 
+#[cfg(test)]
 fn load_controller(
     root: &Path,
     assets: &Path,
-    background: &Path,
+    _background: &Path,
+    running: bool,
+    pending: bool,
+    trace: crate::startup::StartupTrace,
+) -> Result<(Controller, mpsc::Receiver<Task>)> {
+    open_controller(root, Some(assets), running, pending, trace)
+}
+
+fn open_controller(
+    root: &Path,
+    assets: Option<&Path>,
     running: bool,
     pending: bool,
     mut trace: crate::startup::StartupTrace,
@@ -158,16 +198,23 @@ fn load_controller(
     trace.mark("компоненты");
     let mc = safe_join(root, Path::new("Minecraft"))?;
     let personal = safe_join(&mc, Path::new("Personal"))?;
-    crate::maintenance::prestart(&mc)?;
-    let mut library = Library::new(root)?.with_assets(assets);
-    let (mut settings, recovered) = if running {
-        // A running game can still own the old world/instance names. Defer
-        // recovery of malformed selections as well as directory changes.
-        (Settings::open(&mc)?, None)
+    let pending_install = assets.is_none();
+    let mut library = Library::new(root)?;
+    let (mut settings, recovered) = if let Some(assets) = assets {
+        crate::maintenance::prestart(&mc)?;
+        library = library.with_assets(assets);
+        if running {
+            // A running game can still own the old world/instance names. Defer
+            // recovery of malformed selections as well as directory changes.
+            (Settings::open(&mc)?, None)
+        } else {
+            lm_worlds::recover(&mc)?;
+            library.migrate_legacy_aliases()?;
+            Settings::startup(&mc)?
+        }
     } else {
-        lm_worlds::recover(&mc)?;
-        library.migrate_legacy_aliases()?;
-        Settings::startup(&mc)?
+        library = library.defer_cache(|path| lm_bootstrap::embedded_file("assets", path));
+        (Settings::deferred(&mc)?, None)
     };
     trace.mark("настройки");
     if let Some(catalog) = lm_runtime::cached_steam_catalog(&mc, RELEASE.parse()?) {
@@ -188,8 +235,12 @@ fn load_controller(
     }
     let model = Model {
         release: RELEASE.parse()?,
-        background: background.into(),
-        placement: safe_join(&personal, Path::new("window-placement.json"))?,
+        background: lm_bootstrap::embedded_file("assets", "Background.png")?,
+        placement: if pending_install {
+            PathBuf::new()
+        } else {
+            safe_join(&personal, Path::new("window-placement.json"))?
+        },
         name: settings.get("playerName").to_owned(),
         memory_gb: settings.data["maxMemoryGb"].as_u64().unwrap_or(1) as u32,
         max_memory_gb: memory::max_heap(),
@@ -198,7 +249,13 @@ fn load_controller(
         selected_world: settings.get("selectedWorldRelativePath").into(),
         loading_library: true,
         network: routes::initial(&settings),
-        steam_hint: "Подключение к Steam…".into(),
+        steam_deferred: pending_install,
+        steam_hint: if pending_install {
+            "Подключить Steam и создать папку Minecraft до запуска игры"
+        } else {
+            "Подключение к Steam…"
+        }
+        .into(),
         running,
         play: Progress {
             caption: "Играть".into(),
@@ -234,6 +291,9 @@ fn load_controller(
         network: None,
         peers: vec![],
         service: None,
+        pending_install,
+        prepared: None,
+        first_play: None,
         tx,
         workers: Handle::current(),
         stop: Arc::default(),
@@ -281,19 +341,19 @@ fn load_controller(
 
 fn run(
     root: &Path,
-    prepared: Prepared,
+    prepared: Option<Prepared>,
     live: Vec<lm_runtime::GameSession>,
     pending: bool,
     trace: crate::startup::StartupTrace,
 ) -> Result<()> {
-    let (mut app, queue) = load_controller(
+    let (mut app, queue) = open_controller(
         root,
-        &prepared.assets,
-        &prepared.background,
+        prepared.as_ref().map(|p| p.assets.as_path()),
         !live.is_empty(),
         pending,
         trace,
     )?;
+    app.prepared = prepared;
     let (updates, models) = mpsc::channel();
     let tx = app.tx.clone();
     let model = app.model.clone();
@@ -304,11 +364,13 @@ fn run(
             let _enter = app.workers.clone();
             let _runtime = _enter.enter();
             app.http.limits().set_playing(app.model.running);
-            let _ = lm_steam::reports::prune(&personal);
             log(&app.mc, &format!("LANMinecraft {RELEASE} {COMMIT}"));
-            if let Err(e) = app.start_network(&prepared.steam_dll) {
-                app.model.steam_hint = e.to_string();
-                log(&app.mc, &format!("{e:#}"))
+            if let Some(dll) = app.prepared.as_ref().map(|p| p.steam_dll.clone()) {
+                let _ = lm_steam::reports::prune(&personal);
+                if let Err(e) = app.start_network(&dll) {
+                    app.model.steam_hint = e.to_string();
+                    log(&app.mc, &format!("{e:#}"))
+                }
             }
             app.trace.mark("сервисы");
             if let Err(e) = app.start_library() {
@@ -368,10 +430,13 @@ fn run(
                 }
             }
             app.service.take();
+            if app.install && app.pending_install {
+                app.settings.materialize(&app.mc)?;
+            }
             if app.install && !app.model.running && lm_runtime::live_sessions(&app.mc)?.is_empty() {
                 update::install(&app.root, COMMIT, app.restart)?;
             }
-            drop(prepared);
+
             Ok(())
         })?;
     let input = tx.clone();
@@ -391,7 +456,7 @@ fn run(
 
 pub fn desktop(
     root: &Path,
-    prepared: Prepared,
+    prepared: Option<Prepared>,
     live: Vec<lm_runtime::GameSession>,
     pending: bool,
     trace: crate::startup::StartupTrace,
@@ -414,6 +479,60 @@ pub fn desktop(
 }
 
 impl Controller {
+    // Only the controller thread changes installation state. Settings remain
+    // deferred until all mandatory files are available and validated.
+    fn persist_first_session(&mut self) -> Result<()> {
+        if !self.pending_install {
+            return Ok(());
+        }
+        let prepared = lm_bootstrap::prepare(&self.root, |_| true)?;
+        crate::maintenance::prestart(&self.mc)?;
+        let placement = safe_join(&self.mc, Path::new("Personal/window-placement.json"))?;
+        self.settings.materialize(&self.mc)?;
+        self.prepared = Some(prepared);
+        self.model.placement = placement;
+        self.pending_install = false;
+        log(&self.mc, "Создана папка Minecraft");
+        let (library, mc, tx) = (self.library.clone(), self.mc.clone(), self.tx.clone());
+        self.tasks += 1;
+        self.workers.spawn_blocking(move || {
+            if let Err(e) = library.persist_cache() {
+                log(&mc, &format!("Сохранение библиотеки: {e:#}"));
+            }
+            tx.post_service(|app| app.tasks -= 1);
+        });
+        Ok(())
+    }
+
+    fn connect_first_session(&mut self, play: Option<bool>) -> Result<()> {
+        lm_bootstrap::private_temp(&self.root)?;
+        self.persist_first_session()?;
+        let dll = self
+            .prepared
+            .as_ref()
+            .context("Не подготовлен Steam")?
+            .steam_dll
+            .clone();
+        self.start_network(&dll)?;
+        self.model.steam_deferred = false;
+        self.model.steam_hint = "Подключение к Steam…".into();
+        self.first_play = play;
+        if play.is_some() {
+            self.model.preparing = true;
+            self.model.play = progress("Проверка Steam", None);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resume_first_play(&mut self, editing_name: bool) -> Result<()> {
+        self.refresh_permissions();
+        ensure!(
+            self.model.can_play,
+            "Проверьте выбранную сборку перед запуском"
+        );
+        self.play(editing_name)
+    }
+
     pub fn close(&mut self) {
         self.watch_network(false);
         self.closing = true;
@@ -491,7 +610,12 @@ impl Controller {
             self.refresh_times();
             self.sync_waypoints()
         }
-        if self.catalog_ready && !self.model.preparing && !self.model.busy && !self.sending {
+        if !self.pending_install
+            && self.catalog_ready
+            && !self.model.preparing
+            && !self.model.busy
+            && !self.sending
+        {
             let error = self.refresh_disk().err().map(|e| format!("{e:#}"));
             if error != self.scan_error {
                 if let Some(e) = &error {
@@ -516,7 +640,11 @@ impl Controller {
         let available = !m.busy && !m.preparing && !m.running && !self.sending && !self.closing;
         let online = self.account.is_some() && self.network.is_some();
         let ready = self.catalog_ready && !m.checking_pack && m.play_hint.is_empty();
-        m.can_play = available && online && ready && !m.network.busy && !m.selected_pack.is_empty();
+        m.can_play = available
+            && (online || m.steam_deferred)
+            && ready
+            && !m.network.busy
+            && !m.selected_pack.is_empty();
         if !m.preparing && !m.running {
             m.play.caption = if !ready && !m.selected_pack.is_empty() {
                 if self.startup || m.checking_pack {

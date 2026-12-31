@@ -71,7 +71,7 @@ function Get-LauncherCacheInputs([string]$Root) {
     # In addition to Cargo's normal mtime checks, detect restored sources with
     # old timestamps and include resources embedded from outside each crate.
     $extras = @{
-        'lm-bootstrap' = @('Rust/build/release.rs','Program/Changelog.md','tools/desktop-components.lock.json')
+        'lm-bootstrap' = @('Rust/build/release.rs','Program/Changelog.md','tools/desktop-components.lock.json','tools/Prepare-DesktopComponentTests.ps1')
         'lm-fonts' = @('Program/Assets/Fonts')
         'lm-packs' = @('Program/LibrarySeed/catalog.json')
         'lm-runtime' = @('Rust/build/release.rs','Program/Changelog.md','Program/Resources','Program.Tests/Fixtures/LegacyLaunch')

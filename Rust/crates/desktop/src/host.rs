@@ -108,7 +108,7 @@ fn register(instance: HINSTANCE, main_class: PCWSTR) -> WinResult<()> {
 }
 fn window(initial: Model, tx: crate::Actions, rx: Receiver<Model>) -> WinResult<()> {
     let host = RefCell::new(Host {
-        background: crate::paint::Background::start(&initial.background),
+        background: crate::paint::Background::start(initial.background),
         popup: None,
         accessibility: None,
         ui: Ui::new(initial, tx),
@@ -207,7 +207,7 @@ fn theme(hwnd: HWND) {
 }
 fn restore(hwnd: HWND, path: &Path) -> bool {
     let read = || -> Option<(RECT, bool)> {
-        if fs::metadata(path).ok()?.len() > 4096 {
+        if path.as_os_str().is_empty() || fs::metadata(path).ok()?.len() > 4096 {
             return None;
         }
         let v: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
@@ -466,7 +466,7 @@ impl Host {
                 w,
                 h,
                 scale,
-                &self.ui.model.background,
+                self.ui.model.background,
                 self.background.take(),
             )?);
             self.ui.reset_previews = true;
@@ -683,7 +683,7 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             break;
                         }
                     };
-                    if app.ui.model.background != next.background {
+                    if !std::ptr::eq(app.ui.model.background, next.background) {
                         app.background = None;
                         app.canvas = None;
                     }

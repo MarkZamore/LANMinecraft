@@ -33,6 +33,27 @@ struct Snapshot {
     manifest: String,
 }
 
+#[test]
+fn deferred_manifest_reuses_verified_source_across_workers_and_play() -> Result<()> {
+    let stage = Stage::new(std::env::current_exe()?.parent().unwrap())?;
+    let library = Library::new(&stage.0)?.defer_cache(|_| bail!("unexpected seed"));
+    let entry = Catalog::seed()?.packs.remove(0);
+    let source = entry.source.clone();
+    let raw = r#"{"schemaVersion":1,"files":[],"assets":[]}"#;
+    library.remember_launch(&source, raw)?;
+    let worker = library.clone();
+    assert_eq!(worker.read_launch(&source)?, raw);
+    worker.save_bundle(&entry, raw.into(), vec![1, 2, 3])?;
+    assert!(!library.minecraft.exists());
+    worker.persist_cache()?;
+    assert_eq!(Library::new(&stage.0)?.read_launch(&source)?, raw);
+    let card: Cache = load(&library.cache(&source)?, LIMIT)?;
+    assert_eq!(card.entry, entry);
+    assert_eq!(card.manifest, raw);
+    assert_eq!(STANDARD.decode(card.bundle)?, [1, 2, 3]);
+    Ok(())
+}
+
 #[cfg(all(test, reference_qa))]
 #[test]
 fn launch_cache_preserves_case_sensitive_558_aliases_and_rejects_cross_source_metadata()
@@ -98,6 +119,9 @@ impl Library {
         self.library(&format!("Launch/{}.json", sha(source.key().as_bytes())))
     }
     fn read_launch(&self, source: &Source) -> Result<String> {
+        if let Some(raw) = self.deferred.read(source)? {
+            return Ok(raw);
+        }
         let saved: Snapshot = load(&self.launch_file(source)?, 3 * LIMIT)?;
         ensure!(saved.source == *source, "Изменился источник сборки.");
         Ok(saved.manifest)
@@ -107,12 +131,17 @@ impl Library {
         if self.read_launch(source).is_ok_and(|old| old == raw) {
             return Ok(());
         }
-        fs::create_dir_all(path.parent().context("Нет каталога Launch")?)?;
         let data = serde_json::to_vec(&json!({"source":source,"manifest":raw}))?;
         ensure!(data.len() <= 3 * LIMIT as usize);
         write_atomic(&path, &data)
     }
     fn remember_launch(&self, source: &Source, raw: &str) -> Result<()> {
+        if self.deferred.remember(source, raw)? {
+            return Ok(());
+        }
+        self.persist_launch(source, raw)
+    }
+    pub(super) fn persist_launch(&self, source: &Source, raw: &str) -> Result<()> {
         self.store_launch(source, raw)?;
         // GitHub aliases differing only by case share one request. 558 keyed
         // their on-disk files by the original spelling in the seed and index.

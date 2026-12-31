@@ -1,19 +1,23 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([string]$LockPath = '', [switch]$NoDownload)
+param([string]$LockPath = '', [switch]$NoDownload, [switch]$RustEmbedOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $customLock = [bool]$LockPath
 $candidateDirectory = ''
 $assetCandidateDirectory = ''
-if (!$LockPath -and $env:LANMINECRAFT_DESKTOP_TEST_CANDIDATE) {
+if ($RustEmbedOnly) {
+    if ($LockPath) { throw 'Rust builds use the repository lock only.' }
+    $ProgressPreference = 'SilentlyContinue'
+}
+if (!$RustEmbedOnly -and !$LockPath -and $env:LANMINECRAFT_DESKTOP_TEST_CANDIDATE) {
     $candidateDirectory = [IO.Path]::GetFullPath($env:LANMINECRAFT_DESKTOP_TEST_CANDIDATE)
     $LockPath = Join-Path $candidateDirectory 'desktop-components.json'
 }
 if (!$LockPath) { $LockPath = Join-Path $PSScriptRoot 'desktop-components.lock.json' }
 $LockPath = [IO.Path]::GetFullPath($LockPath)
-if ($env:LANMINECRAFT_DESKTOP_TEST_ASSETS_CANDIDATE) {
+if (!$RustEmbedOnly -and $env:LANMINECRAFT_DESKTOP_TEST_ASSETS_CANDIDATE) {
     if ($customLock -or $candidateDirectory) { throw 'Choose either a full lock or an assets-only candidate for desktop tests.' }
     $assetCandidateDirectory = [IO.Path]::GetFullPath($env:LANMINECRAFT_DESKTOP_TEST_ASSETS_CANDIDATE)
 }
@@ -150,7 +154,8 @@ $identity = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Tex
 $taskRoot = Join-Path $repository 'artifacts/agent-runs/desktop-component-tests'
 $fixture = Join-Path $taskRoot $identity
 Assert-DesktopOrdinaryPath $fixture
-[void][IO.Directory]::CreateDirectory($fixture)
+if ($RustEmbedOnly) { [void][IO.Directory]::CreateDirectory($taskRoot) }
+else { [void][IO.Directory]::CreateDirectory($fixture) }
 $run = [ordered]@{owner='desktop-component-tests';purpose='Reusable exact desktop runtime, UI and Steam test dependencies';createdUtc=[DateTime]::UtcNow.ToString('o');expectedBytes=512MB;deleteByUtc=[DateTime]::UtcNow.AddDays(7).ToString('o');requiredResults=@('Exact pinned packets and extracted fixture for repeated tests');reusableDependencyCache=$true}
 Write-DesktopBytesAtomic (Join-Path $taskRoot 'RUN.json') ([Text.UTF8Encoding]::new($false).GetBytes(($run|ConvertTo-Json)+"`n"))
 $lease = $null
@@ -162,6 +167,7 @@ while (!$lease) {
 try {
     $locations = [ordered]@{}
     foreach ($component in $lock.components) {
+        if ($RustEmbedOnly -and $component.kind -ceq 'desktop-runtime') { continue }
         # Independent components retain their own immutable cache, so a new
         # artwork pin does not duplicate the .NET and Steam payloads.
         $store = Join-Path $taskRoot ("component-$($component.kind)-$($component.sha256)")
@@ -201,8 +207,18 @@ try {
                 Move-Item -LiteralPath $part -Destination $packet
             } finally { if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force } }
         }
+        if ($RustEmbedOnly) {
+            # build.rs verifies the packet and manifest against the source lock
+            # before staging exactly these bytes in Cargo's private OUT_DIR.
+            $locations[$component.kind] = [IO.Path]::GetRelativePath($taskRoot, $packet)
+            continue
+        }
         $null = Test-DesktopPacket -Component $component -PacketPath $packet -ManifestPath (Join-Path $store ($component.kind+'.manifest')) -ExtractDirectory (Join-Path $store $component.kind)
         $locations[$component.kind] = [IO.Path]::GetRelativePath($taskRoot, $store)
+    }
+    if ($RustEmbedOnly) {
+        $locations | ConvertTo-Json -Compress
+        return
     }
     if ($assetCandidateDirectory) {
         Write-DesktopBytesAtomic (Join-Path $fixture 'desktop-components.json') ([Text.UTF8Encoding]::new($false).GetBytes(($lock|ConvertTo-Json -Depth 8)+"`n"))

@@ -946,3 +946,86 @@ async fn service_work_preserves_pending_frames_and_interactive_work_wakes_ui() -
     assert!(app.changed);
     Ok(())
 }
+
+// Optional local run with Steam closed exercises the real Steam DLL and
+// live GitHub preview. Run alone: it changes TEMP/TMP for this test process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_profile_only_materializes_on_explicit_disk_use() -> Result<()> {
+    use base64::Engine;
+    let root = std::env::current_exe()?
+        .parent()
+        .unwrap()
+        .join(format!("Первый запуск {}", std::process::id()));
+    fs::create_dir(&root)?;
+    let profile = Profile(root);
+    let skin = profile.0.join("Мой скин.png");
+    fs::write(&skin,base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAkklEQVR4nO3QQREAAAiAMPuX1hh7yBJwzD43OkBrgA7QGqADtAboAK0BOkBrgA7QGqADtAboAK0BOkBrgA7QGqADtAboAK0BOkBrgA7QGqADtAboAK0BOkBrgA7QGqADtAboAK0BOkBrgA7QGqADtAboAK0BOkBrgA7QGqADtAboAK0BOkBrgA7QGqADtAboAO0ARtDDsqXe37wAAAAASUVORK5CYII=")?)?;
+    let (mut app, queue) = open_controller(&profile.0, None, false, false, StartupTrace::begin())?;
+    app.catalog_ready = true;
+    app.startup = false;
+    log(&app.mc, "Проверка первого запуска?secret");
+    app.action(Action::SaveName("NewPlayer".into()))?;
+    app.action(Action::SelectSkin(skin.clone()))?;
+    app.action(Action::SetMemory(3))?;
+    let id = app.catalog.packs[0].relative_path.clone();
+    let smoke = std::env::var_os("LM_FIRST_PLAY_STEAM_CLOSED").is_some();
+    if smoke {
+        app.action(Action::ToggleMembership(id.clone()))?;
+        let until = Instant::now() + Duration::from_secs(90);
+        while app.model.checking_pack {
+            queue.recv_timeout(until.saturating_duration_since(Instant::now()))?(&mut app)?;
+            assert!(!app.mc.try_exists()?);
+        }
+    } else {
+        app.member.add(&id);
+        app.settings.set_membership(&app.member)?;
+        app.reload()?;
+    }
+    app.tick();
+    app.refresh();
+    assert!(
+        app.model.can_play && app.model.steam_deferred,
+        "{}",
+        app.model.play_hint
+    );
+    assert!(app.service.is_none() && app.model.placement.as_os_str().is_empty());
+    assert!(!app.mc.try_exists()?);
+    if smoke {
+        app.action(Action::Play {
+            editing_name: false,
+        })?;
+        assert!(app.model.preparing && app.first_play.is_some());
+        let until = Instant::now() + Duration::from_secs(20);
+        while app.first_play.is_some() {
+            queue.recv_timeout(until.saturating_duration_since(Instant::now()))?(&mut app)?;
+        }
+        assert!(app.account.is_none() && !app.model.preparing && !app.model.steam_deferred);
+        app.close();
+        app.service.take();
+    } else {
+        app.persist_first_session()?;
+    }
+    while app.tasks > 0 {
+        queue.recv_timeout(Duration::from_secs(10))?(&mut app)?;
+    }
+    let saved = Settings::open(&app.mc)?;
+    let log = fs::read_to_string(app.mc.join("Personal/Logs/logs.log"))?;
+    assert!(log.contains("Проверка первого запуска") && !log.contains("secret"));
+    assert_eq!(saved.get("playerName"), "NewPlayer");
+    assert_eq!(saved.skin_source(&app.mc), skin);
+    assert_eq!(saved.data["maxMemoryGb"], 3.min(app.model.max_memory_gb));
+    assert_eq!(saved.membership()?.client_relative_path, id);
+    assert!(saved.membership()?.contains(&id));
+    assert!(app.prepared.as_ref().unwrap().steam_dll.is_file());
+    assert!(
+        app.model
+            .placement
+            .ends_with("Personal/window-placement.json")
+    );
+    assert!(!app.pending_install);
+    app.model.steam_deferred = false;
+    assert!(app.resume_first_play(false).is_err());
+    assert!(!app.model.can_play && !app.model.running && !app.model.preparing);
+    assert!(!app.mc.join("Packs").exists());
+    Ok(())
+}

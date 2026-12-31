@@ -140,6 +140,7 @@ fn parse_history(bytes: &[u8]) -> Result<History> {
 }
 impl Controller {
     pub(super) fn load_history(&mut self) {
+        let library = self.library.clone();
         let (http, stop, tx, mc) = (
             self.http.clone(),
             self.stop.clone(),
@@ -172,7 +173,7 @@ impl Controller {
                 && let Ok(history)=parse_history(&bytes)
             {
                 publish(history);
-                let _ = tokio::task::spawn_blocking(move || write_atomic(&path,&bytes)).await;
+                let _ = tokio::task::spawn_blocking(move || library.cache_history(&bytes)).await;
             }
         });
     }
@@ -331,7 +332,7 @@ impl Controller {
     }
     fn catalog_loaded(&mut self, catalog: Catalog) -> Result<()> {
         self.catalog = catalog;
-        if !self.model.running {
+        if !self.model.running && !self.pending_install {
             self.library.rename_packs(&self.catalog)?;
             self.settings = Settings::open(&self.mc)?;
             self.member = self.settings.membership()?;
@@ -366,7 +367,7 @@ impl Controller {
         } else {
             self.select_current();
         }
-        if !self.model.running {
+        if !self.model.running && !self.pending_install {
             let (stop, lib, catalog, mc, tx) = (
                 self.stop.clone(),
                 self.library.clone(),
@@ -409,7 +410,7 @@ impl Controller {
                 });
             });
         }
-        if self.catalog.online && !self.model.running {
+        if self.catalog.online && !self.model.running && !self.pending_install {
             let keys: Vec<_> = self
                 .catalog
                 .packs
@@ -543,7 +544,12 @@ impl Controller {
         Ok(())
     }
     pub(crate) fn refresh_times(&mut self) {
-        let times = playtime::read(&self.root).unwrap_or_default();
+        // playtime::read opens (and may create) Minecraft/Personal.
+        let times = if self.pending_install {
+            Default::default()
+        } else {
+            playtime::read(&self.root).unwrap_or_default()
+        };
         let total = if times.total == 0 {
             String::new()
         } else {
@@ -775,6 +781,43 @@ mod tests {
     use super::super::tests::Profile;
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
+
+    #[tokio::test]
+    async fn deferred_library_offline_seed_has_full_cards_and_writes_nothing() -> Result<()> {
+        let root = std::env::current_exe()?
+            .parent()
+            .unwrap()
+            .join(format!("Чистая библиотека {}", std::process::id()));
+        fs::create_dir(&root)?;
+        let profile = Profile(root);
+        let (mut app, _) = open_controller(
+            &profile.0,
+            None,
+            false,
+            false,
+            crate::startup::StartupTrace::begin(),
+        )?;
+        let mut cards = vec![];
+        for entry in &app.catalog.packs {
+            if let Ok((card, stamp, deferred)) = app.library.startup_card(entry) {
+                assert!(stamp.is_none() && !deferred);
+                assert!(!card.preview.is_empty() && !card.description.is_empty());
+                cards.push(convert(entry, card));
+            }
+        }
+        assert!(!cards.is_empty());
+        let id = cards[0].id.clone();
+        app.model.library = cards.into();
+        app.catalog_loaded(app.catalog.clone())?;
+        assert!(app.catalog_ready && app.model.maintenance.is_empty());
+        app.member.add(&id);
+        app.settings.set_membership(&app.member)?;
+        app.reload()?;
+        assert!(app.model.library[0].added);
+        assert_eq!(app.model.selected_pack, id);
+        assert!(!app.mc.exists());
+        Ok(())
+    }
 
     fn open(profile: &Profile, running: bool) -> Result<Controller> {
         let (mut app, _) = load_controller(

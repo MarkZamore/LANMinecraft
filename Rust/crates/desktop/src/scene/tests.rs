@@ -67,7 +67,7 @@ fn accepted_pack_reveals_progress_from_library_once() {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
     {
-        let (canvas, _) = Canvas::offscreen(820, 560, 1., std::path::Path::new("")).unwrap();
+        let (canvas, _) = Canvas::offscreen(820, 560, 1., &[]).unwrap();
         let mut ui = Ui::new(model(), channel().0);
         ui.motion = false;
         ui.activate(Key::Section(0));
@@ -115,7 +115,7 @@ fn dropdown_hit_testing_outside_the_client_and_click_away() {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
     {
-        let (canvas, _) = Canvas::offscreen(260, 82, 1., std::path::Path::new("")).unwrap();
+        let (canvas, _) = Canvas::offscreen(260, 82, 1., &[]).unwrap();
         let (tx, rx) = channel();
         let mut ui = Ui::new(model(), tx);
         let area = rect(16., 505., 260., 82.);
@@ -268,7 +268,7 @@ fn report_owns_its_scroll_and_respects_utf16_hit_testing() {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
     {
-        let (canvas, _) = Canvas::offscreen(900, 940, 1., std::path::Path::new("")).unwrap();
+        let (canvas, _) = Canvas::offscreen(900, 940, 1., &[]).unwrap();
         let mut ui = Ui::new(model(), channel().0);
         ui.motion = false;
         ui.activate(Key::Section(2));
@@ -304,7 +304,7 @@ fn animated_section_draws_reversible_content_without_unlocking_busy_recipient() 
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
     {
-        let (canvas, _) = Canvas::offscreen(1025, 875, 1.25, std::path::Path::new("")).unwrap();
+        let (canvas, _) = Canvas::offscreen(1025, 875, 1.25, &[]).unwrap();
         let mut ui = Ui::new(
             Model {
                 can_send_world: true,
@@ -376,13 +376,8 @@ fn removal_dialog_routes_all_choices_without_a_destructive_default() {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
     for scale in [1f32, 1.25, 1.5, 2.] {
-        let (canvas, _bitmap) = Canvas::offscreen(
-            (568. * scale) as u32,
-            (320. * scale) as u32,
-            scale,
-            std::path::Path::new(""),
-        )
-        .unwrap();
+        let (canvas, _bitmap) =
+            Canvas::offscreen((568. * scale) as u32, (320. * scale) as u32, scale, &[]).unwrap();
         for count in [5, 6] {
             let mut buttons = vec![
                 "Убрать из списка",
@@ -432,12 +427,18 @@ fn removal_dialog_routes_all_choices_without_a_destructive_default() {
 }
 
 mod catalog;
+fn reference_background() -> &'static [u8] {
+    static PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PNG.get_or_init(|| {
+        let path =
+            std::env::var_os("LANMINECRAFT_UI_BACKGROUND").expect("checked Background.png path");
+        std::fs::read(path).unwrap()
+    })
+}
 fn reference_model(profile: &str) -> Model {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../Program");
     let mut m = model();
-    m.background = std::env::var_os("LANMINECRAFT_UI_BACKGROUND")
-        .expect("checked Background.png path")
-        .into();
+    m.background = reference_background();
     let history = std::fs::read_to_string(root.join("Changelog.md")).unwrap();
     m.changelog = history
         .split("\n## ")
@@ -527,7 +528,7 @@ fn capture_native() {
                     (width * scale).ceil() as u32,
                     (height * scale).ceil() as u32,
                 );
-                let (mut canvas, bitmap) = Canvas::offscreen(pw, ph, scale, &m.background).unwrap();
+                let (mut canvas, bitmap) = Canvas::offscreen(pw, ph, scale, m.background).unwrap();
                 canvas.prime(&m.library);
                 canvas.settle();
                 for mode in [

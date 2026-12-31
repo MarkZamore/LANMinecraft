@@ -59,6 +59,9 @@ impl Library {
     }
 
     pub fn startup_card(&self, entry: &CatalogEntry) -> Result<(Card, Option<PreviewStamp>, bool)> {
+        if self.deferred.active() {
+            return self.seed_card(entry).map(|card| (card, None, false));
+        }
         let path = self.tile_path(entry);
         let original = self.cache(&entry.source).and_then(|p| identity(&p)).ok();
         if let (Ok(path), Some(key)) = (&path, original)

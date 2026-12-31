@@ -749,7 +749,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
- "lm-fonts",
  "lm-io",
  "serde",
  "serde_json",
@@ -796,6 +795,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "flate2",
  "futures-util",
  "junction",
  "lm-io",

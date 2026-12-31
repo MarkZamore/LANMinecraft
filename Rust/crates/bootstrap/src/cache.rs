@@ -1,8 +1,7 @@
 use crate::{
-    Cancelled, Notify, Progress,
-    native::{Dir, Mutex, bytes_hash, discard, file_hash},
+    Cancelled, Progress,
+    native::{Dir, Mutex, bytes_hash, file_hash},
     packet::{self, Entry, Pin},
-    transport::{download, notify},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -11,52 +10,53 @@ use std::{
     io::Read,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 const PINS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/desktop.json"));
 
-#[derive(Debug)]
-pub(super) struct TransferFailure;
-
-impl std::fmt::Display for TransferFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Не удалось загрузить компонент")
-    }
+struct Embedded {
+    bytes: &'static [u8],
+    entries: Vec<Entry>,
 }
 
-pub(super) fn cancel_partial(root: &Path, stage: &str) -> Result<()> {
-    let kind = match stage {
-        "Загружаем оформление" => "assets",
-        "Загружаем библиотеку Steam" => "steam-native",
-        _ => return Ok(()),
+/// Verify each immutable EXE payload once, on its first use. The UI can read
+/// artwork without touching the Steam payload or creating any directories.
+fn embedded(kind: &str) -> Result<&'static Embedded> {
+    static ASSETS: OnceLock<Embedded> = OnceLock::new();
+    static STEAM: OnceLock<Embedded> = OnceLock::new();
+    let (slot, bytes): (_, &[u8]) = match kind {
+        "assets" => (
+            &ASSETS,
+            include_bytes!(concat!(env!("OUT_DIR"), "/assets.pak")),
+        ),
+        "steam-native" => (
+            &STEAM,
+            include_bytes!(concat!(env!("OUT_DIR"), "/steam-native.pak")),
+        ),
+        _ => anyhow::bail!("Неизвестный компонент"),
     };
-    let root = Dir::root(root)?;
-    let id = bytes_hash(
-        &root
-            .path
-            .as_os_str()
-            .encode_wide()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
-    );
+    if let Some(component) = slot.get() {
+        return Ok(component);
+    }
     let pins: [Pin; 2] = serde_json::from_slice(PINS)?;
     let pin = pins
         .iter()
         .find(|p| p.kind == kind)
-        .context("Не найден компонент")?;
-    let mutex = Mutex::new(&format!(
-        r"Local\LANMinecraft.Bootstrap.{id}.{kind}.{}",
-        pin.sha256
-    ))?;
-    if let Some(_guard) = mutex.lock(0)? {
-        root.child("Minecraft")?
-            .launcher_directory()?
-            .child("Bootstrap")?
-            .child(kind)?
-            .remove(&format!("{}.part", pin.sha256))?;
-    }
-    Ok(())
+        .context("Нет компонента")?;
+    pin.validate()?;
+    let entries = packet::parse(pin, bytes, true)?;
+    Ok(slot.get_or_init(|| Embedded { bytes, entries }))
+}
+
+pub fn embedded_file(kind: &str, path: &str) -> Result<&'static [u8]> {
+    let component = embedded(kind)?;
+    let entry = component
+        .entries
+        .iter()
+        .find(|e| e.name == path)
+        .with_context(|| format!("В компоненте {kind} отсутствует {path}"))?;
+    Ok(&component.bytes[entry.offset..entry.offset + entry.size])
 }
 
 /// Keep this value alive while UI resources or the Steam SDK are in use.
@@ -84,12 +84,16 @@ impl std::fmt::Debug for Guards {
 }
 
 pub fn prepare(root: &Path, mut progress: impl FnMut(Progress) -> bool) -> Result<Prepared> {
-    prepare_with(root, &mut progress, &mut download)
-}
-
-type Fetch<'a> = dyn FnMut(&str, &mut File, u64, &'static str, &mut Notify<'_>) -> Result<()> + 'a;
-
-fn prepare_with(root: &Path, progress: &mut Notify<'_>, fetch: &mut Fetch<'_>) -> Result<Prepared> {
+    let mut notify = |stage| -> Result<()> {
+        if !progress(Progress {
+            stage,
+            downloaded: 0,
+            total: 0,
+        }) {
+            return Err(Cancelled.into());
+        }
+        Ok(())
+    };
     let root = Dir::root(root)?;
     let bootstrap = root
         .child("Minecraft")?
@@ -117,7 +121,7 @@ fn prepare_with(root: &Path, progress: &mut Notify<'_>, fetch: &mut Fetch<'_>) -
             if let Some(guard) = mutex.lock(100)? {
                 break guard;
             }
-            notify(progress, "Ожидаем завершения другой подготовки", 0, 0)?;
+            notify("Ожидаем завершения другой подготовки")?;
         };
         let parent = bootstrap.child(&pin.kind)?;
         let marker = format!("LMDESK01\n{}\n{}\n", pin.kind, pin.sha256);
@@ -129,12 +133,11 @@ fn prepare_with(root: &Path, progress: &mut Notify<'_>, fetch: &mut Fetch<'_>) -
         let dir = parent.child(&pin.sha256)?;
         let manifest = format!("{}.manifest", pin.sha256);
         if !reuse(pin, &parent, &manifest, &dir, &mut guards)? {
-            let bytes = acquire(pin, &parent, progress, fetch)?;
-            notify(progress, "Проверяем и подготавливаем файлы", 0, 0)?;
-            let entries = packet::parse(pin, &bytes, true)?;
-            let dirs = inventory(&dir, &entries)?;
-            for entry in &entries {
-                notify(progress, "Проверяем и подготавливаем файлы", 0, 0)?;
+            let Embedded { bytes, entries } = embedded(&pin.kind)?;
+            notify("Проверяем и подготавливаем файлы")?;
+            let dirs = inventory(&dir, entries)?;
+            for entry in entries {
+                notify("Проверяем и подготавливаем файлы")?;
                 let (parent, name) = location(&dirs, &entry.name)?;
                 guards.files.push(materialize(
                     parent,
@@ -271,48 +274,41 @@ fn reuse(pin: &Pin, parent: &Dir, name: &str, dir: &Arc<Dir>, guards: &mut Guard
     Ok(true)
 }
 
-fn acquire(
-    pin: &Pin,
-    parent: &Dir,
-    progress: &mut Notify<'_>,
-    fetch: &mut Fetch<'_>,
-) -> Result<Vec<u8>> {
-    let mut part = parent.partial(&format!("{}.part", pin.sha256))?;
-    let stage = if pin.kind == "assets" {
-        "Загружаем оформление"
-    } else {
-        "Загружаем библиотеку Steam"
-    };
-    let size = pin.size_bytes as u64;
-    if part.metadata()?.len() == size && file_hash(&part)? != pin.sha256 {
-        part.set_len(0)?
-    }
-    for route in [&pin.url, &pin.api_url] {
-        match fetch(route, &mut part, size, stage, progress) {
-            Err(err) if err.is::<Cancelled>() => {
-                discard(&part)?;
-                return Err(err);
-            }
-            Err(err) if route == &pin.api_url => return Err(err.context(TransferFailure)),
-            Err(_) => continue,
-            Ok(()) if part.metadata()?.len() == size && file_hash(&part)? == pin.sha256 => {
-                let mut bytes = vec![0; pin.size_bytes];
-                part.read_exact(&mut bytes)?;
-                discard(&part)?;
-                return Ok(bytes);
-            }
-            Ok(()) => part.set_len(0)?,
-        }
-    }
-    Err(
-        anyhow::anyhow!("Размер или контрольная сумма компонента не совпадает")
-            .context(TransferFailure),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_run_reads_verified_assets_without_disk_and_repairs_offline() -> Result<()> {
+        let root = crate::playtime::fixture::Fixture::new();
+        let background = embedded_file("assets", "Background.png")?;
+        assert!(background.starts_with(b"\x89PNG"));
+        assert!(embedded_file("assets", "../Background.png").is_err());
+        assert!(embedded_file("desktop-runtime", "hostfxr.dll").is_err());
+        let steam = embedded_file("steam-native", "steam_api64.dll")?;
+        assert!(steam.starts_with(b"MZ"));
+        assert!(!root.0.join("Minecraft").exists());
+
+        let cancelled = prepare(&root.0, |_| false).unwrap_err();
+        assert!(cancelled.is::<Cancelled>());
+        let bundle = prepare(&root.0, |p| p.total == 0)?;
+        assert_eq!(std::fs::read(&bundle.background)?, background);
+        assert_eq!(std::fs::read(&bundle.steam_dll)?, steam);
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&bundle.steam_dll)
+                .is_err()
+        );
+        let path = bundle.steam_dll.clone();
+        drop(bundle);
+        std::fs::write(&path, vec![0; steam.len()])?;
+        let restored = prepare(&root.0, |p| p.total == 0)?;
+        assert_eq!(std::fs::read(&restored.steam_dll)?, steam);
+        drop(restored);
+        prepare(&root.0, |_| false)?;
+        Ok(())
+    }
 
     #[cfg(feature = "self-update")]
     #[test]

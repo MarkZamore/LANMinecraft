@@ -146,11 +146,22 @@ impl Controller {
                 self.bind_account(Some(account));
                 self.network = Some(network);
                 self.publish();
+                let first_play = self.first_play.take();
+                if first_play.is_some() {
+                    self.model.preparing = false;
+                }
                 if needs_reload {
                     self.reload()?;
                 }
+                if let Some(editing_name) = first_play {
+                    self.resume_first_play(editing_name)?;
+                }
             }
             OnlineEvent::Offline(message) => {
+                if self.first_play.take().is_some() {
+                    self.model.preparing = false;
+                    self.notice("Включите Steam", &message);
+                }
                 self.model.steam_hint = message;
                 self.bind_account(None);
                 self.world_status = Default::default();

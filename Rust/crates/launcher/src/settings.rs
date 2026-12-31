@@ -12,6 +12,7 @@ pub struct Settings {
     path: PathBuf,
     pub data: Value,
     source: Option<Vec<u8>>,
+    deferred: bool,
 }
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     if !path.try_exists()? {
@@ -147,7 +148,35 @@ impl Settings {
             json!({})
         };
         normalize(mc, &mut data)?;
-        Ok(Self { path, data, source })
+        Ok(Self {
+            path,
+            data,
+            source,
+            deferred: false,
+        })
+    }
+    /// A fresh launch can edit the entire settings document before any
+    /// portable storage exists. Existing installations always save normally.
+    #[cfg(feature = "desktop")]
+    pub fn deferred(mc: &Path) -> Result<Self> {
+        let path = safe_join(mc, Path::new("Personal/settings.json"))?;
+        let mut settings = Self::from_bytes(mc, path, None)?;
+        settings.deferred = true;
+        Ok(settings)
+    }
+    #[cfg(feature = "desktop")]
+    pub fn materialize(&mut self, mc: &Path) -> Result<()> {
+        if self.deferred {
+            ensure!(
+                self.path == safe_join(mc, Path::new("Personal/settings.json"))?,
+                "Изменился путь к настройкам"
+            );
+            // Keep edits in memory on failure so a retry cannot silently
+            // overwrite a settings file restored while the launcher was open.
+            self.persist()?;
+            self.deferred = false;
+        }
+        Ok(())
     }
     /// Recovery is confined to startup. A changed file during the session
     /// is a conflict, and a newer valid schema must never be downgraded.
@@ -241,6 +270,12 @@ impl Settings {
         Ok(true)
     }
     pub fn save(&mut self) -> Result<()> {
+        if self.deferred {
+            return Ok(());
+        }
+        self.persist()
+    }
+    fn persist(&mut self) -> Result<()> {
         let previous = read(&self.path)?;
         ensure!(
             previous == self.source,
@@ -301,6 +336,47 @@ mod tests {
         normalize(Path::new("."), &mut data)?;
         assert_eq!(data["addedPackRelativePaths"], json!([]));
         assert_eq!(data["maxMemoryGb"], 1);
+        Ok(())
+    }
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn first_session_keeps_choices_in_memory_until_disk_is_needed() -> Result<()> {
+        let mc = std::env::current_exe()?
+            .parent()
+            .unwrap()
+            .join(format!("first-session-{}", std::process::id()));
+        let mut settings = Settings::deferred(&mc)?;
+        settings.commit_name("First")?;
+        let skin = mc.with_file_name("Мой скин.png");
+        settings.set_skin_source(&mc, &skin)?;
+        let mut member = settings.membership()?;
+        assert!(member.add("Test Pack"));
+        member.client_relative_path = "Test Pack".into();
+        settings.set_membership(&member)?;
+        settings.data["maxMemoryGb"] = 1.into();
+        settings.save()?;
+        assert!(!mc.try_exists()?);
+
+        let personal = mc.join("Personal");
+        fs::create_dir_all(&personal)?;
+        fs::write(&settings.path, b"{}")?;
+        assert!(settings.materialize(&mc).is_err());
+        settings.commit_name("Retry")?;
+        assert_eq!(fs::read(&settings.path)?, b"{}");
+        fs::remove_file(&settings.path)?;
+
+        settings.materialize(&mc)?;
+        let saved = Settings::open(&mc)?;
+        assert_eq!(saved.get("playerName"), "Retry");
+        assert_eq!(saved.skin_source(&mc), skin);
+        assert!(saved.membership()?.contains("Test Pack"));
+        assert_eq!(saved.get("clientRelativePath"), "Test Pack");
+        assert_eq!(saved.data["maxMemoryGb"], 1);
+        settings.commit_name("Next")?;
+        assert_eq!(Settings::open(&mc)?.get("playerName"), "Next");
+        fs::remove_file(&settings.path)?;
+        fs::remove_dir(personal)?;
+        fs::remove_dir(mc)?;
         Ok(())
     }
     #[test]

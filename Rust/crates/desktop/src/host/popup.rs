@@ -117,13 +117,7 @@ impl Host {
             if let Some(canvas) = &mut list.canvas {
                 canvas.resize(w as u32, h as u32, scale)?;
             } else {
-                list.canvas = Some(Canvas::window(
-                    list.hwnd,
-                    w as u32,
-                    h as u32,
-                    scale,
-                    Path::new(""),
-                )?);
+                list.canvas = Some(Canvas::window(list.hwnd, w as u32, h as u32, scale, &[])?);
             }
             let canvas = list.canvas.as_ref().unwrap();
             let area = rect(

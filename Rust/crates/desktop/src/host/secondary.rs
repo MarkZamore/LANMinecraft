@@ -42,9 +42,9 @@ impl Child {
         let model = Model {
             message: Some(msg),
             background: if toast {
-                PathBuf::new()
+                &[]
             } else {
-                owner.ui.model.background.clone()
+                owner.ui.model.background
             },
             ..Default::default()
         };

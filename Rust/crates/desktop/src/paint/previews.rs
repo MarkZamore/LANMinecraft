@@ -104,8 +104,7 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8], scale: f32) -> Result<Pixe
         })
     }
 }
-pub(super) fn background(path: &Path) -> Option<Pixels> {
-    let bytes = std::fs::read(path).ok()?;
+pub(super) fn background(bytes: &[u8]) -> Option<Pixels> {
     // SAFETY: this short-lived worker owns the apartment. Only pixel bytes
     // leave it, after the decoder and WIC factory have been released.
     unsafe {
@@ -115,7 +114,7 @@ pub(super) fn background(path: &Path) -> Option<Pixels> {
             None,
             CLSCTX_INPROC_SERVER,
         )
-        .and_then(|factory| decode(&factory, &bytes, 0.))
+        .and_then(|factory| decode(&factory, bytes, 0.))
         .ok();
         CoUninitialize();
         result
@@ -535,7 +534,51 @@ mod tests {
         bytes.into()
     }
     fn frame() -> Canvas {
-        Canvas::offscreen(820, 560, 1., Path::new("")).unwrap().0
+        Canvas::offscreen(820, 560, 1., &[]).unwrap().0
+    }
+    #[test]
+    fn embedded_background_preload_and_fallback_render_the_same_pixels() {
+        static PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let png = PNG.get_or_init(|| {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&[23, 57, 89])
+                    .unwrap();
+            }
+            bytes
+        });
+        assert!(Background::start(&[]).is_none());
+        let pixels = Background::start(png).unwrap().0.join().unwrap().unwrap();
+        assert_eq!(pixels.data, [89, 57, 23, 255]);
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        for scale in [1., 1.25, 1.5, 2.] {
+            let (mut canvas, bitmap) = Canvas::offscreen(16, 16, scale, png).unwrap();
+            let render = |canvas: &Canvas| {
+                canvas.begin(rect(0., 0., 16. / scale, 16. / scale));
+                canvas.end().unwrap();
+                let mut bytes = [0; 16 * 16 * 4];
+                unsafe {
+                    bitmap
+                        .CopyPixels(std::ptr::null(), 16 * 4, &mut bytes)
+                        .unwrap();
+                }
+                bytes
+            };
+            let fallback = render(&canvas);
+            canvas.background = Some(pixels.upload(&canvas.target).unwrap());
+            assert_eq!(fallback, render(&canvas));
+        }
+        unsafe {
+            CoUninitialize();
+        }
     }
     #[test]
     fn centered_backdrop_shade_and_preview_revisions_survive_target_cycles() {
@@ -555,8 +598,7 @@ mod tests {
         let image = data();
         for scale in [1., 1.25, 1.5, 2.] {
             for (width, height) in [(80, 40), (40, 80)] {
-                let (mut canvas, bitmap) =
-                    Canvas::offscreen(width, height, scale, Path::new("")).unwrap();
+                let (mut canvas, bitmap) = Canvas::offscreen(width, height, scale, &[]).unwrap();
                 let screen = rect(0., 0., width as f32 / scale, height as f32 / scale);
                 let mut buffer = vec![0; (width * height * 4) as usize];
                 let read = |buffer: &mut [u8]| unsafe {

@@ -45,7 +45,7 @@ fn on_surface(work: impl FnOnce(&Canvas)) {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
     let _apartment = Apartment;
-    let (canvas, _bitmap) = Canvas::offscreen(1100, 880, 1., std::path::Path::new("")).unwrap();
+    let (canvas, _bitmap) = Canvas::offscreen(1100, 880, 1., &[]).unwrap();
     work(&canvas);
 }
 
@@ -316,6 +316,46 @@ fn transfer_press_survives_reordering_and_label_changes_by_id() {
             }
             assert!(rx.try_recv().is_err());
         }
+    });
+}
+
+#[test]
+fn deferred_steam_is_an_explicit_link_until_the_first_connection() {
+    on_surface(|canvas| {
+        let (tx, rx) = channel();
+        let mut next = model();
+        next.steam_deferred = true;
+        next.can_play = false;
+        let mut ui = Ui::new(next.clone(), tx);
+        draw(&mut ui, canvas, 806.);
+        assert_eq!(ui.play_caption(), "Играть");
+        let link = ui
+            .accessible_items()
+            .into_iter()
+            .find(|item| item.name == "Подключить Steam")
+            .unwrap();
+        assert!(link.enabled && link.invokes());
+        click(&mut ui, link.area);
+        assert!(matches!(rx.try_recv(), Ok(Action::ConnectSteam)));
+        ui.set_focus(Key::None);
+        for _ in 0..ui.hit.len() {
+            ui.key(9, false, false, false);
+            if ui.focus == Key::Steam {
+                break;
+            }
+        }
+        assert_eq!(ui.focus, Key::Steam);
+        ui.key(13, false, false, false);
+        assert!(matches!(rx.try_recv(), Ok(Action::ConnectSteam)));
+        next.steam_deferred = false;
+        ui.update(next);
+        ui.key(32, false, false, false);
+        draw(&mut ui, canvas, 806.);
+        assert_eq!(ui.play_caption(), "Включите Steam");
+        assert!(!hit(&ui, |k| *k == Key::Steam).enabled);
+        ui.accessible_action(&link, true);
+        click(&mut ui, link.area);
+        assert!(rx.try_recv().is_err());
     });
 }
 
@@ -793,13 +833,8 @@ fn network_panel_keeps_steam_and_busy_state_at_all_scales() {
     use NetworkKey::*;
     on_surface(|_| {
         for dpi in [1., 1.25, 1.5, 2.] {
-            let (canvas, _bitmap) = Canvas::offscreen(
-                (820. * dpi) as u32,
-                (560. * dpi) as u32,
-                dpi,
-                std::path::Path::new(""),
-            )
-            .unwrap();
+            let (canvas, _bitmap) =
+                Canvas::offscreen((820. * dpi) as u32, (560. * dpi) as u32, dpi, &[]).unwrap();
             let mut m = model();
             m.running = true;
             m.network.selected = "vpn".into();
@@ -835,9 +870,7 @@ fn network_list_owns_scroll_and_recovers_focus_after_refresh() {
     on_surface(|_| {
         let mut m = model();
         if capture.is_some() {
-            m.background = std::env::var_os("LANMINECRAFT_UI_BACKGROUND")
-                .unwrap()
-                .into();
+            m.background = reference_background();
             m.release = 569;
             m.changelog = history(569);
             m.steam_name = Some("MarkZamore".into());
@@ -862,7 +895,7 @@ fn network_list_owns_scroll_and_recovers_focus_after_refresh() {
         for dpi in [1f32, 1.25, 1.5, 2.] {
             let (w, h) = (804., 521.);
             let (pw, ph) = ((w * dpi).ceil() as u32, (h * dpi).ceil() as u32);
-            let (canvas, bitmap) = Canvas::offscreen(pw, ph, dpi, &m.background).unwrap();
+            let (canvas, bitmap) = Canvas::offscreen(pw, ph, dpi, m.background).unwrap();
             let draw = |ui: &mut Ui, scene: &str| {
                 ui.tick();
                 ui.draw(&canvas, w, h);
@@ -948,9 +981,7 @@ fn network_requests_require_a_selected_friend_and_fresh_consent() {
         let mut m = model();
         m.release = 569;
         if capture.is_some() {
-            m.background = std::env::var_os("LANMINECRAFT_UI_BACKGROUND")
-                .unwrap()
-                .into();
+            m.background = reference_background();
             m.changelog = history(569);
         }
         m.running = true;
@@ -977,7 +1008,7 @@ fn network_requests_require_a_selected_friend_and_fresh_consent() {
         for scale in [1f32, 1.25, 1.5, 2.] {
             let (w, h) = (804., 521.);
             let (pw, ph) = ((scale * w).ceil() as u32, (scale * h).ceil() as u32);
-            let (canvas, bitmap) = Canvas::offscreen(pw, ph, scale, &m.background).unwrap();
+            let (canvas, bitmap) = Canvas::offscreen(pw, ph, scale, m.background).unwrap();
             let draw = |ui: &mut Ui, name: &str| {
                 ui.tick();
                 ui.draw(&canvas, w, h);
@@ -1115,9 +1146,7 @@ fn network_expansion_keeps_main_and_transfers_active() {
         m.steam_name = Some("Игрок".into());
         m.recommended_gb = Some(8);
         if capture.is_some() {
-            m.background = std::env::var_os("LANMINECRAFT_UI_BACKGROUND")
-                .unwrap()
-                .into();
+            m.background = reference_background();
             m.changelog = history(569);
         }
         for (w, h, dpi) in [
@@ -1127,7 +1156,7 @@ fn network_expansion_keeps_main_and_transfers_active() {
             (820., 549., 2.),
         ] {
             let (pw, ph) = ((w * dpi).ceil() as u32, (h * dpi).ceil() as u32);
-            let (canvas, bitmap) = Canvas::offscreen(pw, ph, dpi, &m.background).unwrap();
+            let (canvas, bitmap) = Canvas::offscreen(pw, ph, dpi, m.background).unwrap();
             let mut ui = Ui::new(m.clone(), channel().0);
             let draw = |ui: &mut Ui| {
                 ui.draw(&canvas, w, h);

@@ -61,12 +61,15 @@ fn start() -> Result<()> {
     } else {
         None
     };
+    #[cfg(feature = "desktop")]
+    if spike.is_none() && !root.join("Minecraft").try_exists()? {
+        trace.mark("предстарт");
+        return app::desktop(root, None, vec![], false, trace);
+    }
     lm_bootstrap::private_temp(root)?;
     #[cfg(feature = "desktop")]
     if let Some(args) = spike {
-        let Some(prepared) = lm_bootstrap::prepare_interactive(root)? else {
-            std::process::exit(1223)
-        };
+        let prepared = lm_bootstrap::prepare(root, |_| true)?;
         return Ok(lm_steam::spike::run(
             &prepared.steam_dll,
             &root.join("Minecraft/Personal"),
@@ -83,11 +86,9 @@ fn start() -> Result<()> {
     };
     #[cfg(feature = "desktop")]
     trace.mark("предстарт");
-    let Some(prepared) = lm_bootstrap::prepare_interactive(root)? else {
-        std::process::exit(1223)
-    };
+    let prepared = lm_bootstrap::prepare(root, |_| true)?;
     #[cfg(feature = "desktop")]
-    return app::desktop(root, prepared, live, pending, trace);
+    return app::desktop(root, Some(prepared), live, pending, trace);
     #[cfg(not(feature = "desktop"))]
     {
         let _ = (

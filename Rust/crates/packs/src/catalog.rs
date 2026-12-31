@@ -2,6 +2,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 mod card;
 mod collate;
+pub(crate) mod deferred;
 pub(crate) mod launch;
 mod memory;
 mod tiles;
@@ -466,10 +467,7 @@ impl Library {
                         "{name}, {state}, сборок {}, SHA256 {digest}",
                         data.packs.len()
                     );
-                    if let Err(err) = self
-                        .library("catalog.json")
-                        .and_then(|path| save(&path, &data))
-                    {
+                    if let Err(err) = self.save_catalog(&data) {
                         data.refresh_status
                             .push_str(&format!(", ошибка сохранения кеша: {err:#}"));
                     }
@@ -502,7 +500,7 @@ impl Library {
     fn cache(&self, source: &Source) -> Result<PathBuf> {
         self.library(&format!("{}.json", sha(source.key().as_bytes())))
     }
-    fn seed_path(&self, entry: &CatalogEntry) -> Result<PathBuf> {
+    fn seed_name(entry: &CatalogEntry) -> Result<String> {
         let id = entry.storage_id();
         ensure!(
             id.len() <= 80
@@ -510,14 +508,20 @@ impl Library {
                     .bytes()
                     .all(|v| v.is_ascii_alphanumeric() || b"-_".contains(&v))
         );
+        Ok(format!("LibrarySeed/{id}.zip"))
+    }
+    fn seed_path(&self, entry: &CatalogEntry) -> Result<PathBuf> {
         under(
             self.assets
                 .as_deref()
                 .context("Ресурсы библиотеки отсутствуют")?,
-            &format!("LibrarySeed/{id}.zip"),
+            &Self::seed_name(entry)?,
         )
     }
     fn seed_card(&self, entry: &CatalogEntry) -> Result<Card> {
+        if let Some(get) = self.embedded {
+            return Card::decode(entry, get(&Self::seed_name(entry)?)?, None, None, None);
+        }
         Card::decode(
             entry,
             &read(&self.seed_path(entry)?, LIMIT)?,
@@ -604,12 +608,7 @@ impl Library {
             };
             let card = Card::verified(entry, &manifest, &bytes)?;
             check(cancel)?;
-            let cache = Cache {
-                entry: entry.clone(),
-                manifest: raw,
-                bundle: STANDARD.encode(bytes),
-            };
-            save(&path, &cache)?;
+            self.save_bundle(entry, raw, bytes)?;
             Ok(Some(card))
         }
         .await;

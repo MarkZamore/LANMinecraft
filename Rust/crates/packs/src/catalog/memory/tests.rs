@@ -62,6 +62,33 @@ fn metadata_sources_are_bounded_before_download() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn deferred_metadata_checks_archive_and_file_integrity_without_staging() -> Result<()> {
+    let path = "launcher/local-ai.json";
+    let data = b"{}";
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file(path, zip::write::SimpleFileOptions::default())?;
+    zip.write_all(data)?;
+    let bytes = zip.finish()?.into_inner();
+    let raw = json!({
+        "schemaVersion":1, "files":[{"path":path,"sizeBytes":data.len(),"sha256":sha(data)}],
+        "assets":[{"name":"launcher.zip","kind":"zipRoot","sizeBytes":bytes.len(),
+                   "sha256":sha(&bytes),"covers":[path]}]
+    });
+    let mut manifest = Manifest::decode(&serde_json::to_vec(&raw)?)?;
+    let cancel = AtomicBool::new(false);
+    let extract = |m: &Manifest, archive: Vec<u8>| -> Result<_> {
+        let mut out = HashMap::new();
+        unpack_metadata(m, &m.assets[0], archive, &mut out, &cancel)?;
+        Ok(out)
+    };
+    assert_eq!(extract(&manifest, bytes.clone())?[path], data);
+    assert!(extract(&manifest, vec![0; bytes.len()]).is_err());
+    manifest.files[0].sha256 = sha(b"invalid");
+    assert!(extract(&manifest, bytes).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancellation_and_missing_source_leave_no_installation() -> Result<()> {
     let local = Stage::new(std::env::current_exe()?.parent().unwrap())?;
