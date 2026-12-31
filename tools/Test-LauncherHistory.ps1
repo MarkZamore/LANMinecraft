@@ -12,6 +12,8 @@ $cases=[ordered]@{
     'a15aede'='Focused: paint'
     'd56875a'='Rust package dependencies'
     'b7ce922'='Focused: java, reports'
+    '83be3fa'='Full'
+    'c9619e3'='Component contracts and Rust dependencies'
 }
 Push-Location (Split-Path $PSScriptRoot)
 try {
@@ -24,6 +26,7 @@ try {
         $plan=Get-LauncherImpact -BaseCommit $base -HeadCommit $head
         $result=if ($plan.Full) {'Full'} else {$plan.Reason}
         if ($result -cne $cases[$hash]) {throw "$release unexpected impact: $result / $($plan.Reason)"}
+        if ($release -in 568,569 -and !$plan.Components) {throw "Missing component tests for $release"}
         if (!$plan.Full) {
             $changed=git diff --no-renames --name-only $base $head -- Rust/crates
             if ($LASTEXITCODE -or !$changed) {throw "Missing diff for $release"}

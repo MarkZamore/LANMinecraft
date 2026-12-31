@@ -59,7 +59,9 @@ jobs:
           . ./tools/LauncherImpact.ps1
           $impact = Get-LauncherImpact -BaseCommit $baseCommit
           Write-Host $impact.Reason
-          "legacy=$($impact.Full)" >> $env:GITHUB_OUTPUT
+          "components=$([bool]$impact.Components)" >> $env:GITHUB_OUTPUT
+          "legacy=$($impact.Full -or $impact.Components)" >> $env:GITHUB_OUTPUT
+          "standard=$($impact.Full)" >> $env:GITHUB_OUTPUT
           "base=$baseCommit" >> $env:GITHUB_OUTPUT
 
       - name: Find .NET
@@ -110,8 +112,15 @@ jobs:
         shell: pwsh
         run: ./tools/Test-LauncherImpact.ps1
 
+      - name: Verify pinned game component contracts
+        if: steps.selection.outputs.components == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/Test-LauncherComponents.ps1
+
       - name: Run Release tests
-        if: steps.selection.outputs.legacy == 'true'
+        if: steps.selection.outputs.standard == 'true'
         shell: pwsh
         env:
           PREVIOUS_COMMIT: ${{ steps.selection.outputs.base }}

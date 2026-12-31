@@ -12,6 +12,8 @@ function Test-ImpactCase([string[]]$Rows,[string[]]$Expected,[string[]]$NewFiles
         else {throw 'Unexpected Git command'}
     }
     $result = Get-LauncherImpact -BaseCommit ('a' * 40) -WorkingTree
+    if (!$result.Full -and [bool]$result.Components -ne [bool]($Rows -contains "M`ttools/components-test-lock.json")) {throw "Incorrect component coverage for $Rows"}
+    if ($result.Reason -eq 'Network and Rust dependencies' -and $result.Updater) {throw 'Network-only diff requests updater'}
     if (!$Expected) {
         if (!$result.Full) {throw "Expected full gate for $Rows"}
     } elseif ($result.Full -or (Compare-Object $Expected $result.Packages)) {
@@ -23,6 +25,12 @@ $core = @('lm-bootstrap','lanminecraft')
 Test-ImpactCase @($main, "M`tProgram/Changelog.md") $core
 Test-ImpactCase @($main) ($core + 'lm-desktop') @('Rust/crates/desktop/src/new.rs')
 Test-ImpactCase @("A`tRust/crates/packs/src/catalog.rs") ($core + @('lm-packs','lm-runtime','lm-desktop'))
+Test-ImpactCase @("M`tRust/crates/desktop/src/paint.rs","M`tProgram.Tests/TESTING.md","A`ttools/measure_hybrid.py") @('lanminecraft','lm-desktop')
+Test-ImpactCase @("M`tRust/crates/launcher/src/net_probe.rs") @('lanminecraft')
+Test-ImpactCase @("M`tRust/crates/desktop/src/scene/network.rs") @('lanminecraft','lm-desktop')
+Test-ImpactCase @("M`ttools/components-test-lock.json","M`tRust/crates/desktop/src/paint.rs") @('lanminecraft','lm-bootstrap','lm-desktop','lm-runtime','lm-steam','lm-packs','lm-worlds')
+Test-ImpactCase @("M`ttools/components-test-lock.json","M`tRust/Cargo.lock") @()
+Test-ImpactCase @("M`tRust/crates/launcher/src/net_probe.rs","M`tRust/crates/bootstrap/src/update.rs") $core
 Test-ImpactCase @() @()
 Test-ImpactCase @($main) @() @() 1
 foreach ($row in @("D`tRust/crates/launcher/src/old.rs","M`tRust/Cargo.lock","M`tRust/crates/packs/build.rs","M`t.github/workflows/release.yml","M`tProgram/App.xaml","M`tRust/crates/unknown/src/lib.rs")) {
@@ -37,6 +45,9 @@ Test-ImpactCase @("M`tRust/crates/launcher/src/maintenance.rs") @('lanminecraft'
 Test-ImpactCase @("M`tRust/crates/launcher/src/maintenance.rs","M`tRust/crates/bootstrap/src/update.rs") $core
 Test-ImpactCase @("M`tRust/crates/launcher/src/app/library.rs","M`tRust/crates/desktop/src/unknown.rs") ($core+'lm-desktop')
 Test-ImpactCase @("M`tRust/crates/launcher/src/maintenance.rs") @() @('tools/unknown.ps1')
+Test-ImpactCase @("M`tRust/crates/desktop/src/paint.rs","M`ttools/measure_hybrid.py","M`tProgram/App.xaml") @()
+Test-ImpactCase @("M`tRust/crates/launcher/src/net_path.rs","M`ttools/measure_unknown.py") @()
+Test-ImpactCase @("M`tRust/crates/launcher/src/net_probe.rs","D`ttools/components-test-lock.json") @()
 $plan = @{Packages=@('changed','consumer'); Filters=@{consumer=@('keep')}}
 $suites = @{changed=@('keep_direct','outer::also_direct'); consumer=@('keep','drop','also_direct')}
 $skip = @(Get-LauncherTestExclusions -Plan $plan -Suites $suites)
@@ -104,4 +115,9 @@ function Test-PipelinePrefix {
     }
 }
 Test-PipelinePrefix
+$policy="M`ttools/LauncherImpact.ps1"
+if (!(Test-OnlyLauncherRules @($policy,"A`ttools/Test-LauncherComponents.ps1"))) {throw 'Rules-only diff not recognized'}
+foreach ($row in @($main,"M`tProgram/Changelog.md","M`ttools/components-test-lock.json","D`ttools/Test-LauncherChanges.ps1","M`tRust/Cargo.lock","M`t.github/actions/cargo-cache/action.yml")) {
+    if (Test-OnlyLauncherRules @($policy,$row)) {throw "Unrelated changes treated as rules only: $row"}
+}
 Write-Host 'Launcher impact selection passed.'

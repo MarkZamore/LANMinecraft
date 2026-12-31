@@ -1,8 +1,9 @@
 #requires -Version 7.2
-# Only a verified Rust-only diff may omit the legacy runtime tests.
+# Classify only reviewed paths. A component pin adds its own compatibility gate.
 function Get-LauncherImpact {
     param([string]$BaseCommit, [switch]$WorkingTree, [string]$HeadCommit = "HEAD", [switch]$PackageOnly)
-    $full = {param($why) [pscustomobject]@{Full=$true; Reason=$why; Packages=@(); Updater=$true; Filters=@{}}}
+    $components=$false
+    $full = {param($why) [pscustomobject]@{Full=$true; Components=$components; Reason=$why; Packages=@(); Updater=$true; Filters=@{}}}
     Push-Location (Join-Path $PSScriptRoot '../Rust')
     try {
         if ($BaseCommit -cnotmatch '^[0-9a-fA-F]{40}$') {return & $full 'Missing baseline'}
@@ -12,6 +13,17 @@ function Get-LauncherImpact {
         $end = if (!$WorkingTree) {$HeadCommit}
         $diff = @(git -c core.quotePath=true diff --no-renames --no-ext-diff --no-textconv --name-status $BaseCommit $end -- :/)
         if ($LASTEXITCODE) {return & $full 'Cannot read changes'}
+        if ($WorkingTree) {
+            $extra = @(git -C .. ls-files --others --exclude-standard)
+            if ($LASTEXITCODE) {return & $full 'Cannot read new files'}
+            foreach ($p in $extra) {$diff += "A" + [char]9 + $p}
+        }
+        if (!$PackageOnly -and (Test-OnlyLauncherRules $diff)) {
+            return [pscustomobject]@{
+                Full=$false; RulesOnly=$true; Reason='Selection rules only'; Packages=@(); Filters=@{}; Updater=$false
+                Components=[bool]($diff -cmatch '^[AM]\ttools/Test-LauncherComponents\.ps1$')
+            }
+        }
         # Pipeline maintenance can land independently of a launcher release.
         # Only discount a separately verified, CI-only prefix. Recompute from
         # that exact tree so later changes and local edits stay visible.
@@ -20,28 +32,33 @@ function Get-LauncherImpact {
             if ($verified) {
                 $diff = @(git -c core.quotePath=true diff --no-renames --no-ext-diff --no-textconv --name-status $verified $end -- :/)
                 if ($LASTEXITCODE) {return & $full 'Cannot compare verified CI prefix'}
+                if ($WorkingTree) {foreach ($p in $extra) {$diff += "A" + [char]9 + $p}}
                 Write-Host "Verified CI-only prefix through $verified"
             }
         }
-        if ($WorkingTree) {
-            $extra = @(git -C .. ls-files --others --exclude-standard)
-            if ($LASTEXITCODE) {return & $full 'Cannot read new files'}
-            foreach ($p in $extra) {$diff += "A" + [char]9 + $p}
-        }
+        $components = [bool]($diff -cmatch '^[AM]\ttools/components-test-lock\.json$')
         $dirs = @()
         $files = @()
         foreach ($row in $diff) {
-            if ($row -cmatch '^[AM]\t(Program/Changelog\.md|Program/Docs/[\w./-]+\.md|AGENTS\.md)$') {continue}
+            if ($row -cmatch '^[AM]\t(Program/Changelog\.md|Program\.Tests/TESTING\.md|tools/measure_hybrid\.py|Program/Docs/[\w./-]+\.md|AGENTS\.md)$') {continue}
+            if ($row -ceq "M`ttools/components-test-lock.json") {continue}
             if ($row -cnotmatch '^[AM]\tRust/crates/([a-z0-9_-]+)/src/[\w./-]+\.rs$') {
                 return & $full "Shared, renamed or unknown path: $row"
             }
             $dirs += $Matches[1]
             $files += $row.Substring(2)
         }
+        if ($components) {$dirs+=@('runtime','steam')}
         if (!$dirs) {return & $full 'No verified source changes'}
         $meta = cargo metadata --format-version 1 --no-deps --locked --offline | ConvertFrom-Json
         if ($LASTEXITCODE -or !$meta.packages) {return & $full 'Missing package graph'}
-        $names = @('lanminecraft','lm-bootstrap')
+        # Complete suites for every edited crate and reverse consumer. Restrict
+        # updater omission to known network files, never a new module or main.rs.
+        $networkOnly = !$PackageOnly -and !($files | Where-Object {
+            $_ -cnotmatch '^Rust/crates/(launcher/src/(direct|direct/stream|net_adapters|net_path|net_probe|net_setup|online/network|app/diagnostics|app/routes)|desktop/src/scene/(render/)?network|steam/src/(protocol|notices|transport))\.rs$'
+        })
+        $names = @('lanminecraft')
+        if (!$networkOnly) {$names+='lm-bootstrap'}
         foreach ($dir in ($dirs | Sort-Object -Unique)) {
             $file = (Resolve-Path -LiteralPath "crates/$dir/Cargo.toml" -ErrorAction Stop).Path
             $pkg = @($meta.packages | Where-Object manifest_path -eq $file)
@@ -58,6 +75,14 @@ function Get-LauncherImpact {
                 }
             }
         } while ($count -ne $names.Count)
+        if ($components -or $networkOnly) {
+            $reason=if ($components) {'Component contracts and Rust dependencies'} else {'Network and Rust dependencies'}
+            $filters=@{}
+            if ($networkOnly -and !$components -and 'launcher' -notin $dirs -and 'steam' -notin $dirs) {
+                $filters.lanminecraft=@('app::','online::')
+            }
+            return [pscustomobject]@{Full=$false; Components=$components; Reason=$reason; Packages=$names; Updater=!$networkOnly; Filters=$filters}
+        }
         $focus = if (!$PackageOnly) {Get-LauncherFocus -Files $files -Base $BaseCommit -End $end}
         if ($focus) {
             # New reverse dependencies need review. A scenario can also
@@ -209,13 +234,23 @@ function Invoke-LauncherRustTests {
     }
 }
 
+# No EXE, workflow cache or updater inputs may change in this lane.
+# Include untracked files before considering this shortcut.
+function Test-OnlyLauncherRules([string[]]$Rows) {
+    if (!$Rows) {return $false}
+    foreach ($row in $Rows) {
+        if ($row -cnotmatch '^[AM]\t(tools/(LauncherImpact|Test-Launcher(Components|History|Impact|Changes))\.ps1|\.github/workflows/(release|rust-check)\.yml|Program/Docs/CI-CHECKS\.md|Program\.Tests/TESTING\.md|AGENTS\.md)$') {return $false}
+    }
+    return $true
+}
+
 function Get-VerifiedLauncherPipeline {
     param([string]$Base)
     $paths=@(
         '.github/actions/cargo-cache/test_dependencies.py', 'tools/Test-LauncherCache.ps1',
         '.github/actions/cargo-cache/action.yml', '.github/actions/cargo-cache/dependencies.py',
         '.github/workflows/release.yml', '.github/workflows/rust-check.yml',
-        'tools/LauncherCache.ps1', 'tools/LauncherImpact.ps1', 'tools/Test-LauncherChanges.ps1',
+        'tools/Test-LauncherComponents.ps1', 'tools/LauncherCache.ps1', 'tools/LauncherImpact.ps1', 'tools/Test-LauncherChanges.ps1',
         'tools/Test-LauncherImpact.ps1', 'tools/Test-LauncherHistory.ps1',
         'Rust/crates/bootstrap/tests/Test-UpdateMigration.ps1'
     )

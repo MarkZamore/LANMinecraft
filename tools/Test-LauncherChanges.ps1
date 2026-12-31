@@ -14,8 +14,14 @@ $plan = Get-LauncherImpact -BaseCommit $base -WorkingTree:(!$RustTestsOnly -and 
 Write-Host "Baseline $base. $($plan.Reason). Packages: $($plan.Packages -join ', ')"
 if ($PlanOnly) {return $plan}
 if ($Committed -and !$RustTestsOnly) {
-    $dirty = git -C $root status --porcelain --untracked-files=normal -- Rust Program Program.Tests .cargo tools/desktop-components.lock.json tools/LauncherImpact.ps1 tools/LauncherCache.ps1 tools/Test-LauncherChanges.ps1 tools/Test-LauncherImpact.ps1 tools/Test-LauncherCache.ps1 .github
+    $dirty = git -C $root status --porcelain --untracked-files=normal -- Rust Program Program.Tests .cargo tools/desktop-components.lock.json tools/LauncherImpact.ps1 tools/LauncherCache.ps1 tools/Test-LauncherChanges.ps1 tools/Test-LauncherComponents.ps1 tools/components-test-lock.json tools/Test-LauncherImpact.ps1 tools/Test-LauncherCache.ps1 .github
     if ($LASTEXITCODE -or $dirty) {throw "Release inputs differ from HEAD. Use the working-tree check or a clean checkout. $dirty"}
+}
+if ($plan.RulesOnly) {
+    & "$PSScriptRoot/Test-LauncherImpact.ps1"
+    & "$PSScriptRoot/Test-LauncherHistory.ps1"
+    if ($plan.Components) {& "$PSScriptRoot/Test-LauncherComponents.ps1"}
+    return
 }
 $build = $null
 $oldTarget = $env:CARGO_TARGET_DIR
@@ -81,6 +87,10 @@ try {
         if ($plan.Full) {
             Set-Location $root
             & ./Program.Tests/Test-Launcher.ps1 -Profile Release -ResultsDirectory "$run/trx"
+        }
+        if ($plan.Components) {
+            Set-Location $root
+            & ./tools/Test-LauncherComponents.ps1 -ResultsDirectory "$run/trx"
         }
     }
 } finally {

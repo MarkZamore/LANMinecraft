@@ -66,7 +66,39 @@ jobs:
           & ../tools/Test-LauncherCache.ps1
           python -B ../.github/actions/cargo-cache/test_dependencies.py
 
+      - name: Identify isolated selection changes
+        id: scope
+        if: github.event_name == 'workflow_dispatch' && !inputs.benchmark && inputs.release != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . ../tools/LauncherImpact.ps1
+          $plan = Get-LauncherImpact -BaseCommit (Get-PublishedLauncherCommit)
+          Write-Host $plan.Reason
+          "rules=$([bool]$plan.RulesOnly)" >> $env:GITHUB_OUTPUT
+          "components=$($plan.RulesOnly -and $plan.Components)" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Java for component rule validation
+        if: steps.scope.outputs.components == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Setup .NET for component rule validation
+        if: steps.scope.outputs.components == 'true'
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Exercise component rule against published assets
+        if: steps.scope.outputs.components == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ../tools/Test-LauncherComponents.ps1
+
       - name: Restore check dependencies
+        if: steps.scope.outputs.rules != 'true'
         uses: ./.github/actions/cargo-cache
         with:
           phase: restore
@@ -74,6 +106,7 @@ jobs:
           target: '${{ env.CARGO_TARGET_DIR }}'
 
       - name: Check formatting
+        if: steps.scope.outputs.rules != 'true'
         run: cargo fmt --all -- --check
 
       - name: Validate impact rules
@@ -83,13 +116,15 @@ jobs:
           & ../tools/Test-LauncherHistory.ps1
 
       - name: Check affected packages and scenarios
+        if: steps.scope.outputs.rules != 'true'
         id: tests
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_CHECK: ${{ inputs.release }}
+          BENCHMARK: ${{ inputs.benchmark }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          if ($env:RELEASE_CHECK -eq 'true') {
+          if ($env:RELEASE_CHECK -eq 'true' -or ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:BENCHMARK -ne 'true')) {
             & ../tools/Test-LauncherChanges.ps1 -RustTestsOnly -Lint
           } elseif ($env:PR_BASE) {
             & ../tools/Test-LauncherChanges.ps1 -RustTestsOnly -Lint -BaseCommit $env:PR_BASE
@@ -106,11 +141,11 @@ jobs:
           }
 
       - name: Test disabled updater
-        if: steps.tests.outputs.updater != 'false'
+        if: steps.scope.outputs.rules != 'true' && steps.tests.outputs.updater != 'false'
         run: cargo test --locked -p lm-bootstrap --lib
 
       - name: Test local updater handoff
-        if: steps.tests.outputs.updater != 'false'
+        if: steps.scope.outputs.rules != 'true' && steps.tests.outputs.updater != 'false'
         run: |
           cargo build --locked -p lm-bootstrap --example update_probe --features self-update
           if ($LASTEXITCODE) { throw 'Updater fixture failed to build' }
@@ -121,7 +156,7 @@ jobs:
         run: ../tools/Test-LauncherHistory.ps1 -Benchmark
 
       - name: Restore release dependencies
-        if: inputs.release != true
+        if: inputs.release != true && steps.scope.outputs.rules != 'true'
         uses: ./.github/actions/cargo-cache
         with:
           phase: restore
@@ -131,7 +166,7 @@ jobs:
       - name: Build and inspect without executing the launcher
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}\rust-release-target
-        if: inputs.release != true
+        if: inputs.release != true && steps.scope.outputs.rules != 'true'
         run: |
           cargo build --locked --release -p lanminecraft --features self-update
           if ($LASTEXITCODE) { throw 'Rust build failed' }
@@ -140,6 +175,7 @@ jobs:
           & ..\tools\Test-RustRelease.ps1 -ExecutablePath $exe -CommitSha $env:LANMINECRAFT_COMMIT -ReleaseNumber $number -ExpectUpdater
 
       - name: Save check dependencies
+        if: steps.scope.outputs.rules != 'true'
         uses: ./.github/actions/cargo-cache
         with:
           phase: save
@@ -147,7 +183,7 @@ jobs:
           target: '${{ env.CARGO_TARGET_DIR }}'
 
       - name: Save release dependencies
-        if: inputs.release != true
+        if: inputs.release != true && steps.scope.outputs.rules != 'true'
         uses: ./.github/actions/cargo-cache
         with:
           phase: save
