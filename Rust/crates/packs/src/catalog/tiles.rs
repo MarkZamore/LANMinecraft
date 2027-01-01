@@ -220,7 +220,13 @@ async fn online_startup_replaces_stale_mod_tree_before_play() -> Result<()> {
         }
         let full = library.cached_card(entry)?;
         ensure!(full.mod_count == card.mod_count && !full.mods.iter().any(|m| m.id == "obsolete"));
-        println!("{}: {} mods", entry.relative_path, full.mod_count);
+        ensure!(full.display_mod_count == card.display_mod_count);
+        println!(
+            "{}: {} mods, {} library groups",
+            entry.relative_path,
+            full.display_mod_count,
+            full.libraries.len()
+        );
     }
     ensure!(stale.is_empty(), "Stale previews: {stale:?}");
     Ok(())

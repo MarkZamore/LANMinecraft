@@ -94,7 +94,7 @@ def _json_bytes(document):
     return (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
-def prepare_update(manifest, published_bundle, authored, revision, *, sentences=None, russian_only=False):
+def prepare_update(manifest, published_bundle, authored, revision, *, sentences=None, russian_only=False, policy=None):
     """Return (new manifest, new ZIP), preserving all non-text publication data."""
     _revision(revision)
     if sentences is not None and (type(sentences) is not int or sentences <= 0):
@@ -126,6 +126,14 @@ def prepare_update(manifest, published_bundle, authored, revision, *, sentences=
     description = _text(authored, "description", sentences, russian_only)
     updated = copy.deepcopy(document)
     updated.update(summary=summary, description=description, revision=revision)
+    if policy is not None:
+        if __package__:
+            from .pack_library import apply_presentation
+        else:
+            from pack_library import apply_presentation
+        if summary != document["summary"] or description != document["description"]:
+            raise ValueError("Presentation-only updates must preserve descriptions")
+        apply_presentation(updated, policy)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, payload in (("library.json", _json_bytes(updated)), ("preview.jpg", preview)):
@@ -173,10 +181,12 @@ def main():
     parser.add_argument("--out", required=True, type=pathlib.Path)
     parser.add_argument("--sentences", type=int, help="Required sentence count in the long description only")
     parser.add_argument("--russian-only", action="store_true", help="Reject numbers and non-Russian letters in summary and description")
+    parser.add_argument("--presentation", type=pathlib.Path, help="Reviewed library/presentation.json")
     args = parser.parse_args()
     try:
         result = stage_update(args.manifest, args.library, args.content, args.revision, args.out,
-                              sentences=args.sentences, russian_only=args.russian_only)
+                              sentences=args.sentences, russian_only=args.russian_only,
+                              policy=_object(args.presentation.read_bytes(), "Presentation") if args.presentation else None)
     except (OSError, ValueError) as error:
         parser.exit(1, f"Library description staging: {error}\n")
     print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -58,6 +58,30 @@ class CatalogAuditTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "revision"):
             self.inspect()
 
+    def test_reviewed_inventory(self):
+        if __package__:
+            from .pack_library import apply_presentation
+        else:
+            from pack_library import apply_presentation
+        self.card["mods"] += [dict(id="api", name="API"), dict(id="base", name="Base")]
+        self.card["mods"][0]["parentId"] = "api"
+        policy = dict(hiddenIds=["base"], libraryIds=["api"],
+                      reviewedIdsSha256=hashlib.sha256(b"api\nbase\nexample").hexdigest())
+        apply_presentation(self.card, policy)
+        audit.check_presentation(self.card, policy)
+        apply_presentation(self.card, policy)
+        self.assertEqual(["example"], [x["id"] for x in self.card["mods"] if not x["isLibrary"]])
+        self.assertIsNone(self.card["mods"][1]["parentId"])
+        self.assertEqual(["base"], [x["id"] for x in self.card["technicalMods"]])
+        with self.assertRaises(ValueError):
+            audit.check_presentation(self.card, dict(policy, hiddenIds=[]))
+        for overrides in [dict(hiddenIds=["api"]), dict(hiddenIds=["absent"]), dict(parents={"example": "example"})]:
+            with self.assertRaises(ValueError):
+                apply_presentation(self.card, dict(policy, **overrides))
+        self.card["mods"].append(dict(id="new", name="New"))
+        with self.assertRaisesRegex(ValueError, "Changed inventory"):
+            apply_presentation(self.card, policy)
+
     def test_invalid_mod_tree(self):
         self.card["mods"][0]["parentId"] = "example"
         with self.assertRaisesRegex(ValueError, "cycle"):

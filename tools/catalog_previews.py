@@ -38,7 +38,7 @@ def lookup(source):
     return key, sha
 
 
-def refresh(catalog, required=None, expected=None):
+def refresh(catalog, required=None, expected=None, *, pins=None):
     old = catalog.get("previewHashes", {})
     sources = [entry["source"] for entry in catalog["packs"]]
     if not sources or catalog["schemaVersion"] != 1 or len(sources) > 100:
@@ -51,6 +51,9 @@ def refresh(catalog, required=None, expected=None):
         raise ValueError("Pack is not registered: " + required)
     if expected and result[required] != expected:
         raise ValueError("Another manifest is live: " + required)
+    for key, sha in (pins or {}).items():
+        if not digest(sha) or result.get(key) != sha:
+            raise ValueError("Missing or superseded manifest: " + key)
     catalog["previewHashes"] = result
     print(f"{len(result)} sources, {sum(old.get(k) != v for k, v in result.items())} changed")
     return result != old
@@ -94,18 +97,18 @@ def verify_card(catalog, key):
     print(cards.inspect(entry, catalog["previewHashes"]), flush=True)
 
 
-def synchronize(publish=False, required=None, expected=None, attempts=5):
+def synchronize(publish=False, required=None, expected=None, attempts=5, *, pins=None):
     for attempt in range(attempts):
         try:
             sha, catalog = snapshot()
-            changed = refresh(catalog, required, expected)
+            changed = refresh(catalog, required, expected, pins=pins)
             if changed:
                 if not publish:
                     raise ValueError("Catalog refresh required")
                 write(sha, catalog)
             # Never acknowledge a PUT response alone, including after a lost response.
             after, current = snapshot()
-            if current != catalog or refresh(current, required, expected) or snapshot()[0] != after:
+            if current != catalog or refresh(current, required, expected, pins=pins) or snapshot()[0] != after:
                 raise ValueError("Catalog or manifest changed during verification")
             if required:
                 verify_card(current, required)

@@ -51,9 +51,13 @@ def check_source(pack_source, revision, pack_id, policy_files, jar_patches=(), r
     required.extend(row["path"] for row in (recipe or {}).get("clientScripts", {}).get("files", []))
     required.extend(row["path"] for row in (recipe or {}).get("supportFiles", []))
     required.extend(sorted({entry["source"] for row in book_jars for entry in row["entries"]}))
-    runtime_sources = "library/runtime-sources.json"
-    if (pack_source / runtime_sources).exists():
-        required.append(runtime_sources)
+    # Optional for older sources, but a checkout must not drop or inject a policy.
+    for relative in ("library/runtime-sources.json", "library/presentation.json"):
+        tracked = git(pack_source, "ls-tree", "--name-only", revision, "--", relative)
+        prepare.require(bool(tracked) == (pack_source / relative).exists(),
+                        f"Pack source file differs from the requested commit: {relative}")
+        if tracked:
+            required.append(relative)
     for relative in required:
         path = pack_source / relative
         prepare.no_links(path)
@@ -160,7 +164,7 @@ def build_release(pack_source, stage, out, revision, pack_id, include_optional=(
                             all(entry.file_size <= LIBRARY_LIMIT for entry in archive.infolist()),
                             "Library exceeds the launcher bundle limit")
             catalog = prepare.decode_json(archive.read("library.json"))
-        mod_count = sum(mod["isLoadedMod"] for mod in catalog["mods"])
+        mod_count = sum(mod["isLoadedMod"] for mod in catalog["mods"] + catalog.get("technicalMods", []))
         prepare.require(mod_count > 0, "Library requires actual loaded author mods")
         manifest = {
             "schemaVersion": 2, "packId": pack_id, "revision": revision, "generatedAtUtc": generated_at,

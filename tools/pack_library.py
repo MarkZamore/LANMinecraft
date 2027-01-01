@@ -11,7 +11,10 @@ import re
 import tomllib
 import zipfile
 from urllib.parse import urlsplit
-from library_mod_groups import group_presentation
+if __package__:
+    from .library_mod_groups import group_presentation
+else:
+    from library_mod_groups import group_presentation
 
 
 LIBRARIES = set("architectury balm cloth_config clothconfig forgeconfigapiport geckolib geckolib3 citadel curios patchouli kotlinforforge kotlin_forge scalablecatsforce resourcefullib resourcefulconfig puzzleslib moonlight framework collective bookshelflib bookshelf selene placebo iceberg cristellib caelus creativecore cucumber cyclopscore supermartijn642corelib supermartijn642configlib titanium terrablender fabric_api forgified_fabric_api connector connector_extras yet_another_config_lib_v3 yacl_v3 owo libipn libgui jamlib badpackets smartbrainlib azurelib azurelibarmor athena octolib lithostitched rhino kubejs libx ftblibrary ftbteams prometheus libjf cardinal_components_base cardinal_components_entity cardinal_components_world cloth_basic_math unobtainiumlib coroutil unionlib flywheel ponder ferritecore modernfix embeddium sodium neoforge jei_api connector attributeslib apothic_attributes apothic_enchanting apothic_spawners apothic_core structure_gel mru prickle glitchcore searchables playeranimator player_animation_library catalogue configured cerbons_api cerbonsapi fusion fzzy_config codechickenlib cofh_core hammerlib kiwi mafg_lib mafg_lib sophis_backpacks sophisticatedcore sophisticatedstorageinmotion_helper commonnetwork cc_tweaked_api theurgy_kubejs theurgy_api modonomicon guideme ae2wtlib chemlib alchemylib kotlinforforge alltheleaks mixinextras mixinextras_neoforge mixin_squared mixinsquared sparkutil almostunified polylib towntalk cobaltscareers_api granular_config blueflame balm_api cupboard glitchcore entity_texture_features entity_model_features animation_overhaul_api lionfishapi curioscontinuation jamlib ftbfilters ftbxmodcompat librarium valhelsia_core yungsapi yungsmenutweaks zeta mutil mcjtylib xnetgases_lib exact_version_api fairplaylib octo_lib octolib epherolib permafrost_core puzzlesaccessapi simpleclouds_api lodestone selene_lib auxilium reliquary_core porting_lib connector modmenu_api domum_ornamentum blockui structurize dummmmmmy_api kambrik mantle shetiphiancore yacl yetanotherconfiglib cloth_config_api openloader kleeslabs_api catconfig mcwbridges_api expandability trenzalore reborncore ftbchunks_api".split())
@@ -309,6 +312,44 @@ def is_https_project_page(value):
             not parsed.username and not parsed.password and len(value) <= 2048)
 
 
+def apply_presentation(doc, policy):
+    """Split a complete loader inventory without losing nested components."""
+    rows = doc["mods"] + doc.get("technicalMods", [])
+    ids = {x["id"] for x in rows}
+    hidden, libraries = (set(policy[k]) for k in ("hiddenIds", "libraryIds"))
+    parents, names = policy.get("parents", {}), policy.get("names", {})
+    if (len(ids) != len(rows) or hidden & libraries or
+            len(hidden) != len(policy["hiddenIds"]) or len(libraries) != len(policy["libraryIds"]) or
+            not (hidden | libraries | set(parents) | set(names)) <= ids):
+        raise ValueError("Duplicate, conflicting or stale presentation IDs")
+    shown = ids - hidden - libraries
+    if not shown or not (set(parents) | set(parents.values())) <= shown:
+        raise ValueError("Invalid visible mod or addon parent")
+    if "reviewedIdsSha256" in policy:
+        import hashlib
+        if hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest() != policy["reviewedIdsSha256"]:
+            raise ValueError("Changed inventory: review library/presentation.json")
+    tree = {}
+    for row in rows:
+        key = row["id"]
+        if key in shown and not row.get("isLoadedMod", True):
+            raise ValueError("Unloaded mod in display: " + key)
+        row["isLibrary"] = key not in shown
+        row["name"] = names.get(key, row["name"])
+        parent = parents.get(key, row.get("parentId"))
+        tree[key] = row["parentId"] = parent if key in shown and parent in shown else None
+    for key in shown:
+        seen = set()
+        while key is not None:
+            if key in seen or len(seen) >= 16:
+                raise ValueError("Cyclic or too deep addon tree: " + key)
+            seen.add(key)
+            key = tree[key]
+    rows.sort(key=lambda x: (x["name"].casefold(), x["id"]))
+    doc["mods"] = [x for x in rows if x["id"] not in hidden]
+    doc["technicalMods"] = [x for x in rows if x["id"] in hidden]
+
+
 def build_library(pack, revision, *, metadata_root=None, shipped=None):
     pack = pathlib.Path(pack)
     metadata = pack if metadata_root is None else pathlib.Path(metadata_root)
@@ -375,6 +416,9 @@ def build_library(pack, revision, *, metadata_root=None, shipped=None):
            "minecraftVersion": runtime["minecraftVersion"], "loader": loader,
            "revision": revision, **presentation,
            "mods": sorted(mods.values(), key=lambda m: (m["name"].casefold(), m["id"]))}
+    policy = metadata / "library/presentation.json"
+    if policy.is_file():
+        apply_presentation(doc, json.loads(policy.read_bytes()))
     data = json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
     preview = (metadata / "library/preview.jpg").read_bytes()
     buffer = io.BytesIO()

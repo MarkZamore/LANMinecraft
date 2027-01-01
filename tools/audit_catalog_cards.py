@@ -84,7 +84,7 @@ def validate_card(entry, manifest, data):
     require(manifest["revision"] == descriptor["revision"] == card["revision"], "Stale card revision")
     require(card["minecraftVersion"] == manifest["minecraftVersion"] and
             card["loader"] == manifest["loader"]["type"], "Wrong game or loader")
-    mods = card["mods"]
+    mods = card["mods"] + card.get("technicalMods", [])
     index = {row["id"]: row for row in mods}
     require(len(index) == len(mods) <= 10000, "Duplicate mod IDs or too many mods")
     for row in mods:
@@ -119,6 +119,26 @@ def overlay_mods(base, manifest, path, digest):
         return {row["modId"]: row["version"] for row in mods}
 
 
+def check_presentation(card, policy):
+    visible = {row["id"]: row for row in card["mods"]}
+    hidden = {row["id"] for row in card["technicalMods"]}
+    libraries = {key for key, row in visible.items() if row.get("isLibrary")}
+    require(sorted(hidden) == sorted(policy["hiddenIds"]), "Wrong embedded components")
+    require(sorted(libraries) == sorted(policy["libraryIds"]), "Wrong libraries")
+    require(visible.keys() - libraries, "No visible mods")
+    ids = sorted(hidden | visible.keys())
+    require(hashlib.sha256("\n".join(ids).encode()).hexdigest() == policy["reviewedIdsSha256"],
+            "Inventory changed since review")
+    for row in visible.values():
+        parent = row.get("parentId")
+        require(parent is None or parent in visible and row["id"] not in libraries,
+                "Hidden parent or nested library")
+    for key, parent in policy.get("parents", {}).items():
+        require(visible[key].get("parentId") == parent, "Wrong addon parent")
+    for key, name in policy.get("names", {}).items():
+        require(visible[key]["name"] == name, "Wrong display name")
+
+
 def inspect(entry, hashes):
     key = source_key(entry)
     owner, repo, tag = key.split("/")
@@ -132,7 +152,7 @@ def inspect(entry, hashes):
     require(re.fullmatch(r"library-[a-f0-9]{64}\.zip", descriptor["name"]) and
             descriptor["name"] == f"library-{descriptor['sha256']}.zip", "Wrong ZIP name")
     card = validate_card(entry, m, download(base + descriptor["name"]))
-    loaded = {mod["id"]: mod.get("version") for mod in card["mods"] if mod.get("isLoadedMod", True)}
+    loaded = {mod["id"]: mod.get("version") for mod in card["mods"] + card.get("technicalMods", []) if mod.get("isLoadedMod", True)}
     jars = {f["path"]: f["sha256"] for f in m["files"]
             if f["path"].startswith("mods/") and f["path"].lower().endswith(".jar")}
     # Some older generators estimate memory from physical JARs including nested archives.
@@ -143,6 +163,10 @@ def inspect(entry, hashes):
     root = f"repos/{owner}/{repo}/contents/library"
     ref = "?ref=" + m["revision"]
     listing = api(root + ref)
+    if any(f["name"] == "presentation.json" for f in listing):
+        check_presentation(card, api(root + "/presentation.json" + ref))
+    elif "technicalMods" in card:
+        raise ValueError("Missing source presentation.json")
     if any(f["name"] == "loaded-mods.json" for f in listing):
         inventory = api(root + "/loaded-mods.json" + ref)
         actual = {mod["id"]: mod.get("version") for mod in inventory["mods"]}

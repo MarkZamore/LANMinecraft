@@ -25,7 +25,8 @@ class StageReleaseTests(unittest.TestCase):
             path.mkdir(parents=True)
         self.mod_path = "mods/author.jar"
         with zipfile.ZipFile(self.game / self.mod_path, "w") as archive:
-            archive.writestr("META-INF/mods.toml", '[[mods]]\nmodId="author"\ndisplayName="Author Mod"\nversion="1"\n')
+            archive.writestr("META-INF/mods.toml", '[[mods]]\nmodId="author"\ndisplayName="Author Mod"\nversion="1"\n'
+                             '[[mods]]\nmodId="embedded"\ndisplayName="Embedded API"\nversion="1"\n')
         self.cfg = "config/lan.cfg"
         self.structure = "structures/author.nbt"
         original_cfg = b"lan=true\n"
@@ -63,11 +64,15 @@ class StageReleaseTests(unittest.TestCase):
         self.pack_id = "minecraft-12"
         prepare.write_json(self.source / "library/content.json", {"id": self.pack_id, "relativePath": "Fixture Pack",
                            "name": "Fixture Pack", "summary": "", "description": "A reviewed test pack."})
-        prepare.write_json(self.source / "library/mod-pages.json", {"author": "https://example.org/author"})
+        prepare.write_json(self.source / "library/mod-pages.json",
+                           {"author": "https://example.org/author", "embedded": "https://example.org/author"})
+        self.policy_path = self.source / "library/presentation.json"
+        prepare.write_json(self.policy_path, {"libraryIds": [], "hiddenIds": ["embedded"]})
         self.inventory_path = self.source / "library/loaded-mods.json"
         self.native_inventory = {"schemaVersion": 1, **author["pack"],
                                  "sourceJars": {self.mod_path: receipt["files"][0]["sha256"]},
-                                 "mods": [{"id": "author", "name": "Native Author", "version": "1"}]}
+                                 "mods": [{"id": "author", "name": "Native Author", "version": "1"},
+                                          {"id": "embedded", "name": "Embedded API", "version": "1"}]}
         prepare.write_json(self.inventory_path, self.native_inventory)
         (self.source / "library/preview.jpg").write_bytes(b"\xff\xd8\xfftest preview\xff\xd9")
         self.git("init", "--quiet")
@@ -86,7 +91,11 @@ class StageReleaseTests(unittest.TestCase):
         self.assertEqual(one, two)
         self.assertEqual(one["packId"], self.pack_id)
         self.assertEqual(one["revision"], self.revision)
-        self.assertEqual(one["modCount"], 1)
+        self.assertEqual(one["modCount"], 2)
+        with zipfile.ZipFile(left / "assets" / one["library"]["name"]) as bundle:
+            card = json.loads(bundle.read("library.json"))
+        self.assertEqual([m["id"] for m in card["mods"]], ["author"])
+        self.assertEqual([m["id"] for m in card["technicalMods"]], ["embedded"])
         self.assertEqual(one["requiredLauncherFeatures"], [prepare.REQUIRED_SHARE_FEATURE])
         expected = {self.mod_path, self.cfg, self.structure, release_overlay.DESCRIPTOR, release_overlay.OWNERSHIP}
         self.assertEqual({row["path"] for row in one["files"]}, expected)
@@ -121,6 +130,16 @@ class StageReleaseTests(unittest.TestCase):
         self.assertFalse(out.exists())
         prepare.write_json(self.inventory_path, {**self.native_inventory, "notes": "uncommitted change"})
         with self.assertRaisesRegex(ValueError, "differs from the requested commit"):
+            stage_release.build_release(self.source, self.stage, out, self.revision, self.pack_id)
+        self.assertFalse(out.exists())
+
+    def test_presentation_must_match_source_commit(self):
+        out = self.root / "blocked"
+        self.policy_path.unlink()
+        with self.assertRaisesRegex(ValueError, "differs.*presentation.json"):
+            stage_release.build_release(self.source, self.stage, out, self.revision, self.pack_id)
+        prepare.write_json(self.policy_path, {"libraryIds": ["embedded"], "hiddenIds": []})
+        with self.assertRaisesRegex(ValueError, "differs.*presentation.json"):
             stage_release.build_release(self.source, self.stage, out, self.revision, self.pack_id)
         self.assertFalse(out.exists())
 
