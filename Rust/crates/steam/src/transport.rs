@@ -1,5 +1,6 @@
 //! Full-duplex streams atop reliable Steam messages. All SDK calls stay on
 //! the pump thread. A slow reader pauses only its own bounded queue.
+use crate::file::{Event, FileIo, Observer};
 use crate::{
     SteamId,
     native::Native,
@@ -92,6 +93,9 @@ impl Channel {
 
 #[derive(Clone)]
 pub struct PeerStream {
+    observer: Option<Observer>,
+    receipt: Option<u64>,
+    pub file_v2: bool,
     selector: Option<crate::file::Selector>,
     channel: Arc<Channel>,
     read_timeout: Duration,
@@ -104,11 +108,38 @@ impl crate::file::FileIo for PeerStream {
             None => Ok(None),
         }
     }
+    fn event(&self, event: Event<'_>) {
+        if let Some(f) = &self.observer {
+            f(event)
+        }
+    }
+    fn submitted(&mut self, done: u64, size: u64) {
+        if self.observer.is_none() {
+            return;
+        }
+        if done == size {
+            self.receipt = Some(size)
+        }
+        self.event(Event::Bytes(
+            done.saturating_sub(self.queued_bytes() as u64)
+                .min(size.saturating_sub(1)),
+            size,
+        ))
+    }
     fn cancelled(&self) -> bool {
         lock(&self.channel.buf).cancelled
     }
 }
 impl PeerStream {
+    pub fn observe(&mut self, observer: Observer) {
+        self.observer = Some(observer)
+    }
+    pub fn trace(&self, text: &str) {
+        self.event(Event::Trace(text))
+    }
+    pub fn negotiated(&self) -> bool {
+        self.selector.is_some()
+    }
     pub fn set_selector(&mut self, selector: crate::file::Selector) {
         self.selector = Some(selector)
     }
@@ -120,6 +151,9 @@ impl PeerStream {
     fn new(channel: Arc<Channel>) -> Self {
         Self {
             channel,
+            observer: None,
+            receipt: None,
+            file_v2: false,
             selector: None,
             read_timeout: IDLE,
             write_timeout: IDLE,
@@ -146,15 +180,37 @@ impl Read for PeerStream {
         if out.is_empty() {
             return Ok(0);
         }
-        let mut b = self.channel.wait_until(
-            Instant::now()
-                .checked_add(self.read_timeout)
-                .ok_or_else(timeout)?,
-            |b| !b.input.is_empty(),
-        )?;
+        let deadline = Instant::now()
+            .checked_add(self.read_timeout)
+            .ok_or_else(timeout)?;
+        // A Steam write queues data. Count bytes leaving its queue and
+        // wait for a peer response before treating the last byte as received.
+        let mut b = loop {
+            let next = if self.receipt.is_some() {
+                deadline.min(Instant::now() + Duration::from_millis(250))
+            } else {
+                deadline
+            };
+            match self.channel.wait_until(next, |b| !b.input.is_empty()) {
+                Err(e) if e.kind() == io::ErrorKind::TimedOut && next < deadline => {
+                    if let Some(size) = self.receipt {
+                        self.event(Event::Bytes(
+                            size.saturating_sub(self.queued_bytes() as u64)
+                                .min(size - 1),
+                            size,
+                        ))
+                    }
+                }
+                other => break other?,
+            }
+        };
         let n = b.input.read(out)?;
         if b.input.len() <= 4 * MIB {
             b.paused = false;
+        }
+        drop(b);
+        if let Some(size) = self.receipt.take() {
+            self.event(Event::Bytes(size, size))
         }
         Ok(n)
     }
@@ -203,16 +259,35 @@ type Dial = (SteamId, Instant, Reply);
 
 #[derive(Clone)]
 pub struct PeerNetwork {
+    observer: Option<Observer>,
     selector: Option<crate::file::Selector>,
     dial: SyncSender<Dial>,
     incoming: Arc<Mutex<Receiver<Incoming>>>,
 }
 impl PeerNetwork {
+    pub fn observe(mut self, f: Observer) -> Self {
+        self.observer = Some(f);
+        self
+    }
     pub fn with_files(mut self, selector: crate::file::Selector) -> Self {
         self.selector = Some(selector);
         self
     }
     pub fn connect_file(&self, peer: SteamId) -> io::Result<PeerStream> {
+        let mut stream = self.open_file(peer)?;
+        if let Some(f) = &self.observer {
+            stream.observe(f.clone());
+            if !stream.negotiated() {
+                stream.trace(if self.selector.is_some() {
+                    "Steam: нет согласования автовыбора с получателем"
+                } else {
+                    "Steam: автовыбор выключен отправителем"
+                });
+            }
+        }
+        Ok(stream)
+    }
+    fn open_file(&self, peer: SteamId) -> io::Result<PeerStream> {
         let Some(select) = &self.selector else {
             return self.connect(peer);
         };
@@ -222,10 +297,11 @@ impl PeerNetwork {
             control.set_write_timeout(Duration::from_secs(3));
             let sent = protocol::write_json(
                 &mut control,
-                &serde_json::json!({"protocol":protocol::NETWORK,"operation":"file1"}),
+                &serde_json::json!({"protocol":protocol::NETWORK,"operation":"file1","fileVersion":2}),
             );
             let mut ack = [0];
-            if sent.is_ok() && control.read_exact(&mut ack).is_ok() && ack[0] == 1 {
+            if sent.is_ok() && control.read_exact(&mut ack).is_ok() && matches!(ack[0], 1 | 2) {
+                control.file_v2 = ack[0] == 2;
                 control.set_read_timeout(IDLE);
                 control.set_write_timeout(IDLE);
                 control.set_selector(select.clone());
@@ -475,6 +551,7 @@ impl Pump {
             incoming,
             network: PeerNetwork {
                 selector: None,
+                observer: None,
                 dial: tx,
                 incoming: Arc::new(Mutex::new(rx)),
             },
@@ -655,12 +732,31 @@ mod tests {
         );
     }
     #[test]
+    fn file_progress_counts_queue_and_waits_for_response() {
+        let channel = Arc::new(Channel::default());
+        let mut stream = PeerStream::new(channel.clone());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        stream.observe(Arc::new(move |e| {
+            if let Event::Bytes(done, _) = e {
+                lock(&sink).push(done)
+            }
+        }));
+        lock(&channel.buf).pending = 30;
+        stream.submitted(100, 100);
+        assert_eq!(*lock(&events), [70]);
+        lock(&channel.buf).input.push_back(1);
+        stream.read_exact(&mut [0]).unwrap();
+        assert_eq!(*lock(&events), [70, 100]);
+    }
+    #[test]
     fn file_upgrade_requires_both_peers_and_falls_back_before_any_file_header() {
         for (local, remote) in [
             (false, None),
             (true, None),
             (true, Some(0)),
             (true, Some(1)),
+            (true, Some(2)),
         ] {
             let peer = SteamId::new(76561198000000001).unwrap();
             let pump = Pump::new();
@@ -691,7 +787,7 @@ mod tests {
                         protocol::read_json(&mut data.as_slice()).unwrap();
                     assert_eq!(
                         request,
-                        serde_json::json!({"protocol":protocol::NETWORK,"operation":"file1"})
+                        serde_json::json!({"protocol":protocol::NETWORK,"operation":"file1","fileVersion":2})
                     );
                     if let Some(ack) = remote {
                         b.input.push_back(ack)
@@ -700,14 +796,17 @@ mod tests {
                     }
                     first.changed.notify_all();
                 }
-                let expected = if local && remote != Some(1) {
+                let expected = if local && !matches!(remote, Some(1 | 2)) {
                     dial()
                 } else {
                     first
                 };
                 let stream = sending.join().unwrap();
                 assert!(Arc::ptr_eq(&stream.channel, &expected));
-                assert_eq!(stream.selector.is_some(), local && remote == Some(1));
+                assert_eq!(
+                    stream.selector.is_some(),
+                    local && matches!(remote, Some(1 | 2))
+                );
                 assert!(pump.dial.try_recv().is_err());
             });
         }

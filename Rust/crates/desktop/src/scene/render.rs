@@ -452,13 +452,70 @@ impl Ui {
                 Left,
             );
         }
+        if let Key::Section(i) = id
+            && let Some(stats) = self.model.file_stats.get(i)
+            && !stats.route.is_empty()
+        {
+            let start = head.x + 24. + c.metrics(title, Button, 4096.).0.ceil();
+            let space = head.right() - 40. - start;
+            let suffix = if stats.speed.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", stats.speed)
+            };
+            let prefix = if stats.finished {
+                "✓ "
+            } else if stats.sending {
+                "↑ "
+            } else {
+                "↓ "
+            };
+            let mut text = format!("{prefix}{}{suffix}", stats.route);
+            if c.metrics(&text, Caption, 4096.).0 > space {
+                let ends = stats
+                    .route
+                    .char_indices()
+                    .take(40)
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>();
+                let shorten = |i: usize| format!("{prefix}{}…{suffix}", &stats.route[..i]);
+                let count =
+                    ends.partition_point(|&i| c.metrics(&shorten(i), Caption, 4096.).0 <= space);
+                text = shorten(ends[count.saturating_sub(1)]);
+            }
+            let width = c.metrics(&text, Caption, 4096.).0.ceil().min(space);
+            c.text(
+                rect(head.right() - 40. - width, head.y, width, head.h),
+                &text,
+                Caption,
+                TEXT,
+                Left,
+            );
+        }
         self.chevron(
             c,
             rect(head.right() - 38., head.y, 34., head.h),
             rotation,
             TEXT,
         );
-        self.hit(id, head, true, "");
+        let tip = if let Key::Section(i) = id
+            && let Some(stats) = self.model.file_stats.get(i)
+            && !stats.route.is_empty()
+        {
+            format!(
+                "{} · {} · {}",
+                if stats.sending {
+                    "Отправка"
+                } else {
+                    "Приём"
+                },
+                stats.route,
+                stats.speed
+            )
+        } else {
+            String::new()
+        };
+        self.hit(id, head, true, &tip);
     }
     fn launcher(&mut self, c: &Canvas, w: f32, h: f32, state: ControlState) {
         let main = ((w - 72.) * 2. / 3. * c.scale).round() / c.scale;
@@ -801,15 +858,53 @@ impl Ui {
                 self.can_send(i),
             );
             c.text(rect(r.x, y + 51., 72., 22.), "Описание", Body, MUTED, Left);
-            self.field(c, Key::Draft, rect(x, y + 44., wid, 120.), true);
+            let stats = &self.model.file_stats[2];
+            let bar = (!stats.route.is_empty() && !stats.finished).then(|| Progress {
+                caption: if stats.fraction < 0. {
+                    "Выбор сети…".into()
+                } else {
+                    format!(
+                        "{} · {}%",
+                        if stats.sending {
+                            "Отправка логов"
+                        } else {
+                            "Получение логов"
+                        },
+                        (stats.fraction * 100.).floor() as u32
+                    )
+                },
+                fraction: Some(stats.fraction),
+                dots: false,
+            });
+            self.field(
+                c,
+                Key::Draft,
+                rect(x, y + 44., wid, if bar.is_some() { 76. } else { 120. }),
+                true,
+            );
+            if let Some(p) = bar {
+                self.progress(c, rect(r.x, y + 128., r.w, 36.), &p, "", true, false)
+            }
             return;
         }
         let world = i == 0;
-        let progress = if world {
+        let mut progress = if world {
             self.model.world_transfer.clone()
         } else {
             self.model.pack_transfer.clone()
         };
+        let file = &self.model.file_stats[i];
+        if !file.route.is_empty() && !file.finished && file.fraction < 1. {
+            progress.fraction = Some(file.fraction);
+            if file.fraction < 0. {
+                progress.caption = "Выбор сети…".into();
+            } else if !world {
+                progress.caption = format!(
+                    "Передача сборки · {}%",
+                    (file.fraction * 100.).floor() as u32
+                );
+            }
+        }
         let active = progress.fraction.is_some();
         c.text(
             rect(r.x, y - 1.5, 72., 36.),

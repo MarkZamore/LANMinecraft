@@ -533,6 +533,7 @@ impl Ui {
                         || self.model.update.dots
                         || !self.model.maintenance.is_empty()))
                 && (old / 0.45) as i32 != (self.time / 0.45) as i32;
+            paint |= !self.catalog && self.model.file_stats.iter().any(|s| s.fraction < 0.);
             paint |= !self.catalog
                 && [
                     &self.model.play,

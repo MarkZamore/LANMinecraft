@@ -1193,6 +1193,42 @@ fn network_expansion_keeps_main_and_transfers_active() {
 }
 
 #[test]
+fn file_route_and_speed_survive_fold_and_scale() {
+    on_surface(|_| {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let (canvas, _bitmap) =
+                Canvas::offscreen((824. * scale) as u32, (1100. * scale) as u32, scale, &[])
+                    .unwrap();
+            let (tx, _rx) = channel();
+            let mut ui = Ui::new(model(), tx);
+            for expanded in [false, true] {
+                for i in 0..3 {
+                    ui.expanded[i] = expanded;
+                    ui.reveal[i].value = if expanded { 1. } else { 0. };
+                    ui.section_fade[i].value = ui.reveal[i].value;
+                    let stats = &mut ui.model.file_stats[i];
+                    stats.route = [
+                        "Wi-Fi",
+                        "Steam",
+                        "Очень длинное имя беспроводного сетевого адаптера",
+                    ][i]
+                        .into();
+                    stats.speed = "12,3 МБ/с".into();
+                    stats.fraction = 0.5;
+                    stats.sending = i != 1;
+                }
+                ui.draw(&canvas, 824., 1100.);
+                for i in 0..3 {
+                    let tip = &hit(&ui, |key| *key == Key::Section(i)).tip;
+                    assert!(
+                        tip.contains(&ui.model.file_stats[i].route) && tip.contains("12,3 МБ/с")
+                    );
+                }
+            }
+        }
+    });
+}
+#[test]
 fn progress_stays_inside_all_four_rounded_tracks() {
     on_surface(|_| {
         for scale in [1., 1.25, 1.5, 2.] {

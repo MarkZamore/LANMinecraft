@@ -162,7 +162,17 @@ impl Message {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct FileStats {
+    pub id: u64,
+    pub route: String,
+    pub speed: String,
+    pub fraction: f32,
+    pub sending: bool,
+    pub finished: bool,
+}
+#[derive(Clone, Debug, Default)]
 pub struct Model {
+    pub file_stats: [FileStats; 3],
     pub release: u32,
     /// PNG in the launcher image. Empty for windows without a backdrop.
     pub background: &'static [u8],

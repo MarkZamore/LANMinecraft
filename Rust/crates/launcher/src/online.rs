@@ -292,6 +292,22 @@ impl Controller {
         }
         let (tx, mc, stop) = (self.tx.clone(), self.mc.clone(), self.stop.clone());
         let busy = self.transfer_busy();
+        let mut receipt = 0;
+        if let Some(slot) = [protocol::WORLD, protocol::PACK, protocol::REPORT]
+            .iter()
+            .position(|&p| p == data.protocol)
+        {
+            let (id, observer) = files::observe(self, slot, false);
+            receipt = id;
+            data.stream.observe(observer);
+            if !data.stream.negotiated() {
+                data.stream.trace(if self.model.network.auto_files {
+                    "Steam: отправитель не согласовал автовыбор"
+                } else {
+                    "Steam: автовыбор отключён получателем"
+                })
+            }
+        }
         match data.protocol.as_str() {
             protocol::NETWORK => self.network_request(data)?,
             protocol::REPORT => {
@@ -304,6 +320,7 @@ impl Controller {
                         &mc.join("Personal"),
                     );
                     tx.post(move |a| {
+                        files::finish(a, 2, receipt, result.is_ok());
                         match result {
                             Ok(path) => log(&a.mc, &format!("Получен отчёт: {}", path.display())),
                             Err(e) => log(&a.mc, &format!("Отчёт: {e}")),
@@ -427,6 +444,11 @@ impl Controller {
         }
     }
     fn finish_transfer(&mut self, operation: Operation, result: Result<()>) -> Result<()> {
+        let slot = usize::from(matches!(
+            operation,
+            Operation::SendPack | Operation::ReceivePack
+        ));
+        files::finish(self, slot, self.model.file_stats[slot].id, result.is_ok());
         self.tasks -= 1;
         self.sending = false;
         let world = self.transfer.take().and_then(|s| s.completed_world());
@@ -468,6 +490,8 @@ impl Controller {
     }
     pub fn send_world(&mut self, id: String, peer: String) -> Result<()> {
         let (peer, network) = self.receiver(&peer, false)?;
+        self.model.file_stats[0] = Default::default();
+        let network = network.observe(files::observe(self, 0, true).1);
         let world = self
             .worlds
             .iter()
@@ -507,6 +531,8 @@ impl Controller {
             "Можно передать только личную сборку"
         );
         let (peer, network) = self.receiver(&peer, false)?;
+        self.model.file_stats[1] = Default::default();
+        let network = network.observe(files::observe(self, 1, true).1);
         let (library, catalog, tx, stop) = (
             self.library.clone(),
             self.catalog.clone(),
@@ -578,6 +604,9 @@ impl Controller {
             "descriptorHash": descriptor.1,
             "packDisplayName": display_name(&self.catalog, &self.model.library, &p.pack_name),
         });
+        let (receipt, observer) = files::observe(self, 2, true);
+        let network = network.observe(observer);
+        self.model.file_stats[2] = Default::default();
         self.reporting = true;
         self.workers.spawn_blocking(move || {
             let sent = reports::send(
@@ -596,6 +625,7 @@ impl Controller {
                 },
             );
             tx.post(move |app| {
+                files::finish(app,2,receipt,sent.is_ok());
                 app.reporting = false;
                 match sent {
                     Ok(()) => {

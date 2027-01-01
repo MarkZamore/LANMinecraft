@@ -165,7 +165,7 @@ impl Controller {
             return Ok(());
         };
         if header["operation"] == "file1" {
-            return self.accept_file(data);
+            return self.accept_file(data, header["fileVersion"] == 2);
         }
         let route = self.adapter();
         let extended = header["probeVersion"] == 2;

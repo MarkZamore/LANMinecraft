@@ -6,17 +6,32 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone, Copy)]
+pub enum Event<'a> {
+    Trace(&'a str),
+    Selecting,
+    Route(&'a str, u64),
+    Bytes(u64, u64),
+}
+pub type Observer = Arc<dyn Fn(Event<'_>) + Send + Sync>;
+
 const FRAME: usize = 1024 * 1024;
 pub trait Lane: Send {
     fn send(&mut self, data: &[u8]) -> io::Result<()>;
     fn receive(&mut self, data: &mut [u8]) -> io::Result<usize>;
-    fn fallback(&self) {}
+    fn name(&self) -> &str {
+        "LAN"
+    }
 }
 pub type Selector =
     Arc<dyn Fn(&mut PeerStream, bool, u64) -> io::Result<Option<Box<dyn Lane>>> + Send + Sync>;
 pub trait FileIo: Read + Write {
     fn select(&mut self, _send: bool, _size: u64) -> io::Result<Option<Box<dyn Lane>>> {
         Ok(None)
+    }
+    fn event(&self, _event: Event<'_>) {}
+    fn submitted(&mut self, done: u64, size: u64) {
+        self.event(Event::Bytes(done, size))
     }
     fn cancelled(&self) -> bool {
         false
@@ -34,11 +49,16 @@ pub struct Body<'a, S> {
 }
 impl<'a, S: FileIo> Body<'a, S> {
     pub fn new(stream: &'a mut S, send: bool, size: u64) -> io::Result<Self> {
+        stream.event(Event::Selecting);
         let direct = if size > 0 {
             stream.select(send, size)?
         } else {
             None
         };
+        stream.event(Event::Route(
+            direct.as_ref().map_or("Steam", |d| d.name()),
+            0,
+        ));
         Ok(Self {
             stream,
             direct,
@@ -55,9 +75,11 @@ impl<'a, S: FileIo> Body<'a, S> {
         Ok(())
     }
     fn fallback(&mut self) {
-        if let Some(lane) = self.direct.take() {
-            lane.fallback()
-        }
+        self.direct.take();
+        self.stream.event(Event::Trace(
+            "Прямой канал прерван, продолжение через Steam.",
+        ));
+        self.stream.event(Event::Route("Steam", self.done));
     }
 }
 
@@ -76,12 +98,13 @@ impl<S: FileIo> Write for Body<'_, S> {
                 // receiver reports its last complete frame via Steam, even
                 // when it already received the entire file.
                 if failed {
-                    self.fallback()
+                    self.direct.take();
                 }
                 let mut offset = [0; 8];
                 self.stream.read_exact(&mut offset)?;
                 let committed = u64::from_be_bytes(offset);
                 if committed == self.done && failed {
+                    self.fallback();
                     return self.write(&data[..n]);
                 }
                 if committed != end {
@@ -89,10 +112,15 @@ impl<S: FileIo> Write for Body<'_, S> {
                 }
             }
             self.done = end;
+            self.stream.event(Event::Bytes(end, self.size));
+            if failed && end < self.size {
+                self.fallback()
+            }
             Ok(n)
         } else {
             let written = self.stream.write(&data[..n])?;
             self.done += written as u64;
+            self.stream.submitted(self.done, self.size);
             Ok(written)
         }
     }
@@ -118,6 +146,7 @@ impl<S: FileIo> Read for Body<'_, S> {
                     Ok(n) if n > 0 && n <= self.cache.len() => {
                         self.cache.truncate(n);
                         self.done += n as u64;
+                        self.stream.event(Event::Bytes(self.done, self.size));
                     }
                     _ => {
                         self.cache.clear();
@@ -133,6 +162,7 @@ impl<S: FileIo> Read for Body<'_, S> {
                 let limit = left.min(data.len());
                 let n = self.stream.read(&mut data[..limit])?;
                 self.done += n as u64;
+                self.stream.event(Event::Bytes(self.done, self.size));
                 return Ok(n);
             }
         }
