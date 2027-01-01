@@ -14,7 +14,7 @@ const AUTHLIB: [&str; 5] = [
 ];
 pub(super) type Properties = BTreeMap<String, String>;
 fn supports_named_discovery(game: &str, loader: &str, transport: &str) -> bool {
-    matches!(transport, "0.3.2" | "0.3.4")
+    matches!(transport, "0.3.2" | "0.3.4" | "0.3.8")
         || (game, loader, transport) == ("26.4.1", "fabric", "0.3.10")
 }
 
@@ -318,7 +318,7 @@ mod named_tests {
     // RustMigration/STEAM.md: S01–S15. Only admit the verified named transport.
     #[test]
     fn discovery_preserves_old_versions_and_limits_new_fabric_transport() {
-        for version in ["0.3.2", "0.3.4"] {
+        for version in ["0.3.2", "0.3.4", "0.3.8"] {
             assert!(supports_named_discovery("26.3", "neoforge", version));
         }
         assert!(supports_named_discovery("26.4.1", "fabric", "0.3.10"));

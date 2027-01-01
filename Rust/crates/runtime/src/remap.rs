@@ -473,13 +473,13 @@ pub(super) fn extend(
         ),
         ("skin", &["playerInfoClasses"][..]),
     ] {
-        if kind == "discovery" && !matches!(transport, Some("0.3.2" | "0.3.4")) {
+        if kind == "discovery" && !matches!(transport, Some("0.3.2" | "0.3.4" | "0.3.8")) {
             continue;
         }
         if kind == "legacy_pause"
             && (!d.sharing
                 || properties["lanPublishEnabled"] != "true"
-                || transport != Some("0.3.4")
+                || !matches!(transport, Some("0.3.4" | "0.3.8"))
                 || !names
                     .classes
                     .contains_key("net/minecraft/network/chat/TextComponent")
@@ -509,6 +509,12 @@ pub(super) fn extend(
                 properties.insert(
                     "singleplayerOwnerClasses".into(),
                     format!("{listener},{common}"),
+                );
+            }
+            if kind == "legacy_pause" {
+                properties.insert(
+                    "pauseLegacyTransportVersion".into(),
+                    transport.unwrap_or_default().into(),
                 );
             }
             if kind == "discovery" {
