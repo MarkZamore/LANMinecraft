@@ -145,6 +145,87 @@ fn shortcut_requires_online_manifest_hash_and_exact_entry() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn cache_fixture(lib: &Library, entry: &CatalogEntry, id: &str) -> Result<String> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("library.json", zip::write::SimpleFileOptions::default())?;
+    serde_json::to_writer(
+        &mut zip,
+        &json!({
+            "schemaVersion":1,"id":entry.id,"relativePath":entry.relative_path,
+            "name":"Fixture","description":"Test","minecraftVersion":"1.21.1","revision":id,
+            "mods":[{"id":id,"name":id,"websiteAvailable":false}]
+        }),
+    )?;
+    zip.start_file("preview.jpg", zip::write::SimpleFileOptions::default())?;
+    zip.write_all(&[0xff, 0xd8])?;
+    let bytes = zip.finish()?.into_inner();
+    let digest = sha(&bytes);
+    let raw = json!({"revision":id,"library":{
+        "revision":id,"sha256":digest,"sizeBytes":bytes.len(),"name":format!("library-{digest}.zip")
+    }})
+    .to_string();
+    lib.save_bundle(entry, raw.clone(), bytes)?;
+    Ok(sha(raw.as_bytes()))
+}
+
+#[test]
+fn startup_replaces_stale_mod_tree_for_unchanged_source() -> Result<()> {
+    let local = Stage::new(std::env::current_exe()?.parent().unwrap())?;
+    let library = Library::new(&local.0)?;
+    let mut catalog = Catalog::seed()?;
+    let entry = &catalog.packs[0];
+    let old = cache_fixture(&library, entry, "obsolete")?;
+    assert_eq!(library.startup_card(entry)?.0.mods[0].id, "obsolete");
+    let (_, stamp, hit) = library.startup_card(entry)?;
+    assert!(hit);
+    catalog.online = true;
+    catalog.preview_hashes = json!({(entry.source.key()):old});
+    assert!(!catalog.needs_preview_request(entry, stamp.as_ref()));
+    let new = cache_fixture(&library, entry, "replacement")?;
+    catalog.preview_hashes[entry.source.key()] = json!(new);
+    assert!(catalog.needs_preview_request(entry, stamp.as_ref()));
+    let reopened = Library::new(&local.0)?;
+    let (card, current, hit) = reopened.startup_card(entry)?;
+    assert!(!hit);
+    assert_eq!(card.mods[0].id, "replacement");
+    assert!(!catalog.needs_preview_request(entry, current.as_ref()));
+    Ok(())
+}
+
+#[cfg(all(test, reference_qa))]
+#[tokio::test]
+async fn online_startup_replaces_stale_mod_tree_before_play() -> Result<()> {
+    let local = Stage::new(std::env::current_exe()?.parent().unwrap())?;
+    let library = Library::new(&local.0)?;
+    let http = Http::new()?;
+    let cancel = AtomicBool::new(false);
+    let catalog = library.refresh_catalog(&http).await?;
+    ensure!(catalog.online && !catalog.packs.is_empty());
+    let mut stale = Vec::new();
+    for entry in &catalog.packs {
+        cache_fixture(&library, entry, "obsolete")?;
+        library.startup_card(entry)?;
+        let (_, stamp, hit) = library.startup_card(entry)?;
+        ensure!(hit && catalog.needs_preview_request(entry, stamp.as_ref()));
+        let card = library
+            .refresh_card(entry, &http, &cancel, stamp.as_ref())
+            .await?
+            .context("missing refresh")?;
+        let (_, current, _) = library.startup_card(entry)?;
+        if catalog.needs_preview_request(entry, current.as_ref()) {
+            stale.push(entry.relative_path.clone());
+            continue;
+        }
+        let full = library.cached_card(entry)?;
+        ensure!(full.mod_count == card.mod_count && !full.mods.iter().any(|m| m.id == "obsolete"));
+        println!("{}: {} mods", entry.relative_path, full.mod_count);
+    }
+    ensure!(stale.is_empty(), "Stale previews: {stale:?}");
+    Ok(())
+}
+
 #[test]
 fn tile_omits_mod_tree_and_rejects_damage_or_changed_source() -> Result<()> {
     let mut entry = Catalog::seed()?.packs.remove(0);

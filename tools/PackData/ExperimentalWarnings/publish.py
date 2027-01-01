@@ -11,6 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 import urllib.request
 
@@ -305,6 +306,8 @@ def publish(audit, patches, downloads, replacements, output):
     public = current_manifest()
     if public != manifest_path.read_bytes():
         raise ValueError("Published manifest differs from the candidate")
+    subprocess.run([sys.executable, "-B", str(HERE.parents[1] / "catalog_previews.py"),
+                    "--publish", "--repo", repo, "--expected-sha256", fingerprint(public)["sha256"]], check=True)
     result = {"status": "PASS", "repo": repo, "revision": revision, "manifest": fingerprint(public),
               "runtimeFiles": {name: fingerprint(raw) for name, raw in replacements.items()},
               "gameplayRun": "NOT RUN", "computerUse": False}

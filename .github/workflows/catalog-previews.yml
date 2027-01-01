@@ -27,3 +27,5 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           python3 -B tools/catalog_previews.py --publish
+          python3 -B tools/catalog_previews.py --check
+          python3 -B tools/audit_catalog_cards.py

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -15,6 +16,7 @@ import prepare
 
 sys.path.insert(0, str(prepare.ROOT / "tools"))
 from numbered_pack_catalog import project_catalog
+import catalog_previews
 
 
 CATALOG = "repos/MarkZamore/LANMinecraft/contents/catalog.json"
@@ -109,7 +111,15 @@ def main():
         allocations = prepare.read_local_json(prepare.ROOT / "tools/numbered-pack-ids.json")
         sha, before = catalog_document()
         after = append_entry(before, entry, allocations)
-        if not args.apply or after == before:
+        key = catalog_previews.target(args.repo)
+        expected = hashlib.sha256(prepare.overlay_bytes(args.installation / "pack-manifest.json")).hexdigest()
+        if args.apply:
+            if after == before:
+                catalog_previews.synchronize(True, key, expected)
+                print("Already registered, preview verified:", key)
+                return
+            catalog_previews.refresh(after, key, expected)
+        if not args.apply:
             print(json.dumps({"catalogBlob": sha, "wouldAppend": after != before, "entry": entry}, ensure_ascii=False))
             return
         payload = (json.dumps(after, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -121,6 +131,7 @@ def main():
                         verified["sha"] == result["content"]["sha"], "Published catalog differs from the update")
         current_sha, current = catalog_document()
         prepare.require(current["packs"].count(entry) == 1, "The live catalog no longer includes the verified entry")
+        catalog_previews.synchronize(True, key, expected)
         print(json.dumps({"commit": result["commit"]["sha"], "previousCatalogBlob": sha,
                           "catalogBlob": current_sha, "entry": entry}, ensure_ascii=False))
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
