@@ -1,0 +1,33 @@
+name: Confirm library preview
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      pack:
+        description: Registered repository name for a read-only check
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Confirm library preview
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: MarkZamore/LANMinecraft
+          ref: fcad9c46e9b7c029f42bdd41e8b447ba7c1154f3
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/catalog_previews.py
+            /tools/audit_catalog_cards.py
+      - name: Check the public manifest, catalog fingerprint and ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACK: ${{ github.repository == 'MarkZamore/LANMinecraft' && inputs.pack || github.event.repository.name }}
+        run: |
+          echo "Immediate refresh: run catalog-previews.yml in MarkZamore/LANMinecraft"
+          python3 -B tools/catalog_previews.py --repo "$PACK" --wait 5400
