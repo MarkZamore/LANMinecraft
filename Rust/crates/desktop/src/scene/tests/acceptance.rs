@@ -1188,3 +1188,103 @@ fn network_expansion_keeps_main_and_transfers_active() {
         }
     });
 }
+
+#[test]
+fn progress_stays_inside_all_four_rounded_tracks() {
+    on_surface(|_| {
+        for scale in [1., 1.25, 1.5, 2.] {
+            for width in [824., 1217.] {
+                check_progress_tracks(width, scale);
+            }
+        }
+    });
+}
+
+fn check_progress_tracks(width: f32, scale: f32) {
+    let height = 920.;
+    let (pw, ph) = ((width * scale) as u32, (height * scale) as u32);
+    let (canvas, bitmap) = Canvas::offscreen(pw, ph, scale, &[]).unwrap();
+    let (tx, _rx) = channel();
+    let mut ui = Ui::new(model(), tx);
+    ui.model.preparing = true;
+    for i in 0..2 {
+        ui.expanded[i] = true;
+        ui.reveal[i].value = 1.;
+        ui.section_fade[i].value = 1.;
+    }
+    let draw_frame = |ui: &mut Ui, value: f32, x: f32| {
+        ui.time = (x + 120.) / 145.;
+        for bar in [
+            &mut ui.model.play,
+            &mut ui.model.update,
+            &mut ui.model.world_transfer,
+            &mut ui.model.pack_transfer,
+        ] {
+            bar.fraction = Some(value);
+        }
+        ui.draw(&canvas, width, height);
+        canvas.end().unwrap();
+        let mut data = vec![0u8; (pw * ph * 4) as usize];
+        unsafe {
+            bitmap
+                .CopyPixels(std::ptr::null(), pw * 4, &mut data)
+                .unwrap();
+        }
+        data
+    };
+    let base = draw_frame(&mut ui, 0., 0.);
+    let before_button = |x: f32, b: Rect| rect(x, b.y, b.x - 8. - x, b.h).inset(1., 1.);
+    let transfer = |i| {
+        before_button(
+            40.,
+            hit(
+                &ui,
+                |k| matches!(k, Key::Send { section, .. } if *section == i),
+            )
+            .area,
+        )
+    };
+    let tracks = [
+        hit(&ui, |k| *k == Key::Play).area,
+        before_button(24., hit(&ui, |k| *k == Key::Update).area),
+        transfer(0),
+        transfer(1),
+    ];
+    for (index, t) in tracks.into_iter().enumerate() {
+        assert!(t.h >= 34. && t.w > 120.);
+        let radius = if index == 0 { 8. } else { 7.5 };
+        for (fraction, x) in [
+            (-1., Some(-116.)),
+            (-1., Some(-60.)),
+            (-1., Some(t.w - 60.)),
+            (-1., Some(t.w - 4.)),
+            (-1., None),
+            (0.01, None),
+            (0.5, None),
+            (1., None),
+        ] {
+            ui.motion = x.is_some();
+            let frame = draw_frame(&mut ui, fraction, x.unwrap_or_default());
+            let mut painted = false;
+            for py in (t.y * scale).floor() as u32..(t.bottom() * scale).ceil() as u32 {
+                for px in (t.x * scale).floor() as u32..(t.right() * scale).ceil() as u32 {
+                    let pos = ((py * pw + px) * 4) as usize;
+                    if frame[pos..pos + 4] == base[pos..pos + 4] {
+                        continue;
+                    }
+                    let u = (px as f32 + 0.5) / scale;
+                    let v = (py as f32 + 0.5) / scale;
+                    let dx = radius - (u - t.x).min(t.right() - u);
+                    let dy = radius - (v - t.y).min(t.bottom() - v);
+                    // Ignore pixels touched by antialiasing on the arc.
+                    assert!(
+                        dx <= 0. || dy <= 0. || dx.hypot(dy) <= radius + 1. / scale,
+                        "bar {index}, width {width}, scale {scale}, fraction {fraction}, x {x:?}, leaked at {px},{py}"
+                    );
+                    painted = true;
+                }
+            }
+            assert!(painted, "missing progress on bar {index}");
+        }
+    }
+}

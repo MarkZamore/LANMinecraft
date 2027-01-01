@@ -650,31 +650,63 @@ impl Canvas {
             self.target.PopAxisAlignedClip();
         }
     }
+    pub fn progress_clip(&self, track: Rect, radius: f32, fill: Rect, draw: impl FnOnce()) {
+        let visible = fill.clipped(track);
+        if visible.w <= 0. || visible.h <= 0. {
+            return;
+        }
+        // A full-width cap already fits the track. Direct2D shrinks its
+        // horizontal radius on very narrow fills, so those need a mask too.
+        if fill.x >= track.x && fill.right() <= track.right() && fill.w >= 2. * radius {
+            draw();
+            return;
+        }
+        let shape = D2D1_ROUNDED_RECT {
+            rect: track.bounds(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let Ok(mask) = (unsafe {
+            self.target
+                .GetFactory()
+                .and_then(|factory| factory.CreateRoundedRectangleGeometry(&shape))
+        }) else {
+            return;
+        };
+        self.layer(visible, 1., Some(mask.into()), draw);
+    }
     pub fn fade(&self, area: Rect, opacity: f32, draw: impl FnOnce()) {
         if opacity >= 1. || area.w <= 0. || area.h <= 0. {
             draw();
             return;
         }
+        self.layer(area, opacity, None, draw);
+    }
+    fn layer(&self, area: Rect, opacity: f32, mask: Option<ID2D1Geometry>, draw: impl FnOnce()) {
         unsafe {
             let Ok(layer) = self.target.CreateLayer(None) else {
-                draw();
+                if mask.is_none() {
+                    draw();
+                }
                 return;
             };
-            self.target.PushLayer(
-                &D2D1_LAYER_PARAMETERS {
-                    contentBounds: area.bounds(),
-                    maskTransform: Matrix3x2 {
-                        M11: 1.,
-                        M22: 1.,
-                        ..Default::default()
-                    },
-                    opacity: opacity.clamp(0., 1.),
+            let mut params = D2D1_LAYER_PARAMETERS {
+                contentBounds: area.bounds(),
+                geometricMask: std::mem::ManuallyDrop::new(mask),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2 {
+                    M11: 1.,
+                    M22: 1.,
                     ..Default::default()
                 },
-                &layer,
-            );
+                opacity: opacity.clamp(0., 1.),
+                ..Default::default()
+            };
+            self.target.PushLayer(&params, &layer);
             draw();
             self.target.PopLayer();
+            // The generated COM parameter struct does not release its mask.
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
         }
     }
     pub fn metrics(&self, text: &str, font: Font, width: f32) -> (f32, f32) {

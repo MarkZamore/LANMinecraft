@@ -116,7 +116,11 @@ impl Ui {
             c.framed(r, SURFACE, if enabled { BORDER } else { 0x0affffff });
         }
         if let Some(f) = p.fraction {
-            let track = if play { r } else { r.inset(1., 1.) };
+            let (track, radius) = if play && enabled {
+                (r, 8.)
+            } else {
+                (r.inset(1., 1.), 7.5)
+            };
             let amount = if f < 0. { 120. } else { track.w * f.min(1.) };
             let x = if f < 0. {
                 if self.motion {
@@ -127,14 +131,14 @@ impl Ui {
             } else {
                 0.
             };
-            c.push(track);
             let fill = rect(track.x + x, track.y, amount, track.h);
-            if !play && f < 0. {
-                c.glow(fill);
-            } else {
-                c.fill(fill, 8., if play { 0xd63aa272 } else { 0x4d97afc3 });
-            }
-            c.pop();
+            c.progress_clip(track, radius, fill, || {
+                if !play && f < 0. {
+                    c.glow(fill);
+                } else {
+                    c.fill(fill, 8., if play { 0xd63aa272 } else { 0x4d97afc3 });
+                }
+            });
         }
         let mut text = label(&p.caption, default);
         if p.dots {
