@@ -10,6 +10,17 @@ import release_overlay as release
 
 
 class ReleaseOverlayTests(unittest.TestCase):
+    def test_russian_tables_and_book_chapters_are_scoped(self):
+        lang = "config/ftbquests/quests/lang/"
+        book = "kubejs/assets/pack/books/"
+        for path in (lang + "ru_ru.snbt", lang + "ru_ru/chapters/ch_1.snbt",
+                     lang + "ru_ru/rewards.snbt", book + "cover.json", book + "chapters/page-1.json"):
+            self.assertTrue(prepare.book_localization_addition(path), path)
+        for path in (lang + "en_us.snbt", lang + "ru_ru/../other.snbt",
+                     lang + "ru_ru/chapters/sub/table.snbt", book + "chapters/../config.json",
+                     book + "chapters/page.js", book + "other.json"):
+            self.assertFalse(prepare.book_localization_addition(path), path)
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -51,6 +62,53 @@ class ReleaseOverlayTests(unittest.TestCase):
     @staticmethod
     def write_json(path, data):
         path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_memory_settings_seed_is_preserved_and_verified_after_author_update(self):
+        path = prepare.MEMORY_SETTINGS_CONFIG
+        source = self.source / path
+        source.parent.mkdir()
+        config = {"minimumClient": {"minimumClient": 0}, "disableWarnings": {"disableWarnings": False}}
+        self.write_json(source, config)
+        pin = prepare.fingerprint(source.read_bytes())
+        dependency = {"projectId": prepare.MEMORY_SETTINGS_PROJECT, "fileId": 31, "required": True}
+        self.recipe["memorySettingsConfig"] = {"fileId": 31, **pin}
+        self.author["declaredDependencies"] = [dependency]
+        self.write_json(self.recipe_path, self.recipe)
+        (self.source / release.OWNERSHIP).write_bytes(f"{self.config_path}\n{path}\n".encode())
+
+        candidate = {**self.author, "client": {**self.author["client"], "fileId": 21, "sha256": "b" * 64}}
+        reviewed = release.review_update(self.source, self.author, candidate)
+        self.assertEqual(reviewed["memorySettingsConfig"], self.recipe["memorySettingsConfig"])
+        with self.assertRaisesRegex(ValueError, "changed, missing or excluded Memory Settings dependency"):
+            release.review_update(self.source, self.author, {**candidate, "declaredDependencies": [{**dependency, "fileId": 32}]})
+        with self.assertRaisesRegex(ValueError, "author-provided Memory Settings config"):
+            release.review_update(self.source, self.author, {**candidate, "overrides": [*candidate["overrides"],
+                                                                                         {"path": path.upper(), **pin}]})
+
+        self.write_json(self.recipe_path, reviewed)
+        stage = self.stage.parent / "memory-settings-stage"
+        game = stage / "game"
+        (game / self.config_path).parent.mkdir(parents=True)
+        (game / self.config_path).write_bytes(self.original)
+        mod = "mods/memorysettings.jar"
+        (game / mod).parent.mkdir()
+        (game / mod).write_bytes(b"pinned memorysettings")
+        receipt = {**candidate, "status": "complete", "descriptor": self.base,
+                   "files": [{**dependency, "path": mod, **prepare.fingerprint((game / mod).read_bytes())}]}
+        receipt["overlay"] = prepare.apply_overlay(game, self.source, receipt, {})
+        self.write_json(stage / "intake.json", receipt)
+        policy_files, _ = release.verify_stage(stage, self.source, receipt)
+        self.assertEqual(policy_files[path], pin)
+        self.assertEqual((game / path).read_bytes(), source.read_bytes())
+
+        config["disableWarnings"]["disableWarnings"] = True
+        self.write_json(source, config)
+        with self.assertRaisesRegex(ValueError, "config differs from its pin"):
+            prepare.memory_settings_config(reviewed, self.source, candidate)
+        reviewed["memorySettingsConfig"].update(prepare.fingerprint(source.read_bytes()))
+        with self.assertRaisesRegex(ValueError, "retain architecture checks"):
+            prepare.memory_settings_config(reviewed, self.source, candidate)
+
 
     def test_release_checks_receipt_and_exact_stage_outputs(self):
         files, excluded = release.verify_stage(self.stage, self.source, self.receipt)
