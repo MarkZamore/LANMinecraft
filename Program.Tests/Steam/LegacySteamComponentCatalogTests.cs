@@ -13,7 +13,7 @@ public sealed class LegacySteamComponentCatalogTests
         Assert.Equal(new[] { 1, 6, 4 }, port.MinimumMinecraftVersion);
         Assert.Equal(new[] { 1, 6, 5 }, port.ExclusiveMaximumMinecraftVersion);
         Assert.Equal("https://github.com/Kamilhik/e4steam/tree/" + new string('b', 40), port.UpstreamDownloadUri.AbsoluteUri);
-        Assert.Equal(20, catalog.Builds.Count);
+        Assert.Equal(20, catalog.Builds.Count(build => build.Version != "0.3.10"));
     }
 
     [Fact]
@@ -23,7 +23,7 @@ public sealed class LegacySteamComponentCatalogTests
         root["sourceCommit"] = new string('d', 40);
         var catalog = SteamComponentCatalog.Parse(root.ToJsonString());
         Assert.Equal(new string('d', 40), catalog.SourceCommit);
-        Assert.Equal(20, catalog.Builds.Count);
+        Assert.Equal(20, catalog.Builds.Count(build => build.Version != "0.3.10"));
     }
 
     [Theory]

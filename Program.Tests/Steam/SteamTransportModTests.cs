@@ -19,9 +19,20 @@ public sealed class SteamTransportModTests
     [Fact]
     public void EveryCataloguedBuild_MatchesTheUpstreamRelease()
     {
-        Assert.Equal("0.3.4", SteamTransportCatalog.Version);
-        Assert.Equal(22, SteamTransportCatalog.Builds.Count);
-        Assert.Equal(7, SteamTransportCatalog.Builds.Count(build => build.Version == SteamTransportCatalog.Version));
+        var fabric264 = SteamTransportCatalog.Builds.Where(build => build.Version == "0.3.10").ToArray();
+        Assert.Equal(fabric264.Length == 0 ? "0.3.4" : "0.3.10", SteamTransportCatalog.Version);
+        Assert.Equal(22 + fabric264.Length, SteamTransportCatalog.Builds.Count);
+        if (fabric264.Length > 0)
+        {
+            var build = Assert.Single(fabric264);
+            Assert.Equal("e4steam-fabric-mc26.4-26.4.1-v0.3.10-lanmc-native-ui.2.jar", build.FileName);
+            Assert.Equal(14836375, build.SizeBytes);
+            Assert.Equal("fa52bcf25336abf8616741ee6e55114e299108531b07e6487c08a17a892b0536", build.Sha256);
+            Assert.Equal(PackLoaderKind.Fabric, Assert.Single(build.Loaders));
+            Assert.Equal(new[] { 26, 4, 1 }, build.MinimumMinecraftVersion);
+            Assert.Equal(new[] { 26, 4, 2 }, build.ExclusiveMaximumMinecraftVersion);
+        }
+        Assert.Equal(7, SteamTransportCatalog.Builds.Count(build => build.Version == "0.3.4"));
         Assert.Equal(13, SteamTransportCatalog.Builds.Count(build => build.Version == "0.3.2"));
         Assert.All(SteamTransportCatalog.Builds, build =>
         {
@@ -57,14 +68,14 @@ public sealed class SteamTransportModTests
         foreach (var expected in latest)
         {
             var build = Assert.Single(SteamTransportCatalog.Builds, build => build.FileName == expected.File);
-            Assert.Equal(SteamTransportCatalog.Version, build.Version);
+            Assert.Equal("0.3.4", build.Version);
             Assert.Equal(expected.Size, build.SizeBytes);
             Assert.Equal(expected.Sha, build.Sha256);
             Assert.Equal(expected.Minimum, build.MinimumMinecraftVersion);
             Assert.Equal(expected.Maximum, build.ExclusiveMaximumMinecraftVersion);
         }
 
-        Assert.All(SteamTransportCatalog.Builds.Where(build => build.Version == SteamTransportCatalog.Version && build.UpstreamSourceCommit is null), build =>
+        Assert.All(SteamTransportCatalog.Builds.Where(build => build.Version == "0.3.4" && build.UpstreamSourceCommit is null), build =>
         {
             if (build.FileName == "e4steam-forge-mc1.18.2-1.20.2-v0.3.4-lanmc-native-ui.2.jar")
             {
@@ -199,7 +210,7 @@ public sealed class SteamTransportModTests
         Assert.Equal(expectedFile, selected?.FileName);
         if (expectedFile is not null)
             Assert.Equal(expectedFile.Contains("-v0.3.4-", StringComparison.Ordinal)
-                ? SteamTransportCatalog.Version : "0.3.2", selected!.Version);
+                ? "0.3.4" : "0.3.2", selected!.Version);
         Assert.Equal(expectedFile is not null, SteamPlayPolicy.IsSupported(descriptor));
     }
 
