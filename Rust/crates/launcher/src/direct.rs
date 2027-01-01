@@ -31,6 +31,7 @@ fn default_provider() -> tokio_rustls::rustls::crypto::CryptoProvider {
     tokio_rustls::rustls::crypto::ring::default_provider()
 }
 mod stream;
+pub(crate) use stream::tcp_info;
 const DOMAIN: &str = "lanminecraft.invalid";
 const HELLO: &[u8; 4] = b"LMD1";
 pub(crate) type Channel = TlsStream<tokio::net::TcpStream>;

@@ -28,10 +28,12 @@ fn credentials(name: String, password: String) -> Result<NetworkCredentials> {
     Ok(NetworkCredentials { name, password })
 }
 fn request(s: &mut (impl Read + Write), secret: Option<NetworkCredentials>) -> Result<bool> {
-    protocol::write_json(
-        s,
-        &json!({"protocol":protocol::NETWORK,"operation":if secret.is_some(){"share"}else{"probe"}}),
-    )?;
+    let header = if secret.is_some() {
+        json!({"protocol":protocol::NETWORK,"operation":"share"})
+    } else {
+        json!({"protocol":protocol::NETWORK,"operation":"probe","probeVersion":2})
+    };
+    protocol::write_json(s, &header)?;
     if !read::<bool>(s)? {
         return Ok(false);
     }
@@ -161,6 +163,7 @@ impl Controller {
             return Ok(());
         };
         let route = self.adapter();
+        let extended = header["probeVersion"] == 2;
         let (share, title, detail) = match header["operation"].as_str() {
             Some("share") if self.model.network.received.is_none() => (
                 true,
@@ -171,8 +174,9 @@ impl Controller {
                 false,
                 "Проверить соединение?",
                 format!(
-                    "Друг получит адрес адаптера «{}». По 4 МиБ в каждую сторону, до 20 секунд.",
-                    route.as_ref().unwrap().name
+                    "Друг получит адрес адаптера «{}». До {} МиБ в каждую сторону за 20 секунд. Возможны задержки в игре.",
+                    route.as_ref().unwrap().name,
+                    if extended { 32 } else { 4 }
                 ),
             ),
             _ => return Ok(()),
@@ -205,7 +209,7 @@ impl Controller {
                 protocol::write_json(&mut s, &true)?;
                 return Ok(Outcome::Invite(data.persona, secret));
             }
-            let (host, offer) = h.block_on(net_probe::host(&resolve(route)?))?;
+            let (host, offer) = h.block_on(net_probe::host(&resolve(route)?, extended))?;
             protocol::write_json(&mut s, &offer)?;
             Ok(Outcome::Status(h.block_on(host.run())?))
         })

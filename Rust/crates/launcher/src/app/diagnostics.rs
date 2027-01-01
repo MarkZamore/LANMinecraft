@@ -144,6 +144,7 @@ impl Snapshot {
             };
             let mut reconnect = -1;
             let mut retrans = -1;
+            let mut tcp_us = -1;
             let mut sample = stamp.parse::<i64>().ok()?;
             let mut route = String::from("Steam");
             let label = match mode {
@@ -153,8 +154,11 @@ impl Snapshot {
                     ping = -1;
                     pending = -1;
                     if let Some(data) = bounded(dir, &format!("direct-{id}.tsv"))
-                        && let Some([time, local, remote, delay, bytes, retries, repeated]) =
-                            fields(data.trim_end())
+                        && let Some([time, local, remote, delay, bytes, retries, repeated, rtt]) =
+                            fields(data.trim_end()).or_else(|| {
+                                let [t, l, r, d, b, n, x] = fields(data.trim_end())?;
+                                Some([t, l, r, d, b, n, x, "-1"])
+                            })
                         && fresh(time, now)
                         && let (Ok(local), Ok(remote), Some(delay), Some(bytes), Some(retries)) = (
                             local.parse(),
@@ -165,6 +169,7 @@ impl Snapshot {
                         )
                     {
                         route = self.route(local, remote);
+                        tcp_us = number(rtt).unwrap_or(-1);
                         ping = delay;
                         pending = bytes;
                         reconnect = retries;
@@ -194,6 +199,9 @@ impl Snapshot {
                 .or_default()
                 .add(sample, ping);
             let mut metrics = vec![];
+            if tcp_us > 0 {
+                metrics.push(format!("RTT TCP {:.1} мс", tcp_us as f64 / 1000.));
+            }
             if ping >= 0 {
                 metrics.push(format!("{label} {ping} мс"))
             }
@@ -220,14 +228,15 @@ impl Snapshot {
             }
             if pending > 524288 || queue > 250000 {
                 row.push_str("\nВозможна перегрузка канала.")
-            } else if ping > 200 {
+            } else if (ping > 200 && mode == "steam") || tcp_us > 200_000 {
+                // LAN acknowledgements can wait for the next one-second heartbeat.
                 row.push_str("\nПовышенная задержка.")
             }
             self.rows.push((id.get(), row));
             let record = json!({
                 "mode":mode,"tx":tx,"rx":rx,"ping":ping,"pending":pending,
                 "tps100":tps,"msptUs":mspt,"queueUs":queue,"avgPing":avg,
-                "maxPing":max,"jitter":jitter,"reconnects":reconnect,"retransBytes":retrans
+                "maxPing":max,"jitter":jitter,"reconnects":reconnect,"retransBytes":retrans,"tcpRttUs":tcp_us
             });
             self.log.push_back(record.to_string() + "\n");
             if self.log.len() > 120 {
@@ -415,7 +424,7 @@ mod tests {
     fn direct_sample_links_to_current_peer_and_hides_addresses() -> Result<()> {
         let profile = super::super::tests::Profile::create("Диагностика")?;
         let path = profile.0.join("direct-76561198000000001.tsv");
-        fs::write(path, "2000\t192.0.2.1\t192.0.2.2\t51\t100\t3\t185\n")?;
+        fs::write(&path, "2000\t192.0.2.1\t192.0.2.2\t951\t100\t3\t185\n")?;
         let mut s = Snapshot::default();
         s.paths.insert(
             ("192.0.2.1".parse()?, "192.0.2.2".parse()?),
@@ -428,10 +437,26 @@ mod tests {
         )
         .unwrap();
         let row = &s.rows[0].1;
-        for part in ["Radmin VPN", "51 мс", "185 Б", "Переподключений 3"] {
+        for part in ["Radmin VPN", "951 мс", "185 Б", "Переподключений 3"] {
             assert!(row.contains(part));
         }
+        assert!(!row.contains("Повышенная задержка"));
         assert!(!s.log[0].contains("192.0.") && !s.log[0].contains("76561198"));
+        for (us, label, warning) in [(3400, "3.4", false), (245000, "245.0", true)] {
+            fs::write(
+                &path,
+                format!("2000\t192.0.2.1\t192.0.2.2\t951\t100\t3\t185\t{us}\n"),
+            )?;
+            s.parse(
+                &profile.0,
+                "2000\t-1\t-1\n76561198000000001\t10\tguest\tdirect\t2000\t1000\t-1\t-1\t-1\n",
+                2100,
+            )
+            .unwrap();
+            let row = &s.rows.last().unwrap().1;
+            assert!(row.contains(&format!("RTT TCP {label} мс")));
+            assert_eq!(row.contains("Повышенная задержка"), warning);
+        }
         Ok(())
     }
     #[test]

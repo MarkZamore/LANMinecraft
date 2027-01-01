@@ -198,7 +198,7 @@ impl Session {
                 // Both split halves are still alive. Never save this handle
                 // across a reconnect or move it to another thread.
                 stats.observe(ack, self.pending.len(), local.ip(), peer.ip(), || {
-                    tcp_retransmitted(socket)
+                    tcp_info(socket).map(|info| (info.BytesRetrans, info.RttUs))
                 });
             }
             if n == FIN {
@@ -216,7 +216,7 @@ impl Session {
 
 /// Windows reports a cumulative 32-bit byte count for this TCP connection.
 /// A replacement socket starts its own count. Unsupported stacks return None.
-fn tcp_retransmitted(socket: RawSocket) -> Option<u32> {
+pub(crate) fn tcp_info(socket: RawSocket) -> Option<TCP_INFO_v0> {
     let version = 0u32;
     let mut info = TCP_INFO_v0::default();
     let mut returned = 0;
@@ -235,7 +235,7 @@ fn tcp_retransmitted(socket: RawSocket) -> Option<u32> {
             None,
         )
     };
-    (result == 0 && returned as usize == size_of::<TCP_INFO_v0>()).then_some(info.BytesRetrans)
+    (result == 0 && returned as usize == size_of::<TCP_INFO_v0>()).then_some(info)
 }
 
 /// Sampling rides existing frame acknowledgements and idle heartbeats. No
@@ -329,7 +329,7 @@ impl Telemetry {
         pending: usize,
         local: IpAddr,
         peer: IpAddr,
-        retransmitted: impl FnOnce() -> Option<u32>,
+        transport: impl FnOnce() -> Option<(u32, u32)>,
     ) {
         let now = Instant::now();
         if let Some((offset, start)) = self.sample
@@ -371,9 +371,14 @@ impl Telemetry {
                 .latency
                 .filter(|(_, at)| now - *at <= Duration::from_secs(3))
                 .map_or(-1, |(ms, _)| ms as i64);
-            let bytes = retransmitted().map_or(-1, i64::from);
+            let info = transport();
+            let bytes = info.map_or(-1, |(bytes, _)| i64::from(bytes));
+            let rtt = info
+                .map(|(_, us)| us)
+                .filter(|&us| us > 0 && us != u32::MAX)
+                .map_or(-1, i64::from);
             let row = format!(
-                "{epoch}\t{local}\t{peer}\t{latency}\t{pending}\t{}\t{bytes}\n",
+                "{epoch}\t{local}\t{peer}\t{latency}\t{pending}\t{}\t{bytes}\t{rtt}\n",
                 self.reconnects
             );
             if file
@@ -420,15 +425,15 @@ mod tests {
         assert!(!stats.requested(now + 30_000));
         let ip = IpAddr::from([127, 0, 0, 1]);
         stats.observe(0, 32, ip, ip, || None);
-        assert!(std::fs::read_to_string(&output)?.ends_with("\t-1\t32\t2\t-1\n"));
+        assert!(std::fs::read_to_string(&output)?.ends_with("\t-1\t32\t2\t-1\t-1\n"));
         stats.sent(32);
         stats.next = Instant::now();
-        stats.observe(32, 0, ip, ip, || Some(1234));
+        stats.observe(32, 0, ip, ip, || Some((1234, 3400)));
         let data = std::fs::read_to_string(&output)?;
         let fields: Vec<_> = data.trim_end().split('\t').collect();
-        assert_eq!(fields.len(), 7);
+        assert_eq!(fields.len(), 8);
         assert!(fields[3].parse::<u64>().is_ok());
-        assert_eq!(&fields[4..], &["0", "2", "1234"]);
+        assert_eq!(&fields[4..], &["0", "2", "1234", "3400"]);
         drop(input);
         stats.next = Instant::now();
         stats.observe(32, 0, ip, ip, || panic!("TCP sampled without demand"));
