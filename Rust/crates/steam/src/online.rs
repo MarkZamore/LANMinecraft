@@ -33,6 +33,7 @@ struct Local {
     skin: Option<SkinInfo>,
     updated: bool,
     names: IdentityRegistry,
+    names_pending: bool,
 }
 fn skin_source(path: Option<&Path>) -> Option<(u64, SystemTime)> {
     let file = path?.metadata().ok()?;
@@ -42,6 +43,11 @@ fn skin_source(path: Option<&Path>) -> Option<(u64, SystemTime)> {
     Some((file.len(), file.modified().ok()?))
 }
 impl Local {
+    fn write_names(&mut self, personal: &Path) -> io::Result<()> {
+        let result = self.names.write(personal);
+        self.names_pending = result.is_err();
+        result
+    }
     fn accepts(&self, p: &Presence) -> bool {
         self.account.is_some_and(|id| {
             p.minecraft_uuid.is_empty() || p.minecraft_uuid == crate::minecraft_uuid(id)
@@ -83,6 +89,7 @@ impl Shared {
         let mut local = self.local();
         local.account = Some(account.id);
         local.names = IdentityRegistry::default();
+        local.names_pending = false;
         // The UI must bind this particular Steam account before its nickname,
         // build and world can be published. Never reuse another login's keys.
         local.presence = None;
@@ -151,7 +158,7 @@ impl Online {
         }
         if let Some(id) = local.account {
             local.names.remember(id, &presence.player_name);
-            let _ = local.names.write(&self.shared.personal);
+            let _ = local.write_names(&self.shared.personal);
         }
         local.presence = Some(presence);
         local.updated = true;
@@ -422,9 +429,15 @@ fn serve(
             publish = now + Duration::from_secs(2);
         }
         if now >= refresh {
+            if let Err(e) = shared.service.retry_registry() {
+                let _ = tx.send(OnlineEvent::Warning(format!(
+                    "Реестр скинов недоступен. {e}"
+                )));
+            }
             let peers = directory.refresh(client);
             *shared.refreshed.lock().unwrap_or_else(|e| e.into_inner()) = Some(SystemTime::now());
-            if previous.as_ref() != Some(&peers) {
+            let changed = previous.as_ref() != Some(&peers);
+            if changed || shared.local().names_pending {
                 let mut state = shared.local();
                 for peer in &peers {
                     if !peer.outside
@@ -437,12 +450,13 @@ fn serve(
                         state.names.remember(peer.id, &peer.presence.player_name);
                     }
                 }
-                if let Err(e) = state.names.write(&shared.personal) {
+                if let Err(e) = state.write_names(&shared.personal) {
                     let _ = tx.send(OnlineEvent::Warning(format!(
                         "Профили игроков недоступны. {e}"
                     )));
                 }
-                drop(state);
+            }
+            if changed {
                 previous = Some(peers.clone());
                 tx.send(OnlineEvent::Peers(peers.clone()))
                     .map_err(|_| "Окно закрыто")?;
@@ -466,7 +480,10 @@ fn serve(
                     }
                     if peer.outside
                         || peer.presence.protocol_version == 0
-                        || peer.presence.minecraft_uuid.is_empty()
+                        || !peer
+                            .presence
+                            .minecraft_uuid
+                            .eq_ignore_ascii_case(&crate::minecraft_uuid(peer.id))
                     {
                         continue;
                     }
@@ -530,6 +547,33 @@ mod tests {
             SteamId::new(76561198000000000 + n).unwrap(),
             format!("User{n}"),
         )
+    }
+
+    #[test]
+    fn profile_write_retries_after_a_windows_reader_releases_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut root = Fixture::new();
+        let (service, _tx) = fake(&mut root);
+        let user = account(1);
+        service.shared.bind(&user);
+        let file = root.0.join("identity-profiles.properties");
+        fs::write(&file, "before").unwrap();
+        let reader = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&file)
+            .unwrap();
+        service.publish(Presence {
+            player_name: "Player".into(),
+            minecraft_uuid: user.uuid.clone(),
+            ..Default::default()
+        });
+        let mut state = service.shared.local();
+        assert!(state.names_pending);
+        drop(reader);
+        state.write_names(&root.0).unwrap();
+        assert!(!state.names_pending);
+        assert!(fs::read_to_string(file).unwrap().contains(&user.uuid));
     }
 
     #[test]

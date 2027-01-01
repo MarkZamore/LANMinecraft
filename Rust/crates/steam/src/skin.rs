@@ -103,6 +103,7 @@ fn digest_ok(hash: &str) -> bool {
 
 #[derive(Default)]
 struct Assets {
+    registry_pending: bool,
     local: Option<String>,
     ready: BTreeMap<String, Asset>,
     pending: BTreeMap<String, SkinInfo>,
@@ -198,14 +199,26 @@ impl SkinService {
     pub fn port(&self) -> u16 {
         self.addr.port()
     }
-    fn write(&self, state: &Assets) -> io::Result<()> {
+    pub(crate) fn retry_registry(&self) -> io::Result<()> {
+        let mut state = self.shared.lock();
+        if state.registry_pending {
+            self.write(&mut state)?;
+        }
+        Ok(())
+    }
+    fn write(&self, state: &mut Assets) -> io::Result<()> {
+        // A Windows reader may temporarily deny replacement. Retry the latest
+        // snapshot, even if the bytes are cached and no Steam key changes.
+        state.registry_pending = true;
         let (modern, legacy) = if self.thread.is_some() {
             state.files(self.port())
         } else {
             Default::default()
         };
         replace_registry(&self.personal, "skin-profiles.properties", &modern)?;
-        replace_registry(&self.personal, "legacy-skin-profiles.properties", &legacy)
+        replace_registry(&self.personal, "legacy-skin-profiles.properties", &legacy)?;
+        state.registry_pending = false;
+        Ok(())
     }
     pub fn select(&self, account: SteamId, path: Option<&Path>) -> io::Result<Option<SkinInfo>> {
         let asset = path.map(read_skin).transpose()?;
@@ -223,12 +236,22 @@ impl SkinService {
         if let Some(asset) = asset {
             state.ready.insert(key, asset);
         }
-        self.write(&state)?;
+        // The PNG is usable by peers even if the JVM has the registry open.
+        // The online worker retries a failed handoff independently.
+        let _ = self.write(&mut state);
         self.shared.changed.notify_all();
         Ok(result)
     }
     /// Run on a worker. A late reply must never replace a newer selection.
     pub fn observe(&self, network: &PeerNetwork, peer: &Peer) -> io::Result<()> {
+        self.observe_with(peer, |key, info| fetch(network, peer.id, key, info))
+    }
+
+    fn observe_with(
+        &self,
+        peer: &Peer,
+        download: impl FnOnce(&str, &SkinInfo) -> io::Result<Asset>,
+    ) -> io::Result<()> {
         let key = minecraft_uuid(peer.id);
         let p = &peer.presence;
         if id(&p.minecraft_uuid).as_ref() != Some(&key) {
@@ -253,7 +276,7 @@ impl SkinService {
                 let changed =
                     state.pending.remove(&key).is_some() | state.ready.remove(&key).is_some();
                 if changed {
-                    self.write(&state)?;
+                    self.write(&mut state)?;
                 }
                 return Ok(());
             }
@@ -265,16 +288,17 @@ impl SkinService {
             }
             state.ready.remove(&key);
             state.pending.insert(key.clone(), info.clone());
-            self.write(&state)?;
+            // Do not hold back a transfer when only the local file is busy.
+            let _ = self.write(&mut state);
             state.fetching.insert(pending.clone());
         }
-        let fetched = fetch(network, peer.id, &key, &info);
+        let fetched = download(&key, &info);
         let mut state = self.shared.lock();
         state.fetching.remove(&pending);
         self.shared.changed.notify_all();
         if state.pending.get(&key) == Some(&info) && state.local.as_ref() != Some(&key) {
             state.ready.insert(key, fetched?);
-            self.write(&state)?;
+            self.write(&mut state)?;
         }
         Ok(())
     }
@@ -464,6 +488,58 @@ mod tests {
             .unwrap();
         data
     }
+    #[test]
+    fn locked_registry_recovers_both_formats_without_another_transfer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut root = crate::tests::Fixture::new();
+        let modern = root.0.join("skin-profiles.properties");
+        let legacy = root.0.join("legacy-skin-profiles.properties");
+        root.1.extend([
+            "skin-profiles.properties".into(),
+            "legacy-skin-profiles.properties".into(),
+        ]);
+        let service = SkinService::start(&root.0).unwrap();
+        let guest = SteamId::new(76561198000000002).unwrap();
+        root.1.push("guest.png".into());
+        let path = root.0.join("guest.png");
+        std::fs::write(&path, png(64, 64, false)).unwrap();
+        service.select(guest, Some(&path)).unwrap();
+        let id = SteamId::new(76561198000000001).unwrap();
+        let key = minecraft_uuid(id);
+        let a = parse(png(64, 64, true)).unwrap();
+        let host = Peer {
+            id,
+            persona: "Host".into(),
+            outside: false,
+            presence: crate::Presence {
+                minecraft_uuid: key.clone(),
+                skin_sha256: a.info.sha256.clone(),
+                skin_model: a.info.model.clone(),
+                ..Default::default()
+            },
+        };
+        let reader = File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&modern)
+            .unwrap();
+        assert!(service.observe_with(&host, |_, _| Ok(a.clone())).is_err());
+        assert!(service.shared.lock().registry_pending);
+        assert_eq!(std::fs::read_to_string(&modern).unwrap().lines().count(), 1);
+        drop(reader);
+        service
+            .observe_with(&host, |_, _| panic!("second download"))
+            .unwrap();
+        service.retry_registry().unwrap();
+        assert!(!service.shared.lock().registry_pending);
+        for path in [modern, legacy] {
+            let lines = std::fs::read_to_string(path).unwrap();
+            assert_eq!(lines.lines().count(), 2);
+            assert!(lines.contains(&minecraft_uuid(guest)));
+            assert!(lines.contains(&format!("/skin/{key}/{}", a.info.sha256)));
+        }
+    }
+
     #[test]
     fn dimensions_and_transparent_guards() {
         assert_eq!(parse(png(64, 32, false)).unwrap().info.model, "classic");

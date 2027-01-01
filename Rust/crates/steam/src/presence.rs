@@ -240,10 +240,31 @@ pub struct PeerDirectory {
     requests: HashMap<SteamId, (Instant, Instant)>,
     last: HashMap<SteamId, (String, u32)>,
     greeted: HashMap<SteamId, Instant>,
+    direct_skins: HashMap<SteamId, (Instant, crate::SkinInfo)>,
 }
 impl PeerDirectory {
     pub fn introduce(&mut self, peer: Peer) {
-        self.peers.insert(peer.id, (peer, Instant::now()));
+        let now = Instant::now();
+        let p = &peer.presence;
+        if p.minecraft_uuid
+            .eq_ignore_ascii_case(&crate::minecraft_uuid(peer.id))
+        {
+            if p.skin_sha256.is_empty() {
+                self.direct_skins.remove(&peer.id);
+            } else {
+                self.direct_skins.insert(
+                    peer.id,
+                    (
+                        now,
+                        crate::SkinInfo {
+                            sha256: p.skin_sha256.clone(),
+                            model: p.skin_model.clone(),
+                        },
+                    ),
+                );
+            }
+        }
+        self.peers.insert(peer.id, (peer, now));
     }
 
     fn observe(
@@ -262,6 +283,9 @@ impl PeerDirectory {
         }
         let leaving = value.as_ref().is_some_and(|p| p.state == "offline");
         let previous = self.peers.get(&id);
+        if leaving {
+            self.direct_skins.remove(&id);
+        }
         let outside = if leaving {
             if !shared {
                 self.peers.remove(&id);
@@ -284,7 +308,20 @@ impl PeerDirectory {
                 diagnostic_version: 0,
                 ..Presence::default()
             }
-        } else if let Some(v) = value {
+        } else if let Some(mut v) = value {
+            // Steam can deliver the host's state before its optional skin key.
+            // Keep only the matching friend's direct Hello until the next
+            // greeting interval, or until Steam supplies a complete value.
+            if !v.skin_sha256.is_empty() {
+                self.direct_skins.remove(&id);
+            } else if let Some((at, skin)) = self.direct_skins.get(&id)
+                && now.saturating_duration_since(*at) < Duration::from_secs(130)
+                && v.minecraft_uuid
+                    .eq_ignore_ascii_case(&crate::minecraft_uuid(id))
+            {
+                v.skin_sha256.clone_from(&skin.sha256);
+                v.skin_model.clone_from(&skin.model);
+            }
             v
         } else {
             return;
@@ -357,6 +394,8 @@ impl PeerDirectory {
         self.peers.retain(|_, (_, seen)| {
             now.saturating_duration_since(*seen) <= Duration::from_secs(180)
         });
+        self.direct_skins
+            .retain(|id, _| self.peers.contains_key(id));
         self.greeted.retain(|id, _| self.peers.contains_key(id));
         let mut peers = self
             .peers
@@ -506,6 +545,51 @@ mod tests {
         assert_eq!(p.status_for("Сборка"), "Сборка на 558");
         assert_eq!(p.status_for(""), "В другой игре на 558");
     }
+    #[test]
+    fn partial_host_presence_does_not_erase_direct_skin_or_pin_it_forever() {
+        let id = SteamId::new(76561198000000001).unwrap();
+        let mut d = PeerDirectory::default();
+        let mut peer = Peer {
+            id,
+            persona: "Host".into(),
+            outside: false,
+            presence: Presence {
+                minecraft_uuid: crate::minecraft_uuid(id),
+                skin_sha256: "A".repeat(64),
+                skin_model: "slim".into(),
+                ..Default::default()
+            },
+        };
+        d.introduce(peer.clone());
+        let t = Instant::now();
+        let partial = Presence {
+            minecraft_uuid: crate::minecraft_uuid(id),
+            state: "hosting".into(),
+            ..Default::default()
+        };
+        d.observe(t, id, "Host".into(), true, t, Some(partial.clone()));
+        assert_eq!(
+            d.peers[&id].0.presence.skin_sha256,
+            peer.presence.skin_sha256
+        );
+        assert_eq!(d.peers[&id].0.presence.skin_model, "slim");
+        assert_eq!(d.peers[&id].0.presence.state, "hosting");
+        d.observe(
+            t + Duration::from_secs(131),
+            id,
+            "Host".into(),
+            true,
+            t,
+            Some(partial.clone()),
+        );
+        assert!(d.peers[&id].0.presence.skin_sha256.is_empty());
+        d.introduce(peer.clone());
+        peer.presence.skin_sha256.clear();
+        d.introduce(peer);
+        d.observe(Instant::now(), id, "Host".into(), true, t, Some(partial));
+        assert!(d.peers[&id].0.presence.skin_sha256.is_empty());
+    }
+
     #[test]
     fn shared_app_is_not_mistaken_for_a_launcher() {
         let id = SteamId::new(76561198000000001).unwrap();
