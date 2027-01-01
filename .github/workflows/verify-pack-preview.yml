@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: MarkZamore/LANMinecraft
-          ref: fcad9c46e9b7c029f42bdd41e8b447ba7c1154f3
+          ref: 2e02881e48247ced494d12eb24906e26a0530041
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
