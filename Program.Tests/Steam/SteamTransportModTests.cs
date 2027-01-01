@@ -12,6 +12,11 @@ namespace Minecraft.Tests;
 /// </summary>
 public sealed class SteamTransportModTests
 {
+    // Components 5 and 6 keep the six modern branches on 0.3.4. The legacy
+    // Fabric port remains on that release after the six branches move together.
+    internal static string ModernVersion =>
+        SteamTransportCatalog.Builds.Any(build => build.Version == "0.3.8") ? "0.3.8" : "0.3.4";
+
     /// <summary>
     /// The current delivery profile separates exact author provenance from the
     /// reviewed native UI derivatives; both coordinates remain explicit.
@@ -32,7 +37,10 @@ public sealed class SteamTransportModTests
             Assert.Equal(new[] { 26, 4, 1 }, build.MinimumMinecraftVersion);
             Assert.Equal(new[] { 26, 4, 2 }, build.ExclusiveMaximumMinecraftVersion);
         }
-        Assert.Equal(7, SteamTransportCatalog.Builds.Count(build => build.Version == "0.3.4"));
+        Assert.Equal(ModernVersion == "0.3.8" ? 1 : 7, SteamTransportCatalog.Builds.Count(build => build.Version == "0.3.4"));
+        Assert.Equal(ModernVersion == "0.3.8" ? 6 : 0, SteamTransportCatalog.Builds.Count(build => build.Version == "0.3.8"));
+        Assert.Single(SteamTransportCatalog.Builds, build => build.Version == "0.3.4" &&
+            build.Loaders.Contains(PackLoaderKind.LegacyFabric));
         Assert.Equal(13, SteamTransportCatalog.Builds.Count(build => build.Version == "0.3.2"));
         Assert.All(SteamTransportCatalog.Builds, build =>
         {
@@ -52,7 +60,21 @@ public sealed class SteamTransportModTests
                     build.UpstreamDownloadUri.AbsoluteUri);
         });
 
-        (string File, long Size, string Sha, int[] Minimum, int[] Maximum)[] latest =
+        (string File, long Size, string Sha, int[] Minimum, int[] Maximum)[] latest = ModernVersion == "0.3.8" ?
+        [
+            ("e4steam-forge-mc1.17.1-1.18.1-v0.3.8-lanmc-native-ui.2.jar", 16334832,
+                "80c97720a2ef7914f73493d3cc96b35a5f69853ebfaceed9c80c988c4671548c", [1, 17, 1], [1, 18, 2]),
+            ("e4steam-forge-mc1.18.2-1.20.2-v0.3.8-lanmc-native-ui.2.jar", 16332684,
+                "f1bb1a5a60e89b4c1574c1d0d2f4eff95ef498c64794e60a4ec592c2cf3237e6", [1, 18, 2], [1, 20, 3]),
+            ("e4steam-neoforge-mc1.20.2-26.3-v0.3.8-lanmc-native-ui.2.jar", 16330867,
+                "4a27d501c79a3dabebfc360d0dec813b240ca1caacbbd66875491b9735bdeb94", [1, 20, 2], [26, 4]),
+            ("e4steam-fabric-quilt-mc1.17-1.18.2-v0.3.8-lanmc-native-ui.2.jar", 16329572,
+                "ddcfa32872616829cb462e482df95883a16a7d8a6652bc08939a29ef7fc3b5b9", [1, 17], [1, 19]),
+            ("e4steam-fabric-quilt-mc1.19-1.21.11-v0.3.8-lanmc-native-ui.2.jar", 16327147,
+                "3cb9de0cbea4a06b608fa5b068e6e22d8748ba182323ad6dcbdd6edab99f0e1a", [1, 19], [26, 1]),
+            ("e4steam-fabric-quilt-mc26.1-26.3-v0.3.8-lanmc-native-ui.2.jar", 16328124,
+                "8c0d04d0dee14de57a5375455a3f4fe21c98a7d5386f93fc64078d663fdc79f9", [26, 1], [26, 4])
+        ] :
         [
             ("e4steam-forge-mc1.17.1-1.18.1-v0.3.4-lanmc-native-ui.2.jar", 3805024,
                 "1344aa71d9fe824dd9b01210f58f28569631f4c5747d6f040d82f65c7010a8d7", [1, 17, 1], [1, 18, 2]),
@@ -68,16 +90,23 @@ public sealed class SteamTransportModTests
         foreach (var expected in latest)
         {
             var build = Assert.Single(SteamTransportCatalog.Builds, build => build.FileName == expected.File);
-            Assert.Equal("0.3.4", build.Version);
+            Assert.Equal(ModernVersion, build.Version);
             Assert.Equal(expected.Size, build.SizeBytes);
             Assert.Equal(expected.Sha, build.Sha256);
             Assert.Equal(expected.Minimum, build.MinimumMinecraftVersion);
             Assert.Equal(expected.Maximum, build.ExclusiveMaximumMinecraftVersion);
         }
 
-        Assert.All(SteamTransportCatalog.Builds.Where(build => build.Version == "0.3.4" && build.UpstreamSourceCommit is null), build =>
+        Assert.All(SteamTransportCatalog.Builds.Where(build => build.Version == ModernVersion && build.UpstreamSourceCommit is null), build =>
         {
-            if (build.FileName == "e4steam-forge-mc1.18.2-1.20.2-v0.3.4-lanmc-native-ui.2.jar")
+            if (build.Version == "0.3.8")
+            {
+                Assert.Equal("native-lan-ui-038", build.DeliveryTag);
+                Assert.Equal(build.FileName.Replace("-lanmc-native-ui.2.jar", ".jar", StringComparison.Ordinal), build.AuthorFileName);
+                var previous = build.FileName.Replace("-v0.3.8-", "-v0.3.4-", StringComparison.Ordinal);
+                Assert.Contains(SteamTransportCatalog.SupersededBuilds, old => old.FileName == previous);
+            }
+            else if (build.FileName == "e4steam-forge-mc1.18.2-1.20.2-v0.3.4-lanmc-native-ui.2.jar")
             {
                 Assert.Equal(new[] { 1, 18, 2 }, build.MinimumMinecraftVersion);
                 Assert.Equal(new[] { 1, 20, 3 }, build.ExclusiveMaximumMinecraftVersion);
@@ -206,11 +235,12 @@ public sealed class SteamTransportModTests
             "client.jar",
             "hash");
 
+        expectedFile = expectedFile?.Replace("-v0.3.4-", $"-v{ModernVersion}-", StringComparison.Ordinal);
         var selected = SteamTransportCatalog.Find(descriptor);
         Assert.Equal(expectedFile, selected?.FileName);
         if (expectedFile is not null)
-            Assert.Equal(expectedFile.Contains("-v0.3.4-", StringComparison.Ordinal)
-                ? "0.3.4" : "0.3.2", selected!.Version);
+            Assert.Equal(expectedFile.Contains("-v0.3.2.", StringComparison.Ordinal)
+                ? "0.3.2" : ModernVersion, selected!.Version);
         Assert.Equal(expectedFile is not null, SteamPlayPolicy.IsSupported(descriptor));
     }
 

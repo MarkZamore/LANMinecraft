@@ -50,7 +50,7 @@ public sealed class IdentityAdapterSteamDiscoveryTests : IDisposable
         Assert.Equal("(Lnet/minecraft/client/multiplayer/ServerData;)V,(Lffd;)V", properties["steamDiscoveryJoinDescriptors"]);
         Assert.Equal("net.minecraft.client.server.LanServer,fyq", properties["steamDiscoveryLanServerClasses"]);
         Assert.Equal("1.20.1", properties["steamDiscoveryMinecraftVersion"]);
-        Assert.Equal("0.3.4", properties["steamDiscoveryTransportVersion"]);
+        Assert.Equal(SteamTransportModTests.ModernVersion, properties["steamDiscoveryTransportVersion"]);
         Assert.Equal("addServer,c", properties["steamDiscoveryLanAddMethods"]);
         Assert.Equal("getName,n", properties["steamDiscoveryUserNameMethods"]);
         Assert.Equal("getLevelName,n", properties["steamDiscoveryLevelNameMethods"]);
@@ -73,13 +73,29 @@ public sealed class IdentityAdapterSteamDiscoveryTests : IDisposable
     }
 
     [Theory]
-    [InlineData(PackLoaderKind.Forge, "1.20.1", "0.3.4")]
-    [InlineData(PackLoaderKind.NeoForge, "1.21.1", "0.3.4")]
-    public void DiscoveryVersion_FollowsTheReviewedPlatformTransport(PackLoaderKind loader, string minecraft, string version)
+    [InlineData(PackLoaderKind.Forge, "1.20.1")]
+    [InlineData(PackLoaderKind.NeoForge, "1.21.1")]
+    public void DiscoveryVersion_FollowsTheReviewedPlatformTransport(PackLoaderKind loader, string minecraft)
     {
         var properties = Build(Mappings, out var target, loader, minecraft);
         Assert.NotNull(target);
-        Assert.Equal(version, properties["steamDiscoveryTransportVersion"]);
+        Assert.Equal(SteamTransportModTests.ModernVersion, properties["steamDiscoveryTransportVersion"]);
+    }
+
+    [Theory]
+    [InlineData("0.3.4", PackLoaderKind.Forge, "1.20.1", true)]
+    [InlineData("0.3.8", PackLoaderKind.NeoForge, "1.21.1", true)]
+    [InlineData("0.3.10", PackLoaderKind.Fabric, "26.4.1", true)]
+    [InlineData("0.3.10", PackLoaderKind.Fabric, "26.4", false)]
+    [InlineData("0.3.10", PackLoaderKind.NeoForge, "26.4.1", false)]
+    [InlineData("0.3.11", PackLoaderKind.Fabric, "26.4.1", false)]
+    public void OnlyReviewedTransportsEnableDiscovery(string version, PackLoaderKind loader, string minecraft, bool enabled)
+    {
+        var properties = Build(Mappings, out var target, loader, minecraft, version);
+        Assert.Equal(enabled, target is not null);
+        Assert.Equal(enabled ? "true" : "false", properties["steamDiscoveryEnabled"]);
+        if (enabled) Assert.Equal(version, properties["steamDiscoveryTransportVersion"]);
+        else Assert.DoesNotContain("steamDiscoveryTransportVersion", properties.Keys);
     }
 
     [Fact]
@@ -102,7 +118,7 @@ public sealed class IdentityAdapterSteamDiscoveryTests : IDisposable
     }
 
     private Dictionary<string, string> Build(string mappings, out object? target,
-        PackLoaderKind loader = PackLoaderKind.Forge, string minecraft = "1.20.1")
+        PackLoaderKind loader = PackLoaderKind.Forge, string minecraft = "1.20.1", string? transportVersion = null)
     {
         Directory.CreateDirectory(_root);
         var path = Path.Combine(_root, "mappings.txt");
@@ -111,8 +127,13 @@ public sealed class IdentityAdapterSteamDiscoveryTests : IDisposable
         var names = type.GetMethod("Read", Hidden)!.Invoke(null, [path, null]);
         var properties = new Dictionary<string, string>(StringComparer.Ordinal);
         var descriptor = new PackRuntimeDescriptor(1, minecraft, new PackLoaderDescriptor(loader, "fixture"), "client.jar", "fixture");
+        var paths = new AppPaths(_root);
+        var service = transportVersion is null
+            ? new IdentityAdapterMappingService(paths)
+            : new IdentityAdapterMappingService(paths, _ => new SteamTransportBuild(transportVersion,
+                "e4steam-fixture.jar", 1, new string('a', 64), 1, [loader], [1], [27]));
         target = typeof(IdentityAdapterMappingService).GetMethod("AddSteamDiscoveryProperties", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .Invoke(new IdentityAdapterMappingService(new AppPaths(_root)), [names, properties, descriptor]);
+            .Invoke(service, [names, properties, descriptor]);
         return properties;
     }
 

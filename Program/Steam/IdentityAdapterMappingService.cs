@@ -525,7 +525,7 @@ internal sealed class IdentityAdapterMappingService
     {
         if (!runtime.Descriptor.PreserveWorldSettingsOnShare) return null;
         var transport = _transportSelection(runtime.Descriptor);
-        if (transport is not { Version: "0.3.4", NativeLanUiSuppressed: true }) return null;
+        if (transport is not { Version: "0.3.4" or "0.3.8", NativeLanUiSuppressed: true }) return null;
         _paths.EnsureUnderRoot(Path.GetFullPath(gameDirectory));
         if (!IsPinnedTransportJar(Path.Combine(gameDirectory, "mods", transport.FileName), transport)) return null;
 
@@ -586,9 +586,10 @@ internal sealed class IdentityAdapterMappingService
         properties["steamDiscoveryEnabled"] = "false";
         properties["steamDiscoveryScreenClasses"] = multiplayer;
         var transport = _transportSelection(descriptor);
-        // Private worker, fields, join signature and metadata were reviewed
-        // against the actual author JARs for these two releases only.
-        if (transport is null || transport.Version is not ("0.3.2" or "0.3.4")) return null;
+        // Keep this reference aligned with the Rust named and remapped profiles.
+        if (transport is null || (transport.Version is not ("0.3.2" or "0.3.4" or "0.3.8") &&
+            (transport.Version, descriptor.Loader.Type, descriptor.MinecraftVersion) !=
+                ("0.3.10", PackLoaderKind.Fabric, "26.4.1"))) return null;
         var screen = mappings?.FindClass(multiplayer);
         var data = mappings?.FindClass("net/minecraft/client/multiplayer/ServerData");
         var lan = mappings?.FindClass("net/minecraft/client/server/LanServer");

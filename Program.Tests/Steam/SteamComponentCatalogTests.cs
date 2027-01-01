@@ -31,10 +31,14 @@ public sealed class SteamComponentCatalogTests : IDisposable
     {
         var catalog = SteamComponentCatalog.Parse(RuntimeComponentContext.Current.SteamCatalogJson);
         Assert.NotEmpty(catalog.Profile);
-        Assert.Equal(22, catalog.Builds.Count);
+        int fabric264 = catalog.Builds.Count(build => build.Version == "0.3.10");
+        Assert.InRange(fabric264, 0, 1);
+        Assert.Equal(22 + fabric264, catalog.Builds.Count);
         Assert.Equal(2, catalog.Builds.Count(build => build.PreservesWorldSettingsOnShare));
         Assert.Equal(13, catalog.Builds.Count(build => build.Version == "0.3.2"));
-        Assert.Equal(7, catalog.Builds.Count(build => build.Version == "0.3.4"));
+        Assert.Single(catalog.Builds, build => build.Version == "0.3.4" && build.Loaders.Contains(PackLoaderKind.LegacyFabric));
+        Assert.Equal(6, catalog.Builds.Count(build => build.Version == SteamTransportModTests.ModernVersion &&
+            !build.Loaders.Contains(PackLoaderKind.LegacyFabric)));
         Assert.All(catalog.Builds, build =>
         {
             Assert.True(build.NativeLanUiSuppressed);
@@ -51,7 +55,7 @@ public sealed class SteamComponentCatalogTests : IDisposable
             }
             else Assert.NotEmpty(build.AuthorFileName!);
         });
-        Assert.Equal(22, catalog.Builds.Select(build => build.CacheFileId).Distinct().Count());
+        Assert.Equal(catalog.Builds.Count, catalog.Builds.Select(build => build.CacheFileId).Distinct().Count());
         Assert.Contains(catalog.SupersededBuilds, old => old.FileName.Contains("native-ui.1", StringComparison.Ordinal));
 
     }
@@ -138,7 +142,7 @@ public sealed class SteamComponentCatalogTests : IDisposable
     public void UnpinnedOrEscapingArtifact_IsRejected(string mutation)
     {
         var root = Embedded();
-        var row = root["builds"]!.AsArray().First(value => value!["version"]!.GetValue<string>() == "0.3.4")!;
+        var row = root["builds"]!.AsArray().First(value => value!["version"]!.GetValue<string>() == SteamTransportModTests.ModernVersion)!;
         var url = row["downloadUrl"]!.GetValue<string>();
         switch (mutation)
         {
