@@ -13,6 +13,11 @@ const AUTHLIB: [&str; 5] = [
     "com/mojang/authlib/GameProfile",
 ];
 pub(super) type Properties = BTreeMap<String, String>;
+fn supports_named_discovery(game: &str, loader: &str, transport: &str) -> bool {
+    matches!(transport, "0.3.2" | "0.3.4")
+        || (game, loader, transport) == ("26.4.1", "fabric", "0.3.10")
+}
+
 fn authlib() -> Properties {
     let mut p:Properties=[
         ("identityHooksEnabled","false"), ("xaeroWaypointEnabled","false"), ("ftbTeleportEnabled","false"),
@@ -117,7 +122,7 @@ impl Candidate {
         let transport = c
             .transport_version
             .as_deref()
-            .filter(|s| matches!(*s, "0.3.2" | "0.3.4"));
+            .filter(|s| supports_named_discovery(&ctx.desc.game, &ctx.desc.loader, s));
         let lan = archive
             .index_for_name("net/minecraft/client/gui/screens/WorldOptionsScreen.class")
             .is_some();
@@ -137,6 +142,9 @@ impl Candidate {
                 continue;
             }
             p.insert(key.to_owned(), value.to_owned());
+        }
+        if lan && ctx.desc.game == "26.4.1" {
+            p.insert("pausePlayerReportingFields".into(), "OTHER_PLAYERS".into());
         }
         if let Some(v) = transport
             && lan
@@ -301,4 +309,21 @@ pub async fn resolve(
         .save(ctx, c, agent)
         .context("Запись проверенных имён классов")?;
     Ok(candidate.properties)
+}
+
+#[cfg(test)]
+mod named_tests {
+    use super::supports_named_discovery;
+
+    // RustMigration/STEAM.md: S01–S15. Only admit the verified named transport.
+    #[test]
+    fn discovery_preserves_old_versions_and_limits_new_fabric_transport() {
+        for version in ["0.3.2", "0.3.4"] {
+            assert!(supports_named_discovery("26.3", "neoforge", version));
+        }
+        assert!(supports_named_discovery("26.4.1", "fabric", "0.3.10"));
+        assert!(!supports_named_discovery("26.4", "fabric", "0.3.10"));
+        assert!(!supports_named_discovery("26.4.1", "neoforge", "0.3.10"));
+        assert!(!supports_named_discovery("26.4.1", "fabric", "0.3.11"));
+    }
 }
