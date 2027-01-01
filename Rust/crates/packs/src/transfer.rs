@@ -506,14 +506,14 @@ pub fn send(
         bytes: archive.metadata()?.len(),
         sha256: hash_file(&archive)?,
     };
-    let mut stream = network.connect(peer)?;
+    let mut stream = network.connect_file(peer)?;
     stream.set_read_timeout(Duration::from_secs(120));
     stream.set_write_timeout(Duration::from_secs(120));
     write_json(&mut stream, &head)?;
     expect(&mut stream, head.transfer_id, "Accepted")?;
     let digest = pump(
         File::open(archive)?,
-        &mut stream,
+        lm_steam::file::Body::new(&mut stream, true, head.bytes)?,
         head.bytes,
         cancel,
         progress,
@@ -540,7 +540,7 @@ pub fn accept_with_event(
 fn receive(
     library: &Library,
     catalog: &Catalog,
-    stream: &mut (impl Read + Write),
+    stream: &mut impl lm_steam::file::FileIo,
     first: &[u8],
     (confirm, installed): (impl FnOnce(&str, u64) -> bool, impl FnOnce(String)),
     cancel: &AtomicBool,
@@ -564,7 +564,13 @@ fn receive(
     let file = File::create_new(&archive)?;
     reply(stream, h.transfer_id, "Accepted")?;
     let received = (|| {
-        let digest = pump(&mut *stream, file, h.bytes, cancel, progress)?;
+        let digest = pump(
+            lm_steam::file::Body::new(stream, false, h.bytes)?,
+            file,
+            h.bytes,
+            cancel,
+            progress,
+        )?;
         ensure!(eq(&digest, &h.sha256), "Архив повреждён.");
         expect(stream, h.transfer_id, "Sent")?;
         import(
@@ -602,6 +608,7 @@ mod tests {
         replies: Vec<u8>,
         installed: &'a Cell<bool>,
     }
+    impl lm_steam::file::FileIo for FakePeer<'_> {}
     impl Read for FakePeer<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             self.input.read(buf)

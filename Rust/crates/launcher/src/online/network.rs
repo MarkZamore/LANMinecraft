@@ -57,9 +57,11 @@ fn probe_problem(error: &anyhow::Error) -> String {
  }.to_owned()
 }
 fn resolve(route: Option<Adapter>) -> Result<Adapter> {
+    let all = net_adapters::list()?;
     route
         .context("Сначала выберите сеть.")?
-        .resolve(&net_adapters::list()?)
+        .game_choice(&all)
+        .resolve(&all)
 }
 enum Outcome {
     Status(String),
@@ -162,6 +164,9 @@ impl Controller {
         let Ok(header) = serde_json::from_slice::<serde_json::Value>(&data.first) else {
             return Ok(());
         };
+        if header["operation"] == "file1" {
+            return self.accept_file(data);
+        }
         let route = self.adapter();
         let extended = header["probeVersion"] == 2;
         let (share, title, detail) = match header["operation"].as_str() {

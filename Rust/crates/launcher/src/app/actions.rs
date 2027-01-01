@@ -119,6 +119,15 @@ impl Controller {
             }
             Action::RefreshNetwork => self.refresh_routes(false),
             Action::CheckNetwork => self.refresh_routes(true),
+            Action::AutoFiles(enabled) => {
+                let before = self.settings.data.clone();
+                self.settings.data["autoFileRoute"] = enabled.into();
+                if let Err(error) = self.settings.save() {
+                    self.settings.data = before;
+                    return Err(error);
+                }
+                self.model.network.auto_files = enabled;
+            }
             Action::SelectNetwork { id, allow_steam } => self.choose_route(id, allow_steam)?,
             Action::InstallVpn(vpn) => {
                 if self.model.steam_deferred

@@ -34,6 +34,17 @@ pub struct Adapter {
 }
 
 impl Adapter {
+    pub fn game_choice(&self, current: &[Self]) -> Self {
+        if self.name.eq_ignore_ascii_case("Radmin VPN")
+            && let Some(adapter) = current
+                .iter()
+                .filter(|a| a.id.eq_ignore_ascii_case(&self.id))
+                .min_by_key(|a| a.ip)
+        {
+            return adapter.clone();
+        }
+        self.clone()
+    }
     pub fn key(&self) -> String {
         format!("{}|{}", self.id, self.ip)
     }
@@ -85,15 +96,24 @@ impl Adapter {
     }
 }
 
-fn usable(ip: IpAddr) -> bool {
+pub(crate) fn usable(ip: IpAddr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
     }
     match ip {
         // Some VPNs use addresses outside of RFC 1918.
         IpAddr::V4(v4) => (1..224).contains(&v4.octets()[0]) && !v4.is_link_local(),
-        IpAddr::V6(v6) => !v6.is_unicast_link_local() && v6.to_ipv4_mapped().is_none(),
+        IpAddr::V6(v6) => {
+            v6.segments()[..2] != [0x2001, 0]
+                && !v6.is_unicast_link_local()
+                && v6.to_ipv4_mapped().is_none()
+        }
     }
+}
+
+fn hidden(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("vethernet (wsl") || n.contains("teredo")
 }
 
 pub fn list() -> Result<Vec<Adapter>> {
@@ -154,6 +174,9 @@ unsafe fn collect(mut head: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Adapter> {
             }
             if name.is_empty() {
                 name = "Локальная сеть".into();
+            }
+            if hidden(&name) || hidden(&wide(nic.Description)) {
+                continue;
             }
             let mut next = nic.FirstUnicastAddress;
             while let Some(address) = next.as_ref() {
@@ -279,6 +302,10 @@ mod tests {
 
     #[test]
     fn vpn_ranges_are_unrestricted_but_nonroutable_entries_are_hidden() {
+        assert!(hidden("vEthernet (WSL (Hyper-V firewall))"));
+        assert!(hidden("Teredo Tunneling Pseudo-Interface"));
+        assert!(!hidden("vEthernet (Local)"));
+        assert!(!usable("2001:0:1::1".parse().unwrap()));
         for ip in ["25.1.2.3", "26.1.2.3", "100.64.0.3", "10.0.0.1", "fd00::1"] {
             assert!(usable(ip.parse().unwrap()), "{ip}");
         }

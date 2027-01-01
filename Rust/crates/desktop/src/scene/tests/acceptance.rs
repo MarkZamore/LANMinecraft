@@ -767,6 +767,9 @@ fn network_route_selects_stable_adapter_and_requires_explicit_install() {
         assert!(ui.hit.iter().any(|h| h.id == Key::Play));
         assert!(ui.hit.iter().any(|h| h.id == Key::Network(Open)));
         assert!(ui.model.network.allow_steam);
+        assert!(ui.model.network.auto_files);
+        press(&mut ui, Key::Network(AutoFiles));
+        assert!(matches!(rx.try_recv(), Ok(Action::AutoFiles(false))));
         assert_eq!(ui.route_name(), "Steam");
         press(&mut ui, Key::Combo(ROUTE));
         assert_eq!(ui.popup, Some(ROUTE));

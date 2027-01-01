@@ -124,8 +124,8 @@ fn check_route(adapter: &Adapter, peer: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-fn interface(peer: SocketAddr) -> Result<u32> {
-    let dest = match peer {
+fn address(peer: SocketAddr) -> SOCKADDR_INET {
+    match peer {
         SocketAddr::V4(addr) => {
             let mut ipv4 = SOCKADDR_IN {
                 sin_family: AF_INET,
@@ -145,7 +145,34 @@ fn interface(peer: SocketAddr) -> Result<u32> {
             ipv6.Anonymous.sin6_scope_id = addr.scope_id();
             SOCKADDR_INET { Ipv6: ipv6 }
         }
+    }
+}
+// File transfers must never try arbitrary destinations through the default route.
+pub(crate) fn file_interface(peer: SocketAddr) -> Result<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
+    let dest = address(peer);
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut source = SOCKADDR_INET::default();
+    // SAFETY: all input/output structures live for this synchronous call.
+    let status = unsafe {
+        GetBestRoute2(
+            ptr::null(),
+            0,
+            ptr::null(),
+            &dest,
+            0,
+            &mut route,
+            &mut source,
+        )
     };
+    ensure!(
+        status == NO_ERROR && route.InterfaceIndex != 0 && route.DestinationPrefix.PrefixLength > 0,
+        "Нет прямого маршрута"
+    );
+    Ok(route.InterfaceIndex)
+}
+fn interface(peer: SocketAddr) -> Result<u32> {
+    let dest = address(peer);
     let mut index = 0;
     // SAFETY: the address and its family match, and both pointers remain
     // valid for this synchronous read of the Windows routing table.

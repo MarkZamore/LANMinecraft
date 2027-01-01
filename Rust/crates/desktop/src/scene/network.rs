@@ -21,6 +21,7 @@ pub enum NetworkKey {
     Refresh,
     Check,
     ToggleSteam,
+    AutoFiles,
     Setup,
     Installer(Vpn),
     Confirm(Vpn),
@@ -119,7 +120,9 @@ impl Ui {
     pub(super) fn network_help(&self) -> &'static str {
         match self.network.page {
             Page::Closed => "",
-            Page::Settings => "При любом способе подключения для входа в игру нужен Steam.",
+            Page::Settings => {
+                "Для игры нужен Steam. При автовыборе вы с другом обмениваетесь адресами сетевых адаптеров через Steam только для передачи файла. Без автовыбора файлы идут через Steam."
+            }
             Page::Setup => {
                 "Дома используйте одну сеть Wi-Fi или Ethernet. Через интернет хозяин создаёт сеть в VPN, друзья нажимают «Присоединиться к сети» и вводят имя и пароль. В лаунчере обновите список и выберите сеть. В игре откройте мир для сети."
             }
@@ -250,6 +253,14 @@ impl Ui {
             Back => "Назад".into(),
             Refresh => "Обновить".into(),
             Check => "Проверить".into(),
+            AutoFiles => format!(
+                "Автовыбор сети для файлов, {}",
+                if self.model.network.auto_files {
+                    "включён"
+                } else {
+                    "выключен"
+                }
+            ),
             ToggleSteam => format!(
                 "Разрешить друзьям вход через Steam, {}",
                 if self.model.network.allow_steam {
@@ -440,6 +451,9 @@ impl Ui {
             (Page::Settings, Check) if !self.model.network.busy => {
                 self.network.reveal_page = true;
                 self.send(Action::CheckNetwork)
+            }
+            (Page::Settings, AutoFiles) => {
+                self.send(Action::AutoFiles(!self.model.network.auto_files))
             }
             (Page::Settings, ToggleSteam)
                 if self.route_enabled() && !self.model.network.selected.is_empty() =>

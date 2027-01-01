@@ -12,6 +12,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod files;
 mod network;
 fn ask(tx: &Queue, world: bool, detail: String, stream: &lm_steam::PeerStream) -> bool {
     confirm(tx, world, detail, stream, None)
@@ -221,7 +222,13 @@ impl Controller {
                 .any(|p| p.id == id && selectable(p, diagnostic)),
             "Игрок сейчас недоступен"
         );
-        Ok((id, self.network.clone().context("Steam ещё не подключён.")?))
+        Ok((
+            id,
+            files::outgoing(
+                self.network.clone().context("Steam ещё не подключён.")?,
+                self,
+            ),
+        ))
     }
     fn transfer_session(&self) -> Result<TransferSession> {
         let mut s = TransferSession::new(

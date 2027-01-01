@@ -242,7 +242,7 @@ pub fn send_with_progress(
 ) -> io::Result<()> {
     let (m, data) = bundle(report)?;
     let deadline = Instant::now() + DEADLINE;
-    let mut stream = network.connect(peer)?;
+    let mut stream = network.connect_file(peer)?;
     stream.set_read_timeout(DEADLINE);
     protocol::write_json(&mut stream, &m)?;
     protocol::read_json::<Ack>(&mut stream)?.check(&m.report_id, "Accepted")?;
@@ -253,13 +253,16 @@ pub fn send_with_progress(
             .checked_duration_since(Instant::now())
             .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
     };
+    stream.set_write_timeout(remaining()?);
+    let mut body = crate::file::Body::new(&mut stream, true, m.archive_bytes)?;
     for part in data.chunks(256 * 1024) {
-        stream.set_write_timeout(remaining()?);
-        stream.write_all(part)?;
+        remaining()?;
+        body.write_all(part)?;
         sent += part.len() as u64;
         progress(sent, m.archive_bytes);
     }
-    stream.flush()?;
+    body.flush()?;
+    drop(body);
     stream.set_read_timeout(remaining()?);
     protocol::read_json::<Ack>(&mut stream)?.check(&m.report_id, "Stored")
 }
@@ -366,7 +369,7 @@ fn extract(data: &[u8], dir: &Path) -> io::Result<()> {
 }
 
 pub fn receive(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl crate::file::FileIo,
     peer: SteamId,
     persona: &str,
     first: &[u8],
@@ -388,7 +391,7 @@ pub fn receive(
         }
         protocol::write_json(stream, &Ack::new(&m.report_id, "Accepted", ""))?;
         let mut data = vec![0; m.archive_bytes as usize];
-        stream.read_exact(&mut data)?;
+        crate::file::Body::new(stream, false, m.archive_bytes)?.read_exact(&mut data)?;
         if !format!("{:X}", Sha256::digest(&data)).eq_ignore_ascii_case(&m.archive_sha256) {
             return Err(invalid("Контрольная сумма отчёта не совпала."));
         }
@@ -509,6 +512,7 @@ mod tests {
         input: Cursor<Vec<u8>>,
         output: Vec<u8>,
     }
+    impl crate::file::FileIo for Wire {}
     impl Read for Wire {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.input.read(buf)

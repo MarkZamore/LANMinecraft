@@ -14,6 +14,7 @@ pub struct Network {
     pub routes: Vec<Choice>,
     pub selected: String,
     pub allow_steam: bool,
+    pub auto_files: bool,
     pub status: String,
     pub busy: bool,
     pub friends: Vec<Choice>,
@@ -31,6 +32,7 @@ impl Default for Network {
             routes: Vec::new(),
             selected: String::new(),
             allow_steam: true,
+            auto_files: true,
             status: String::new(),
             busy: false,
             friends: Vec::new(),
@@ -246,6 +248,7 @@ pub enum Action {
         credentials: NetworkCredentials,
     },
     DismissInvite(u64),
+    AutoFiles(bool),
     SelectNetwork {
         id: String,
         allow_steam: bool,

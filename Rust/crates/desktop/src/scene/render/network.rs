@@ -91,37 +91,39 @@ impl Ui {
                     rect(body.right() - 96., body.y, 96., 36.),
                     ready,
                 );
-                if self.model.network.selected.is_empty() {
-                    text(
-                        44.,
-                        36.,
-                        "Для игры через VPN подключитесь к одной сети с друзьями и выберите её в списке.",
-                        MUTED,
-                    );
-                } else {
-                    let r = row(44., 36.);
-                    let id = Key::Network(ToggleSteam);
-                    let enabled = self.route_enabled();
+                for (key, checked, label, tip) in [
+                    (
+                        ToggleSteam,
+                        self.model.network.allow_steam,
+                        "Вход через Steam",
+                        "Игроки с разными способами подключения смогут войти в один мир.",
+                    ),
+                    (
+                        AutoFiles,
+                        self.model.network.auto_files,
+                        "Автовыбор для файлов",
+                        "Для миров, сборок и логов. Если прямой канал недоступен, используется Steam.",
+                    ),
+                ] {
+                    if key == ToggleSteam && self.model.network.selected.is_empty() {
+                        continue;
+                    }
+                    let r = if self.model.network.selected.is_empty() {
+                        row(44., 36.)
+                    } else {
+                        half(44., key == AutoFiles)
+                    };
+                    let id = Key::Network(key);
+                    let enabled = key == AutoFiles || self.route_enabled();
                     let fg = if enabled { TEXT } else { DISABLED };
                     let mark = rect(r.x, r.y + 8., 20., 20.);
                     self.surface(c, &id, mark, enabled, false);
-                    if self.model.network.allow_steam {
+                    if checked {
                         c.line((r.x + 5., r.y + 18.), (r.x + 9., r.y + 22.), fg);
                         c.line((r.x + 9., r.y + 22.), (r.x + 16., r.y + 14.), fg);
                     }
-                    c.text(
-                        rect(r.x + 28., r.y, r.w - 28., r.h),
-                        "Разрешить друзьям вход в мой мир через Steam",
-                        Body,
-                        fg,
-                        Left,
-                    );
-                    self.hit(
-                        id,
-                        r,
-                        enabled,
-                        "Игроки с разными способами подключения смогут войти в один мир.",
-                    );
+                    c.text(rect(r.x + 28., r.y, r.w - 28., r.h), label, Body, fg, Left);
+                    self.hit(id, r, enabled, tip);
                 }
                 let third = (body.w - 16.) / 3.;
                 for (i, key) in [Check, Diagnostics, Setup].into_iter().enumerate() {

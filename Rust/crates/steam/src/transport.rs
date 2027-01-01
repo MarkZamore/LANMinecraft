@@ -92,11 +92,27 @@ impl Channel {
 
 #[derive(Clone)]
 pub struct PeerStream {
+    selector: Option<crate::file::Selector>,
     channel: Arc<Channel>,
     read_timeout: Duration,
     write_timeout: Duration,
 }
+impl crate::file::FileIo for PeerStream {
+    fn select(&mut self, send: bool, size: u64) -> io::Result<Option<Box<dyn crate::file::Lane>>> {
+        match self.selector.take() {
+            Some(f) => f(self, send, size),
+            None => Ok(None),
+        }
+    }
+    fn cancelled(&self) -> bool {
+        lock(&self.channel.buf).cancelled
+    }
+}
 impl PeerStream {
+    pub fn set_selector(&mut self, selector: crate::file::Selector) {
+        self.selector = Some(selector)
+    }
+
     pub fn is_closed(&self) -> bool {
         let b = lock(&self.channel.buf);
         b.cancelled || b.closed.is_some()
@@ -104,6 +120,7 @@ impl PeerStream {
     fn new(channel: Arc<Channel>) -> Self {
         Self {
             channel,
+            selector: None,
             read_timeout: IDLE,
             write_timeout: IDLE,
         }
@@ -186,10 +203,40 @@ type Dial = (SteamId, Instant, Reply);
 
 #[derive(Clone)]
 pub struct PeerNetwork {
+    selector: Option<crate::file::Selector>,
     dial: SyncSender<Dial>,
     incoming: Arc<Mutex<Receiver<Incoming>>>,
 }
 impl PeerNetwork {
+    pub fn with_files(mut self, selector: crate::file::Selector) -> Self {
+        self.selector = Some(selector);
+        self
+    }
+    pub fn connect_file(&self, peer: SteamId) -> io::Result<PeerStream> {
+        let Some(select) = &self.selector else {
+            return self.connect(peer);
+        };
+        {
+            let mut control = self.connect(peer)?;
+            control.set_read_timeout(Duration::from_secs(3));
+            control.set_write_timeout(Duration::from_secs(3));
+            let sent = protocol::write_json(
+                &mut control,
+                &serde_json::json!({"protocol":protocol::NETWORK,"operation":"file1"}),
+            );
+            let mut ack = [0];
+            if sent.is_ok() && control.read_exact(&mut ack).is_ok() && ack[0] == 1 {
+                control.set_read_timeout(IDLE);
+                control.set_write_timeout(IDLE);
+                control.set_selector(select.clone());
+                return Ok(control);
+            }
+        }
+        // Older launchers never received a file header. Retry the original
+        // protocol exactly once, before creating any remote transaction.
+        self.connect(peer)
+    }
+
     /// Call from a worker, never from the SDK callback thread.
     pub fn connect(&self, peer: SteamId) -> io::Result<PeerStream> {
         self.connect_timeout(peer, CONNECT)
@@ -427,6 +474,7 @@ impl Pump {
             dial,
             incoming,
             network: PeerNetwork {
+                selector: None,
                 dial: tx,
                 incoming: Arc::new(Mutex::new(rx)),
             },
@@ -606,6 +654,65 @@ mod tests {
             io::ErrorKind::ConnectionReset
         );
     }
+    #[test]
+    fn file_upgrade_requires_both_peers_and_falls_back_before_any_file_header() {
+        for (local, remote) in [
+            (false, None),
+            (true, None),
+            (true, Some(0)),
+            (true, Some(1)),
+        ] {
+            let peer = SteamId::new(76561198000000001).unwrap();
+            let pump = Pump::new();
+            let mut network = pump.network.clone();
+            if local {
+                network = network.with_files(Arc::new(|_, _, _| panic!("no body yet")));
+            }
+            std::thread::scope(|scope| {
+                let sending = scope.spawn(move || network.connect_file(peer).unwrap());
+                let dial = || {
+                    let (id, _, reply) = pump.dial.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert_eq!(id, peer);
+                    let c = Arc::new(Channel::default());
+                    reply.send(Ok(PeerStream::new(c.clone()))).unwrap();
+                    c
+                };
+                let first = dial();
+                if local {
+                    // The real Steam pump drains output on its next tick.
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while lock(&first.buf).size <= 4 {
+                        assert!(Instant::now() < until);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let mut b = lock(&first.buf);
+                    let data = b.output.drain(..).flatten().collect::<Vec<_>>();
+                    let request: serde_json::Value =
+                        protocol::read_json(&mut data.as_slice()).unwrap();
+                    assert_eq!(
+                        request,
+                        serde_json::json!({"protocol":protocol::NETWORK,"operation":"file1"})
+                    );
+                    if let Some(ack) = remote {
+                        b.input.push_back(ack)
+                    } else {
+                        b.closed = Some("legacy".into())
+                    }
+                    first.changed.notify_all();
+                }
+                let expected = if local && remote != Some(1) {
+                    dial()
+                } else {
+                    first
+                };
+                let stream = sending.join().unwrap();
+                assert!(Arc::ptr_eq(&stream.channel, &expected));
+                assert_eq!(stream.selector.is_some(), local && remote == Some(1));
+                assert!(pump.dial.try_recv().is_err());
+            });
+        }
+    }
+
     #[test]
     fn timeout_and_cancellation_are_distinct() {
         let mut s = PeerStream::new(Arc::default());

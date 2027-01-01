@@ -11,6 +11,7 @@ fn saved(settings: &Settings) -> Result<Option<Adapter>> {
 
 pub(super) fn initial(settings: &Settings) -> Network {
     let mut network = Network {
+        auto_files: settings.data["autoFileRoute"].as_bool().unwrap_or(true),
         allow_steam: settings.data["lanAllowSteam"].as_bool().unwrap_or(true),
         ..Default::default()
     };
@@ -31,11 +32,15 @@ pub(super) fn initial(settings: &Settings) -> Network {
 }
 
 fn choices(adapters: &[Adapter]) -> Vec<Choice> {
-    adapters
+    let visible: Vec<_> = adapters
+        .iter()
+        .filter(|a| a.game_choice(adapters) == **a)
+        .collect();
+    visible
         .iter()
         .map(|adapter| {
             let mut label = adapter.name.clone();
-            if adapters
+            if visible
                 .iter()
                 .filter(|a| a.name == adapter.name)
                 .nth(1)
@@ -66,7 +71,9 @@ fn resolve(
                 .clone(),
         ));
     }
-    previous?.map(|a| a.resolve(adapters)).transpose()
+    previous?
+        .map(|a| a.game_choice(adapters).resolve(adapters))
+        .transpose()
 }
 
 impl Controller {
@@ -230,6 +237,41 @@ mod tests {
         )
     }
 
+    #[test]
+    fn radmin_uses_one_game_entry_but_keeps_both_addresses_for_files() -> Result<()> {
+        let v4 = Adapter {
+            name: "Radmin VPN".into(),
+            ..sample()
+        };
+        let v6 = Adapter {
+            ip: "fdfd::1".parse()?,
+            ..v4.clone()
+        };
+        let both = [v6.clone(), v4.clone()];
+        assert_eq!(choices(&both).len(), 1);
+        assert_eq!(choices(&both)[0].id, v4.key());
+        assert_eq!(
+            resolve(&both, Ok(Some(v6.clone())), None)?,
+            Some(v4.clone())
+        );
+        assert_eq!(
+            resolve(std::slice::from_ref(&v6), Ok(Some(v4)), None)?,
+            Some(v6)
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn file_routing_is_independent_and_persisted() -> Result<()> {
+        let profile = Profile::create("file-route")?;
+        let (mut app, _) = controller(&profile)?;
+        assert!(app.model.network.auto_files);
+        app.action(Action::AutoFiles(false))?;
+        drop(app);
+        let (app, _) = controller(&profile)?;
+        assert!(!app.model.network.auto_files);
+        assert!(app.model.network.selected.is_empty() && app.model.network.allow_steam);
+        Ok(())
+    }
     #[test]
     fn stale_menu_click_does_not_select_a_new_lease() -> Result<()> {
         let old = sample();

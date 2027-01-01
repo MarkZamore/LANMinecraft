@@ -17,6 +17,7 @@ pub use online::*;
 pub use presence::*;
 pub use skin::*;
 pub use transport::{Incoming, PeerNetwork, PeerStream};
+pub mod file;
 pub mod protocol;
 
 pub use identity::*;

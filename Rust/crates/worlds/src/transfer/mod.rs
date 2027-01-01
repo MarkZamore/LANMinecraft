@@ -353,13 +353,13 @@ pub fn send(
         waypoints::flush_before_transfer(s, world)?;
     }
     (s.progress)("Подключение к получателю", 0, 0);
-    let mut stream = network.connect(peer)?;
+    let mut stream = network.connect_file(peer)?;
     s.attach(&stream)?;
     stream.set_write_timeout(Duration::from_secs(240));
     send_connected(&mut stream, world, s)
 }
 fn send_connected(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl lm_steam::file::FileIo,
     world: &Path,
     s: &TransferSession,
 ) -> io::Result<()> {
@@ -426,7 +426,12 @@ fn send_connected(
         h.size = fs::metadata(&zip)?.len();
         h.message_type = "Transfer".into();
         write_json(stream, &h)?;
-        send_bulk(&mut File::open(&zip)?, stream, h.size, s)?;
+        send_bulk(
+            &mut File::open(&zip)?,
+            &mut lm_steam::file::Body::new(stream, true, h.size)?,
+            h.size,
+            s,
+        )?;
         stream.flush()?;
         let ready: Ack = next_frame(stream, s, &id)?;
         ready.validate(&h, "Ready")?;
@@ -605,7 +610,7 @@ pub fn receive(
     }
     result
 }
-fn receive_connected<S: Read + Write>(
+fn receive_connected<S: lm_steam::file::FileIo>(
     stream: &mut S,
     peer: SteamId,
     persona: &str,
@@ -674,7 +679,13 @@ fn receive_connected<S: Read + Write>(
         let staged = dir.join("staging-world");
         let mut f = File::create_new(&zip)?;
         timeout(stream, true);
-        copy_bulk(stream, &mut f, h.size, s, "Получение мира")?;
+        copy_bulk(
+            &mut lm_steam::file::Body::new(stream, false, h.size)?,
+            &mut f,
+            h.size,
+            s,
+            "Получение мира",
+        )?;
         timeout(stream, false);
         f.sync_all()?;
         drop(f);

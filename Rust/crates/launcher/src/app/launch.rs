@@ -147,7 +147,8 @@ struct Job {
 impl Job {
     async fn start(mut self) -> Result<Started> {
         if let Some(adapter) = self.route.as_mut() {
-            *adapter = adapter.resolve(&crate::net_adapters::list()?)?;
+            let all = crate::net_adapters::list()?;
+            *adapter = adapter.game_choice(&all).resolve(&all)?;
             adapter.check()?;
         }
         let captions = Captions::new(self.tx.clone());
