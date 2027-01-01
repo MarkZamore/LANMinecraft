@@ -124,4 +124,4 @@ $env:JAVA_HOME = 'C:\Tools\jdk-25.0.2'
 
 ## Синхронизация карточек после публикации
 
-После замены pack-manifest.json, обновления карточки или списка сборок из корня LANMinecraft выполните `python -B tools/catalog_previews.py --publish`, затем `python -B tools/catalog_previews.py --check`. Оба шага обязательны для завершения публикации. Формат и восстановление описаны в tools/PACK-LIBRARY.md.
+Для ручной замены манифеста зарегистрированной сборки используйте `tools/publish_pack_manifest.py`. В CI обязательно подключайте `verify-pack-preview.yml` после каждой публикации. Дожидайтесь проверки каталога через `python -B tools/catalog_previews.py --repo <repo> --watch-run <run-id>`. После массовой операции или изменения списка выполните `python -B tools/catalog_previews.py --publish`, затем `python -B tools/catalog_previews.py --check` и `python -B tools/audit_catalog_cards.py`. До успешной проверки карточек выпуск не завершён. Порядок и восстановление описаны в tools/PACK-LIBRARY.md.
