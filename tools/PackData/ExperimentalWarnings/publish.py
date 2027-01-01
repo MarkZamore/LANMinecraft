@@ -95,6 +95,77 @@ def add_generator_guard(raw):
     return result
 
 
+def update_locks(audit, paths, originals, replacements, patches, recipe, cf_recipe, source_pins,
+                 artifact_path, subject, read):
+    manifest = audit["manifest"]
+    repo = audit["repo"]
+    planned = deepcopy(manifest)
+    planned["files"] = [{"path": name, **pin} for name, pin in sorted(
+        {**originals, **{name: fingerprint(raw) for name, raw in replacements.items()}}.items())]
+    public_path = "tools/public-server-policy.json"
+    if public_path in paths:
+        public = json.loads(read(public_path))
+        if "reviewedInventorySha256" in public:
+            if public["reviewedInventorySha256"] != inventory_hash(manifest["files"]):
+                raise ValueError("Existing independent server policy inventory is stale")
+            public["reviewedInventorySha256"] = inventory_hash(planned["files"])
+        elif "reviewedInputSha256" in public:
+            roots = public["coveredRoots"]
+            hashes = {row["path"]: row["sha256"] for row in manifest["files"] if row["path"].split("/")[0] in roots}
+            # The source retains authored values for explicit delivery-only config projections.
+            if "tools/pack-config-overrides.json" in paths:
+                projections = json.loads(read("tools/pack-config-overrides.json"))
+                for row in projections["overrides"]:
+                    hashes[row["path"]] = fingerprint(read(row["path"]))["sha256"]
+            def source_hash():
+                return hashlib.sha256(json.dumps(sorted(map(list, hashes.items())), ensure_ascii=True,
+                                                 separators=(",", ":")).encode()).hexdigest()
+            if source_hash() != public["reviewedInputSha256"]:
+                raise ValueError("Existing independent source policy inventory is stale")
+            hashes.update({name: fingerprint(raw)["sha256"] for name, raw in replacements.items()})
+            public["reviewedInputSha256"] = source_hash()
+        public["reviewUpdateReason"] = (
+            f"Reviewed only the {subject} agent and its JVM/ownership selector. "
+            "The agent contains no server-list seeding or menu/network code. Every other delivered file hash is identical.")
+        patches[public_path] = encoded(public)
+    lock_paths = ["tools/distribution-support-lock.json", "tools/distribution-lock.json", "tools/upstream-lock.json"]
+    locks = {name: json.loads(read(name)) for name in lock_paths if name in paths}
+    for name, lock in locks.items():
+        repin_rows(lock, {**replacements, **patches})
+        if isinstance(lock, list) and artifact_path != ARTIFACT:
+            lock.append({"path": artifact_path, **fingerprint(replacements[artifact_path])})
+            lock.sort(key=lambda row: row["path"])
+        if name == "tools/distribution-support-lock.json":
+            lock["files"].append({"path": artifact_path, **fingerprint(replacements[artifact_path])})
+            lock["files"].sort(key=lambda row: row["path"])
+        if cf_recipe and name == "tools/upstream-lock.json" and "overlay" in lock:
+            lock["overlay"]["supportFiles"] = recipe["supportFiles"]
+            lock["overlay"]["recipeSha256"] = fingerprint(patches["tools/overlay.json"])["sha256"]
+            lock["overlay"]["ownership"] = source_pins.get(OWNED, fingerprint(replacements[OWNED]))
+        elif "supportFiles" in lock and repo != "Awakening-Of-The-Titans":
+            lock["supportFiles"].append({"path": artifact_path, **fingerprint(replacements[artifact_path])})
+            lock["supportFiles"].sort(key=lambda row: row["path"])
+        elif name == "tools/distribution-lock.json" and repo == "Hide-and-Hunt":
+            lock["files"].append({"path": artifact_path, **fingerprint(replacements[artifact_path])})
+            lock["files"].sort(key=lambda row: row["path"])
+        if recipe is not None and recipe.get("packId") == "attack-on-titan" and name == "tools/distribution-lock.json":
+            lock["files"].append({"path": artifact_path, **fingerprint(replacements[artifact_path])})
+            lock["files"].sort(key=lambda row: row["path"])
+            receipt = lock["receipt"]
+            receipt["overlaySha256"] = fingerprint(patches["tools/overlay.json"])["sha256"]
+            receipt["inventorySha256"] = fingerprint(encoded(lock["files"]))["sha256"]
+            receipt["operations"] = [{key: row[key] for key in ("path", "sha256", "sizeBytes")} for row in recipe["operations"]]
+            patches["tools/overlay-receipt.json"] = encoded(receipt)
+        raw = encoded(lock)
+        if raw != read(name):
+            patches[name] = raw
+    # Repin existing support entries for reviewed changed tooling and receipts.
+    for name, lock in locks.items():
+        if name in patches:
+            repin_rows(lock, patches)
+            patches[name] = encoded(lock)
+
+
 def prepare(audit, artifact, output):
     repo = audit["repo"]
     manifest = audit["manifest"]
@@ -160,68 +231,8 @@ def prepare(audit, artifact, output):
     if recipe is not None:
         repin_rows(recipe, {**replacements, **{name: patches[sources.get(name, name)] for name in source_pins}})
         patches["tools/overlay.json"] = encoded(recipe)
-    planned = deepcopy(manifest)
-    planned["files"] = [{"path": name, **pin} for name, pin in sorted(
-        {**originals, **{name: fingerprint(raw) for name, raw in replacements.items()}}.items())]
-    public_path = "tools/public-server-policy.json"
-    if public_path in paths:
-        public = json.loads(source(audit, public_path))
-        if "reviewedInventorySha256" in public:
-            if public["reviewedInventorySha256"] != inventory_hash(manifest["files"]):
-                raise ValueError("Existing independent server policy inventory is stale")
-            public["reviewedInventorySha256"] = inventory_hash(planned["files"])
-        elif "reviewedInputSha256" in public:
-            roots = public["coveredRoots"]
-            hashes = {row["path"]: row["sha256"] for row in manifest["files"] if row["path"].split("/")[0] in roots}
-            # The source retains authored values for explicit delivery-only config projections.
-            if "tools/pack-config-overrides.json" in paths:
-                projections = json.loads(source(audit, "tools/pack-config-overrides.json"))
-                for row in projections["overrides"]:
-                    hashes[row["path"]] = fingerprint(source(audit, row["path"]))["sha256"]
-            def source_hash():
-                return hashlib.sha256(json.dumps(sorted(map(list, hashes.items())), ensure_ascii=True,
-                                                 separators=(",", ":")).encode()).hexdigest()
-            if source_hash() != public["reviewedInputSha256"]:
-                raise ValueError("Existing independent source policy inventory is stale")
-            hashes.update({name: fingerprint(raw)["sha256"] for name, raw in replacements.items()})
-            public["reviewedInputSha256"] = source_hash()
-        public["reviewUpdateReason"] = (
-            "Reviewed only the experimental confirmation agent and its JVM/ownership selector. "
-            "The agent contains no server-list seeding or menu/network code. Every other delivered file hash is identical.")
-        patches[public_path] = encoded(public)
-    lock_paths = ["tools/distribution-support-lock.json", "tools/distribution-lock.json", "tools/upstream-lock.json"]
-    locks = {name: json.loads(source(audit, name)) for name in lock_paths if name in paths}
-    for name, lock in locks.items():
-        repin_rows(lock, {**replacements, **patches})
-        if name == "tools/distribution-support-lock.json":
-            lock["files"].append({"path": ARTIFACT, **fingerprint(replacements[ARTIFACT])})
-            lock["files"].sort(key=lambda row: row["path"])
-        if cf_recipe and name == "tools/upstream-lock.json" and "overlay" in lock:
-            lock["overlay"]["supportFiles"] = recipe["supportFiles"]
-            lock["overlay"]["recipeSha256"] = fingerprint(patches["tools/overlay.json"])["sha256"]
-            lock["overlay"]["ownership"] = source_pins.get(OWNED, fingerprint(replacements[OWNED]))
-        elif "supportFiles" in lock and repo != "Awakening-Of-The-Titans":
-            lock["supportFiles"].append({"path": ARTIFACT, **fingerprint(replacements[ARTIFACT])})
-            lock["supportFiles"].sort(key=lambda row: row["path"])
-        elif name == "tools/distribution-lock.json" and repo == "Hide-and-Hunt":
-            lock["files"].append({"path": ARTIFACT, **fingerprint(replacements[ARTIFACT])})
-            lock["files"].sort(key=lambda row: row["path"])
-        if recipe is not None and recipe.get("packId") == "attack-on-titan" and name == "tools/distribution-lock.json":
-            lock["files"].append({"path": ARTIFACT, **fingerprint(replacements[ARTIFACT])})
-            lock["files"].sort(key=lambda row: row["path"])
-            receipt = lock["receipt"]
-            receipt["overlaySha256"] = fingerprint(patches["tools/overlay.json"])["sha256"]
-            receipt["inventorySha256"] = fingerprint(encoded(lock["files"]))["sha256"]
-            receipt["operations"] = [{key: row[key] for key in ("path", "sha256", "sizeBytes")} for row in recipe["operations"]]
-            patches["tools/overlay-receipt.json"] = encoded(receipt)
-        raw = encoded(lock)
-        if raw != source(audit, name):
-            patches[name] = raw
-    # Repin existing support entries for reviewed changed tooling and receipts.
-    for name, lock in locks.items():
-        if name in patches:
-            repin_rows(lock, patches)
-            patches[name] = encoded(lock)
+    update_locks(audit, paths, originals, replacements, patches, recipe, cf_recipe, source_pins,
+                 ARTIFACT, "experimental confirmation", lambda path: source(audit, path))
     output.mkdir(parents=True)
     for name, raw in patches.items():
         path = output / "source" / name

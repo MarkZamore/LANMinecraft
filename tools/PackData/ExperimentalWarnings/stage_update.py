@@ -60,13 +60,15 @@ def policy_files(jvm, ownership, artifact):
     return {ARTIFACT: artifact, JVM: jvm, OWNED: ownership}
 
 
-def stage(manifest, downloaded, replacements, revision, output):
+def stage(manifest, downloaded, replacements, revision, output, *, artifact=ARTIFACT):
+    if artifact not in (ARTIFACT, "config/lanminecraft/xaero-notifications.jar"):
+        raise ValueError("Unreviewed pack policy")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("A full source commit is required")
     if output.exists():
         raise ValueError("Use a new stage directory")
     original = {row["path"]: {key: row[key] for key in ("sizeBytes", "sha256")} for row in manifest["files"]}
-    if len(original) != len(manifest["files"]) or ARTIFACT in original or set(replacements) != {ARTIFACT, JVM, OWNED}:
+    if len(original) != len(manifest["files"]) or artifact in original or set(replacements) != {artifact, JVM, OWNED}:
         raise ValueError("Unexpected policy update inputs")
     updated = deepcopy(manifest)
     assets = []
@@ -83,10 +85,10 @@ def stage(manifest, downloaded, replacements, revision, output):
         name = "r-" + pin["sha256"][:12] + "-launcher.zip"
         new_assets[name] = raw
         assets.append({"name": name, "kind": "zipRoot", **pin, "covers": sorted(payload)})
-    agent_pin = fingerprint(replacements[ARTIFACT])
-    agent_name = "r-" + agent_pin["sha256"][:12] + "-experimental-world-confirmation.jar"
-    new_assets[agent_name] = replacements[ARTIFACT]
-    assets.append({"name": agent_name, "kind": "jar", **agent_pin, "covers": [ARTIFACT]})
+    agent_pin = fingerprint(replacements[artifact])
+    agent_name = "r-" + agent_pin["sha256"][:12] + "-" + PurePosixPath(artifact).name
+    new_assets[agent_name] = replacements[artifact]
+    assets.append({"name": agent_name, "kind": "jar", **agent_pin, "covers": [artifact]})
     files = {**original, **{path: fingerprint(raw) for path, raw in replacements.items()}}
     updated["files"] = [{"path": path, **pin} for path, pin in sorted(files.items())]
     updated["assets"] = sorted(assets, key=lambda row: row["name"])
@@ -107,7 +109,7 @@ def stage(manifest, downloaded, replacements, revision, output):
     updated["library"] = {**library, "name": name, **pin, "revision": revision}
     # Restrict the transaction to the three reviewed policy files and matching packaging metadata.
     changed = {path for path in files if files[path] != original.get(path)}
-    if not {ARTIFACT, JVM} <= changed or changed - {ARTIFACT, JVM, OWNED}:
+    if not {artifact, JVM} <= changed or changed - {artifact, JVM, OWNED}:
         raise ValueError("The release modifies unrelated game data")
     covered = [path for asset in assets for path in asset["covers"]]
     if len(covered) != len(set(covered)) or set(covered) != files.keys():

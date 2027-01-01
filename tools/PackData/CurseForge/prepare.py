@@ -44,6 +44,7 @@ BOOK_PAGES = (r"(?:kubejs/assets/[a-z0-9_.-]+/)?patchouli_books/[a-z0-9_.-]+/ru_
 BOOK_TINKERS_PAGES = r"kubejs/assets/[a-z0-9_.-]+/book/[a-z0-9_.-]+/ru_ru/" + BOOK_PAGE + r"\.json"
 BOOK_GUIDEME_PAGES = r"kubejs/assets/[a-z0-9_.-]+/[a-z0-9_.-]+/_ru_ru/" + BOOK_PAGE + r"\.md"
 BOOK_LANGUAGE = r"kubejs/assets/[a-z0-9_.-]+/lang/(?:en_us|ru_ru)\.json"
+BOOK_CHAPTER = r"kubejs/assets/[a-z0-9_-]+/books/(?:cover|chapters/[a-z0-9_-]+)\.json"
 LEGACY_QUEST_TEXT = r"config/ftbquests/[a-z0-9_-]+/text/ru_ru/[a-f0-9]{8}\.txt"
 BOOK_QUESTS = r"config/ftbquests/quests/(?:chapter_groups|chapters/[a-z0-9_.-]+)\.snbt"
 BOOK_NOTICE = r"licenses/[a-zA-Z0-9_.-]+\.txt"
@@ -52,7 +53,10 @@ MAX_BOOK_LOCALIZATION_MOD = 256 * 1024
 BOOK_JAR_ROOT = r"data/[a-z0-9_.-]+/patchouli_books/[a-z0-9_.-]+/"
 BOOK_JAR_PAGES = BOOK_JAR_ROOT + r"ru_ru/(?:categories|entries|templates)/(?:[a-z0-9_.-]+/)*[a-z0-9_.-]+\.json"
 BOOK_JAR_DESCRIPTOR = BOOK_JAR_ROOT + r"book\.json"
+MEMORY_SETTINGS_CONFIG = "config/memorysettings.json"
+MEMORY_SETTINGS_PROJECT = 526901
 QUEST_LANG = "config/ftbquests/quests/lang/"
+QUEST_RUSSIAN_TABLE = QUEST_LANG + r"ru_ru(?:/(?:chapters/)?[a-z0-9_-]+)?\.snbt"
 RUSSIAN_QUESTS = QUEST_LANG + "ru_ru.snbt"
 BOOTSTRAP_PATH = re.compile(r"lanminecraft/[a-z0-9][a-z0-9-]{0,63}\.jar")
 MAX_BOOTSTRAP_BYTES = 256 * 1024
@@ -535,7 +539,7 @@ def book_localization_jar_input(path, pin, author):
 def book_localization_addition(path):
     return any(re.fullmatch(pattern, path) for pattern in
                (BOOK_PAGES, BOOK_TINKERS_PAGES, BOOK_GUIDEME_PAGES, BOOK_LANGUAGE, BOOK_NOTICE, LEGACY_QUEST_TEXT,
-                BOOK_LOCALIZATION_MOD))
+                BOOK_LOCALIZATION_MOD, QUEST_RUSSIAN_TABLE, BOOK_CHAPTER))
 
 
 def validate_book_localization_mod(data, author):
@@ -594,7 +598,8 @@ def book_localizations(recipe, pack_source, author):
         reserve_path(destinations, path)
         if "before" in row:
             original = overrides.get(name.casefold())
-            replaceable = re.fullmatch(BOOK_QUESTS, name) or re.fullmatch(BOOK_LANGUAGE, name)
+            replaceable = any(re.fullmatch(pattern, name) for pattern in
+                              (BOOK_QUESTS, BOOK_LANGUAGE, QUEST_RUSSIAN_TABLE))
             require(replaceable and book_localization_pin(row["before"]) and
                     matches_book_pin({**row["before"], "path": name}, original),
                     f"Review required for changed book localization replacement: {name}")
@@ -603,6 +608,11 @@ def book_localizations(recipe, pack_source, author):
                     f"Review required for duplicate, conflicting or unsupported book localization output: {name}")
         inputs = row["inputs"]
         require(isinstance(inputs, dict) and inputs, f"Missing book localization inputs: {name}")
+        if re.fullmatch(QUEST_RUSSIAN_TABLE, name):
+            english = name.replace("/ru_ru", "/en_us", 1)
+            expected = english if english.casefold() in overrides else QUEST_LANG + "en_us.snbt"
+            require(expected in inputs and "questTranslation" not in recipe,
+                    f"Expected a single translation with a pinned English table: {name}")
         for source, pin in inputs.items():
             source_path = safe_path(source)
             if book_localization_pin(pin, ("projectId", "fileId"), MAX_FILE):
@@ -621,6 +631,11 @@ def book_localizations(recipe, pack_source, author):
         if path.suffix == ".json":
             content = decode_json(data)
             require(isinstance(content, dict) and content, f"Expected book localization JSON object: {name}")
+            if re.fullmatch(BOOK_CHAPTER, name):
+                require(any(source.startswith("mods/") and "fileId" in pin for source, pin in inputs.items())
+                        and isinstance(content.get("pages"), list) and content["pages"]
+                        and all(isinstance(page, dict) for page in content["pages"]),
+                        f"Expected book pages and a pinned source mod: {name}")
             if re.fullmatch(BOOK_LANGUAGE, name):
                 require(all(isinstance(value, str) for value in content.values()), f"Expected language strings: {name}")
         if re.fullmatch(BOOK_LOCALIZATION_MOD, name):
@@ -680,6 +695,31 @@ def client_scripts(recipe, pack_source, author):
                 f"Client script differs from its pin: {name}")
         scripts[name] = data
     return scripts
+
+
+def memory_settings_config(recipe, pack_source, author):
+    pin = recipe.get("memorySettingsConfig")
+    if "memorySettingsConfig" not in recipe:
+        return {}
+    require(isinstance(pin, dict) and set(pin) == {"fileId", "sizeBytes", "sha256"} and
+            positive(pin["fileId"]) and positive(pin["sizeBytes"]), "Invalid Memory Settings config pin")
+    key = MEMORY_SETTINGS_PROJECT, pin["fileId"]
+    require(any(row["projectId"] == key[0] and row["fileId"] == key[1] and row["required"] is True
+                for row in author["declaredDependencies"]) and key not in overlay_dependency_keys(recipe, author),
+            "Review required for a changed, missing or excluded Memory Settings dependency")
+    authored = [*author["overrides"], *author.get("files", [])]
+    require(not any(row["path"].casefold() == MEMORY_SETTINGS_CONFIG for row in authored),
+            "Review required for author-provided Memory Settings config")
+    data = overlay_bytes(pack_source / MEMORY_SETTINGS_CONFIG)
+    require(0 < len(data) <= MAX_JSON and fingerprint(data) ==
+            {key: pin[key] for key in ("sizeBytes", "sha256")}, "Memory Settings config differs from its pin")
+    config = decode_json(data)
+    minimum = config.get("minimumClient") if isinstance(config, dict) else None
+    warning = config.get("disableWarnings") if isinstance(config, dict) else None
+    require(isinstance(minimum, dict) and type(minimum.get("minimumClient")) is int and
+            minimum["minimumClient"] == 0 and isinstance(warning, dict) and warning.get("disableWarnings") is False,
+            "Memory Settings config must disable the early client recommendation and retain architecture checks")
+    return {MEMORY_SETTINGS_CONFIG: data}
 
 
 def support_files(recipe, pack_source, author):
@@ -1028,7 +1068,7 @@ def apply_overlay(game, pack_source, receipt, paths):
     recipe = decode_json(raw)
     require(isinstance(recipe, dict) and set(recipe) - {
                 "excludedDependencies", "additions", "bootstrap", "jarMetadataPatches", "questTranslation",
-                "bookLocalization", "bookJarLocalization", "clientScripts", "supportFiles"} ==
+                "bookLocalization", "bookJarLocalization", "clientScripts", "memorySettingsConfig", "supportFiles"} ==
             {"schemaVersion", "authorArchiveSha256", "descriptorSha256", "patches"} and
             type(recipe["schemaVersion"]) is int and recipe["schemaVersion"] == 1 and
             isinstance(recipe["patches"], list), "Invalid author overlay recipe")
@@ -1039,6 +1079,7 @@ def apply_overlay(game, pack_source, receipt, paths):
     book_jars = book_jar_localizations(recipe, receipt, pack_source, jar_patches)
     additions = overlay_additions(recipe, pack_source, receipt)
     scripts = client_scripts(recipe, pack_source, receipt)
+    memory_config = memory_settings_config(recipe, pack_source, receipt)
     support = support_files(recipe, pack_source, receipt)
     bootstrap = overlay_bootstrap(recipe, pack_source, receipt, additions)
     quests = quest_translation(recipe, pack_source, receipt)
@@ -1047,7 +1088,7 @@ def apply_overlay(game, pack_source, receipt, paths):
     localized_additions = localized.keys() - localized_replacements.keys()
     for name in localized_additions:
         reserve_path(paths, safe_path(name))
-    for name in additions.keys() | bootstrap.keys() | quests.keys() | scripts.keys() | support.keys():
+    for name in additions.keys() | bootstrap.keys() | quests.keys() | scripts.keys() | support.keys() | memory_config.keys():
         reserve_path(paths, safe_path(name))
     descriptor = overlay_bytes(pack_source / "portable-pack.json")
     descriptor_pin = fingerprint(descriptor)
@@ -1099,6 +1140,9 @@ def apply_overlay(game, pack_source, receipt, paths):
     if dependency_keys:
         result["excludedDependencies"] = recipe["excludedDependencies"]
     owned_names = set(edits)
+    if memory_config:
+        owned_names.update(memory_config)
+        result["memorySettingsConfig"] = recipe["memorySettingsConfig"]
     if support:
         owned_names.update(name for name in support if name.startswith("config/"))
         result["supportFiles"] = recipe["supportFiles"]
@@ -1134,7 +1178,7 @@ def apply_overlay(game, pack_source, receipt, paths):
         result["ownership"] = fingerprint(owned)
     for target, data in edits.values():
         target.write_bytes(data)
-    for name, data in {**additions, **bootstrap, **quests, **scripts, **support,
+    for name, data in {**additions, **bootstrap, **quests, **scripts, **support, **memory_config,
                        **{name: localized[name] for name in localized_additions}}.items():
         target = game / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1227,6 +1271,8 @@ def prepare(args):
             receipt.update(status="complete", files=files)
             if overlay and "jarMetadataPatches" in overlay:
                 apply_jar_metadata_patches(game, args.pack_source, receipt)
+            if overlay and "memorySettingsConfig" in overlay:
+                memory_settings_config(overlay, args.pack_source, receipt)
             if overlay and "bookLocalization" in overlay:
                 book_localizations(overlay, args.pack_source, receipt)
             if overlay and "bookJarLocalization" in overlay:
