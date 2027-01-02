@@ -230,7 +230,7 @@ mod tests {
         app.skin_editor = Some(editor);
         let export = directory.join("skin.png");
         let ack = directory.join("accepted.sha256");
-        let second = match std::env::var_os("BV_TEST_SKIN") {
+        let second = match std::env::var_os("LANMINECRAFT_TEST_SKIN") {
             Some(path) => fs::read(path)?,
             None => png(64, 64)?,
         };
