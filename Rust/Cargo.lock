@@ -712,6 +712,7 @@ dependencies = [
  "lm-runtime",
  "lm-steam",
  "lm-worlds",
+ "png",
  "rcgen",
  "ring",
  "serde",

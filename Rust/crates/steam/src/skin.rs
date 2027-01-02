@@ -56,6 +56,19 @@ fn slim(bytes: &[u8]) -> bool {
     if info.width != 64 || info.height != 64 {
         return false;
     }
+    // An editor can specify arm geometry without destroying transparent pixels.
+    let mut models = reader
+        .info()
+        .uncompressed_latin1_text
+        .iter()
+        .filter(|entry| entry.keyword == "lanminecraft.model");
+    if let (Some(entry), None) = (models.next(), models.next()) {
+        match entry.text.as_str() {
+            "slim" => return true,
+            "classic" => return false,
+            _ => {}
+        }
+    }
     let visible =
         |x: usize, y: usize| (y..y + 12).any(|row| pixels[(row * 64 + x + 1) * size - 1] != 0);
     !visible(54, 20)
@@ -487,6 +500,31 @@ mod tests {
             .write_image_data(&pixels)
             .unwrap();
         data
+    }
+    #[test]
+    fn editor_model_overrides_only_unambiguous_64_square_skins() {
+        for (model, alpha_slim, expected) in [
+            ("slim", false, "slim"),
+            ("classic", true, "classic"),
+            ("unknown", true, "slim"),
+        ] {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 64, 64);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder
+                .add_text_chunk("lanminecraft.model".into(), model.into())
+                .unwrap();
+            let mut pixels = vec![0; 64 * 64 * 4];
+            if alpha_slim {
+                pixels[(20 * 64 + 53) * 4 + 3] = 255;
+            }
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+            assert_eq!(parse(bytes).unwrap().info.model, expected);
+        }
     }
     #[test]
     fn locked_registry_recovers_both_formats_without_another_transfer() {

@@ -69,11 +69,12 @@ fn property(arg: &str) -> Option<&str> {
         .map(|v| v.split('=').next().unwrap_or_default())
         .filter(|s| !s.is_empty())
 }
-fn managed_network_option(option: &str) -> bool {
+fn managed_option(option: &str) -> bool {
     matches!(
         property(option),
         Some(
             "lanminecraft.route"
+                | "lanminecraft.skin.export"
                 | "lanminecraft.bind"
                 | "lanminecraft.exe"
                 | "lanminecraft.packHash"
@@ -556,8 +557,8 @@ pub fn command(
             .filter(|s| s.starts_with('-'))
         {
             ensure!(
-                !managed_network_option(option),
-                "Параметры подключения задаются в разделе «Сетевая игра»"
+                !managed_option(option),
+                "Сборка не может переопределять служебные параметры лаунчера"
             );
             if seen.insert(option) {
                 overrides.push(option.to_owned());
@@ -759,20 +760,19 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn pack_cannot_redirect_or_switch_off_network_hooks() {
+    fn pack_cannot_redirect_managed_hooks() {
         for key in [
+            "skin.export",
             "telemetry",
             "tickets",
             "notice.directory",
             "route",
             "allowSteam",
         ] {
-            assert!(managed_network_option(&format!(
-                "-Dlanminecraft.{key}=false"
-            )));
-            assert!(managed_network_option(&format!("-Dlanminecraft.{key}")));
+            assert!(managed_option(&format!("-Dlanminecraft.{key}=false")));
+            assert!(managed_option(&format!("-Dlanminecraft.{key}")));
         }
-        assert!(!managed_network_option("-Dlanminecraft.ticketsExtra=true"));
+        assert!(!managed_option("-Dlanminecraft.ticketsExtra=true"));
     }
     #[test]
     fn heap_matches_558() {

@@ -49,6 +49,7 @@ fn playtime_key<'a>(catalog: &'a Catalog, name: &str, pack: &PreparedPack) -> Op
 
 struct Started {
     game: RunningGame,
+    skin_editor: Option<skin_editor::Session>,
     worlds: WorldSession,
     pack: PreparedPack,
     heap: u32,
@@ -184,6 +185,7 @@ impl Job {
             "Укажите никнейм в настройках"
         );
         ensure!(!self.cancel.load(Ordering::Acquire), "Запуск отменён");
+        let skin_editor = skin_editor::Session::for_pack(&self.mc, &pack.pack_dir, id)?;
         let (prepared, context) = loop {
             let context = WorldContext {
                 build_name: self.name.clone(),
@@ -208,6 +210,9 @@ impl Job {
                 req.extra_jvm = direct_args(adapter, self.allow_steam, &std::env::current_exe()?)?;
                 req.extra_jvm
                     .push(format!("-Dlanminecraft.packHash={}", pack.hash));
+            }
+            if let Some(editor) = &skin_editor {
+                req.extra_jvm.push(editor.argument());
             }
             req.release = release;
             req.http = Some(self.http.clone());
@@ -272,6 +277,7 @@ impl Job {
         }
         Ok(Started {
             game,
+            skin_editor,
             worlds,
             pack,
             heap,
@@ -385,11 +391,13 @@ impl Controller {
     fn monitor(&mut self, started: Started) {
         let Started {
             game,
+            skin_editor,
             worlds,
             pack,
             heap,
             context,
         } = started;
+        self.skin_editor = skin_editor;
         self.hash.clone_from(&context.pack_hash);
         self.game_version.clone_from(&context.minecraft_version);
         self.model.running = true;
@@ -485,6 +493,8 @@ impl Controller {
         Ok(false)
     }
     pub(super) fn exited(&mut self) -> Result<()> {
+        self.poll_skin_editor();
+        self.skin_editor = None;
         self.world_status = Default::default();
         self.model.running = false;
         let resumed = self.resumed.take().is_some();

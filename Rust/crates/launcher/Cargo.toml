@@ -22,6 +22,7 @@ lm-runtime = { path = "../runtime", optional = true }
 lm-worlds = { path = "../worlds", optional = true }
 lm-steam = { path = "../steam", optional = true }
 anyhow = "1"
+png = "0.18"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 windows-sys-extension = { package = "windows", version = "0.62", features = ["Win32_Graphics_Dxgi"] }
 serde = { version = "1", features = ["derive"] }

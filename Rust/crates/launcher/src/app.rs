@@ -24,6 +24,7 @@ mod diagnostics;
 mod launch;
 mod library;
 mod routes;
+mod skin_editor;
 mod steam_preview;
 #[cfg(test)]
 mod tests;
@@ -80,6 +81,7 @@ pub(crate) struct Controller {
     pub hash: String,
     pub game_version: String,
     resumed: Option<launch::Resumed>,
+    skin_editor: Option<skin_editor::Session>,
     pub transfer: Option<lm_worlds::transfer::TransferSession>,
     pub transfer_bytes: (u64, u64),
     pub waypoints: Option<lm_worlds::waypoints::Coordinator>,
@@ -301,6 +303,7 @@ fn open_controller(
         hash: String::new(),
         game_version: String::new(),
         resumed: None,
+        skin_editor: None,
         transfer: None,
         transfer_bytes: (0, 0),
         waypoints: Some(Default::default()),
@@ -383,6 +386,7 @@ fn run(
             }
             let mut preview = app.pending_install.then(steam_preview::Watch::default);
             let mut last = Instant::now() - Duration::from_secs(1);
+            let mut skin_check = Instant::now();
             loop {
                 if !app.pending_install || app.closing {
                     preview = None;
@@ -393,6 +397,10 @@ fn run(
                 }
                 // A stream of download or network messages can prevent a
                 // receive timeout for minutes. Service timers independently.
+                if !app.closing && app.skin_editor.is_some() && skin_check <= Instant::now() {
+                    app.poll_skin_editor();
+                    skin_check = Instant::now() + Duration::from_millis(350);
+                }
                 if !app.closing && app.next_check <= Instant::now() {
                     if let Some(status) = preview.as_mut().and_then(steam_preview::Watch::update) {
                         app.preview_steam(status);
@@ -427,6 +435,11 @@ fn run(
                 let delay = app.hide_maintenance.map_or(delay, |until| {
                     delay.min(until.saturating_duration_since(Instant::now()))
                 });
+                let delay = if !app.closing && app.skin_editor.is_some() {
+                    delay.min(skin_check.saturating_duration_since(Instant::now()))
+                } else {
+                    delay
+                };
                 match queue.recv_timeout(delay) {
                     Ok(work) => {
                         if let Err(error) = work(&mut app) {
@@ -565,6 +578,7 @@ impl Controller {
     }
 
     pub fn close(&mut self) {
+        self.poll_skin_editor();
         self.watch_network(false);
         self.closing = true;
         self.model.close = true;

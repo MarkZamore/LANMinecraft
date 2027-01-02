@@ -190,14 +190,7 @@ impl Controller {
                 self.model.memory_hint = self.memory_profile.describe(self.model.memory_gb).1;
             }
             Action::SelectSkin(path) if !self.model.running => {
-                ensure!(path.is_absolute(), "Не выбран файл скина");
-                if let Some(s) = &self.service {
-                    s.skin(Some(&path))?;
-                } else {
-                    lm_steam::inspect_skin(&path)?;
-                }
-                self.settings.set_skin_source(&self.mc, &path)?;
-                self.model.skin_hint = skin_hint(&self.game_version).into();
+                self.select_skin(&path)?;
             }
             Action::ApplyPreset if self.model.can_preset && !self.model.preparing => {
                 let pack = self.model.selected_pack.clone();
