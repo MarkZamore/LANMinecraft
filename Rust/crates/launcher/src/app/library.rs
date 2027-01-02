@@ -138,6 +138,40 @@ fn parse_history(bytes: &[u8]) -> Result<History> {
     );
     Ok(rows.into())
 }
+async fn refresh_history<F>(
+    mc: &Path,
+    library: Library,
+    stop: &AtomicBool,
+    mut publish: impl FnMut(History),
+    fetch: impl FnOnce() -> F,
+) where
+    F: Future<Output = Result<Vec<u8>>>,
+{
+    const MAX_HISTORY: u64 = 2 << 20;
+    let Ok(path) = safe_join(mc, Path::new("Launcher/Changelog.md")) else {
+        return;
+    };
+    let cached = if tokio::fs::metadata(&path)
+        .await
+        .is_ok_and(|m| m.len() <= MAX_HISTORY)
+    {
+        tokio::fs::read(&path).await.unwrap_or_default()
+    } else {
+        vec![]
+    };
+    if let Ok(history) = parse_history(&cached) {
+        publish(history);
+    }
+    if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(15), fetch()).await
+        && !stop.load(Ordering::Acquire)
+        && cached != bytes
+        && let Ok(history) = parse_history(&bytes)
+    {
+        publish(history);
+        let _ = tokio::task::spawn_blocking(move || library.cache_history(&bytes)).await;
+    }
+}
+
 impl Controller {
     pub(super) fn load_history(&mut self) {
         let library = self.library.clone();
@@ -148,33 +182,15 @@ impl Controller {
             self.mc.clone(),
         );
         self.workers.spawn(async move {
-            const MAX_HISTORY: u64 = 2 << 20;
-            let Ok(path) = safe_join(&mc, Path::new("Launcher/Changelog.md")) else {
-                return;
-            };
-            let cached = if tokio::fs::metadata(&path).await.is_ok_and(|m|m.len()<=MAX_HISTORY) {
-                tokio::fs::read(&path).await.unwrap_or_default()
-            } else {
-                vec![]
-            };
             let publish = |history| tx.post(move |app| {
-                app.model.changelog=history;
+                app.model.changelog = history;
                 Ok(())
             });
-            if let Ok(history) = parse_history(&cached) {
-                publish(history);
-            }
-            let stamp=chrono::Utc::now().timestamp_micros();
-            let url=format!("https://raw.githubusercontent.com/MarkZamore/LANMinecraft/main/Program/Changelog.md?fresh={stamp}");
-            let fetch=http.get(&url,2<<20,&stop);
-            if let Ok(Ok(bytes))=tokio::time::timeout(Duration::from_secs(15),fetch).await
-                && !stop.load(Ordering::Acquire)
-                && cached!=bytes
-                && let Ok(history)=parse_history(&bytes)
-            {
-                publish(history);
-                let _ = tokio::task::spawn_blocking(move || library.cache_history(&bytes)).await;
-            }
+            refresh_history(&mc, library, &stop, publish, || async {
+                let stamp = chrono::Utc::now().timestamp_micros();
+                let url = format!("https://raw.githubusercontent.com/MarkZamore/LANMinecraft/main/Program/Changelog.md?fresh={stamp}");
+                http.get(&url, 2 << 20, &stop).await
+            }).await;
         });
     }
     pub(super) fn load_card_details(&self, id: String) {
@@ -917,6 +933,114 @@ mod tests {
     }
 
     #[test]
+    fn catalog_conversion_preserves_author_identity_requirements_and_child_links() -> Result<()> {
+        let mut entry = Catalog::seed()?.packs.remove(0);
+        entry.library_group = Some("Категория".into());
+        let child = lm_packs::ModNode {
+            id: "addon".into(),
+            name: "Дополнение".into(),
+            version: "2".into(),
+            website_url: Some("https://example.org/addon".into()),
+            children: vec![],
+        };
+        let root = lm_packs::ModNode {
+            id: "root".into(),
+            name: "Мод".into(),
+            version: "1".into(),
+            website_url: Some("https://example.org/root".into()),
+            children: vec![child],
+        };
+        let mut card = lm_packs::Card {
+            name: "Имя автора".into(),
+            version_label: "Minecraft 1.20.1 (2 мода)".into(),
+            description: String::new(),
+            summary: String::new(),
+            mods_title: "Состав".into(),
+            requirements: "low".into(),
+            display_mod_count: 2,
+            mod_count: 600,
+            preview: vec![1, 2, 3],
+            mods: vec![root.clone()],
+            libraries: vec![],
+            groups: vec![],
+        };
+        entry.requirements_level = None;
+        let flat = convert(&entry, card.clone());
+        assert_eq!(flat.groups[0].0, "");
+        assert_eq!(flat.requirements, Requirements::Low);
+        card.groups.push(lm_packs::Group {
+            title: "Механизмы".into(),
+            mods: vec![root],
+        });
+        for (key, expected) in [
+            ("high", Requirements::High),
+            ("medium", Requirements::Medium),
+            ("low", Requirements::Low),
+        ] {
+            entry.requirements_level = Some(key.into());
+            let view = convert(&entry, card.clone());
+            assert_eq!(view.requirements, expected);
+            assert_eq!(view.id, entry.relative_path);
+            assert_eq!(view.name, "Имя автора");
+            assert_eq!(view.group, "Категория");
+            assert_eq!(view.groups.len(), 1);
+            assert_eq!(view.groups[0].0, "Механизмы");
+            let parent = &view.groups[0].1[0];
+            assert_eq!(parent.url.as_deref(), Some("https://example.org/root"));
+            assert_eq!(
+                parent.children[0].url.as_deref(),
+                Some("https://example.org/addon")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_card_updates_keep_membership_and_unrelated_previews_until_retirement()
+    -> Result<()> {
+        let profile = Profile::create("Карточки частями")?;
+        let mut app = open(&profile, false)?;
+        let ids = app
+            .catalog
+            .packs
+            .iter()
+            .take(2)
+            .map(|p| p.relative_path.clone())
+            .collect::<Vec<_>>();
+        let tile = |i: usize, name: &str| Card {
+            id: ids[i].clone(),
+            name: name.into(),
+            preview: Arc::from([i as u8]),
+            ..Default::default()
+        };
+        app.model.library = Arc::from([]);
+        app.member.add(&ids[1]);
+        merge_cards(&ids, &mut app.model.library, vec![tile(1, "Ранняя")]);
+        app.refresh_times();
+        assert_eq!(app.model.library.len(), 1);
+        assert!(app.model.library[0].added);
+        let early = app.model.library[0].preview.clone();
+        merge_cards(&ids, &mut app.model.library, vec![tile(0, "Поздняя")]);
+        app.refresh_times();
+        assert_eq!(app.model.library[0].id, ids[0]);
+        assert!(!app.model.library[0].added);
+        assert!(Arc::ptr_eq(&early, &app.model.library[1].preview));
+        merge_cards(&ids, &mut app.model.library, vec![tile(1, "Новое имя")]);
+        app.refresh_times();
+        assert_eq!(app.model.library[1].name, "Новое имя");
+        assert!(app.model.library[1].added);
+        merge_cards(
+            &ids[..1],
+            &mut app.model.library,
+            vec![tile(1, "Запоздавшая")],
+        );
+        assert_eq!(app.model.library.len(), 1);
+        assert_eq!(app.model.library[0].id, ids[0]);
+        assert!(app.member.contains(&ids[1]));
+        Ok(())
+    }
+
+    #[test]
     fn catalog_group_changes_are_visible_without_reloading_manifests() -> Result<()> {
         let mut catalog = lm_packs::Catalog::seed()?;
         catalog.packs.truncate(2);
@@ -981,6 +1105,52 @@ mod tests {
         assert!(view.is_empty());
         assert_eq!(world_labels(&[world], &view)[0].label, "Мир (old)");
     }
+    #[tokio::test]
+    async fn history_publishes_cache_first_and_keeps_it_on_invalid_or_offline_refresh() -> Result<()>
+    {
+        let profile = Profile::create("история обновлений")?;
+        let mc = profile.0.join("Minecraft");
+        let cache = mc.join("Launcher/Changelog.md");
+        let old = b"## 1\n- First.";
+        let fresh = b"## 2\n- Second.\n## 1\n- First.";
+        let retry = async |reply: Result<Vec<u8>>, cancelled: bool| {
+            let mut rows = vec![];
+            refresh_history(
+                &mc,
+                Library::new(&profile.0)?,
+                &AtomicBool::new(cancelled),
+                |history| rows.push(history.len()),
+                || std::future::ready(reply),
+            )
+            .await;
+            Ok::<_, anyhow::Error>(rows)
+        };
+        assert!(
+            retry(Err(anyhow::anyhow!("offline")), false)
+                .await?
+                .is_empty()
+        );
+        assert!(!cache.exists());
+        assert_eq!(retry(Ok(old.to_vec()), false).await?, [1]);
+        assert_eq!(fs::read(&cache)?, old);
+        assert_eq!(retry(Ok(fresh.to_vec()), false).await?, [1, 2]);
+        let modified = fs::metadata(&cache)?.modified()?;
+        for (reply, cancelled) in [
+            (Ok(fresh.to_vec()), false),
+            (Ok(vec![]), false),
+            (Ok(b"<html>error</html>".to_vec()), false),
+            (Ok(b"## 3\n- Missing.".to_vec()), false),
+            (Ok(vec![b'x'; (2 << 20) + 1]), false),
+            (Ok(old.to_vec()), true),
+            (Err(anyhow::anyhow!("offline")), false),
+        ] {
+            assert_eq!(retry(reply, cancelled).await?, [2]);
+            assert_eq!(fs::read(&cache)?, fresh);
+            assert_eq!(fs::metadata(&cache)?.modified()?, modified);
+        }
+        Ok(())
+    }
+
     #[test]
     fn changelog() {
         let data = include_bytes!("../../../../../Program/Changelog.md");

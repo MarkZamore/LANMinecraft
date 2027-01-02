@@ -157,3 +157,49 @@ async fn repeated_checks_stay_pending_and_only_failed_downloads_name_a_version()
     assert!(!app.install && !app.model.can_update);
     Ok(())
 }
+
+#[tokio::test]
+async fn closing_while_retry_is_queued_does_not_start_another_check() -> Result<()> {
+    let profile = Profile::create("закрытие во время повтора")?;
+    let (mut app, queue) = controller(&profile, false)?;
+    app.retry_seconds = 0;
+    app.update_result(Err(anyhow::anyhow!("offline")), None);
+    app.closing = true;
+    let tasks = app.tasks;
+    let retry = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(task) = queue.try_recv() {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    retry(&mut app)?;
+    assert_eq!(app.tasks, tasks);
+    assert!(queue.try_recv().is_err());
+    assert!(!app.install);
+    Ok(())
+}
+
+#[tokio::test]
+async fn outage_ends_on_confirmed_manifest_with_or_without_an_update() -> Result<()> {
+    let profile = Profile::create("долгая проверка обновления")?;
+    for found in [false, true] {
+        let (mut app, _) = controller(&profile, false)?;
+        for _ in 0..16 {
+            app.update_result(Err(anyhow::anyhow!("offline")), None);
+            assert!(!app.install);
+            line(&app, "Проверка обновлений", None, true);
+        }
+        assert_eq!(app.retry_seconds, 30);
+        app.update_result(Ok(found.then(|| manifest(575))), None);
+        assert_eq!(app.install, found);
+        if found {
+            line(&app, "Обновление 575 готово к установке", Some(1.), false);
+        } else {
+            line(&app, "Вы на последней версии", None, false);
+        }
+    }
+    Ok(())
+}

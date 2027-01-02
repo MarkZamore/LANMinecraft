@@ -1,7 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Optional mapping/bytecode and loader compatibility matrix. -->
 <RunSettings>
   <RunConfiguration>
-    <TestCaseFilter>FullyQualifiedName~Minecraft.Tests.ForgeHandshakeAdapterTests|FullyQualifiedName~Minecraft.Tests.WindowTitle|FullyQualifiedName~Minecraft.Tests.IdentityAdapter|FullyQualifiedName~Minecraft.Tests.PortableSkinSignatureTests|FullyQualifiedName~Minecraft.Tests.PortableIdentityRegistryTests|FullyQualifiedName~Minecraft.Tests.JavaRuntimeCatalogTests|FullyQualifiedName~Minecraft.Tests.SteamTransportModTests</TestCaseFilter>
+    <TestCaseFilter>FullyQualifiedName~Minecraft.Tests.ForgeHandshakeAdapterTests|
+      FullyQualifiedName~Minecraft.Tests.WindowTitleAdapterTests|
+      FullyQualifiedName~Minecraft.Tests.WindowTitleMappingServiceTests|
+      FullyQualifiedName~Minecraft.Tests.PortableSkinSignatureTests|
+      (FullyQualifiedName~Minecraft.Tests.IdentityAdapter&amp;FullyQualifiedName!~Minecraft.Tests.IdentityAdapterDiscoveryFallbackTests&amp;FullyQualifiedName!~Minecraft.Tests.IdentityAdapterExtractionTests)|
+      FullyQualifiedName=Minecraft.Tests.PortableIdentityRegistryTests.TheAdapter_ReadsAllThreeFieldsTheLauncherWrites|
+      FullyQualifiedName=Minecraft.Tests.SteamTransportModTests.EveryCataloguedBuild_MatchesTheUpstreamRelease|
+      FullyQualifiedName=Minecraft.Tests.SteamTransportModTests.EveryPackGetsTheBuildItsAuthorPublishedForIt|
+      FullyQualifiedName=Minecraft.Tests.SteamTransportModTests.SteamPlayPolicy_RejectsMissingOrUnparsableVersions</TestCaseFilter>
   </RunConfiguration>
 </RunSettings>

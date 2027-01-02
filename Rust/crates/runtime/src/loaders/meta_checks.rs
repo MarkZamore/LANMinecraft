@@ -127,3 +127,29 @@ async fn meta_snapshot_never_replaces_invalid_success_or_cancelled_request() -> 
     }
     Ok(())
 }
+
+#[test]
+fn unsigned_patched_client_is_required_and_declared_sha_is_binding() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let root = OwnedPath::directory(exe.parent().unwrap(), "loader-recipe")?;
+    let req = request();
+    let mut ctx = context(&req, "neoforge", "1.21.1", "21.1.1")?;
+    ctx.shared = root.0.clone();
+    let module = "net.neoforged:neoforge:21.1.1:client";
+    let path = ctx
+        .shared
+        .join("libraries")
+        .join(game::maven_path(module, None)?);
+    let mut info = json!({"data":{"PATCHED":{"client":format!("[{module}]")}}});
+    assert!(outputs(&ctx, &info).is_err());
+    lm_io::write_atomic(&path, b"abc")?;
+    assert_eq!(
+        outputs(&ctx, &info)?.as_slice(),
+        std::slice::from_ref(&path)
+    );
+    info["data"]["PATCHED_SHA"] = json!({"client":format!("'{}'",hash_file(&path,true)?)});
+    assert_eq!(outputs(&ctx, &info)?.len(), 1);
+    std::fs::write(path, b"bad")?;
+    assert!(outputs(&ctx, &info).is_err());
+    Ok(())
+}

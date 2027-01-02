@@ -527,6 +527,46 @@ mod tests {
         }
     }
     #[test]
+    fn restored_selection_keeps_original_png_model_and_bound_player() -> io::Result<()> {
+        let mut root = crate::tests::Fixture::new();
+        root.1.extend([
+            "selected.png".into(),
+            "skin-profiles.properties".into(),
+            "legacy-skin-profiles.properties".into(),
+        ]);
+        let path = root.0.join("selected.png");
+        let player = SteamId::new(76561198000000001).unwrap();
+        let key = minecraft_uuid(player);
+        for (slim, model) in [(true, "slim"), (false, "classic")] {
+            let bytes = png(64, 64, slim);
+            std::fs::write(&path, &bytes)?;
+            let selected = SkinService::start(&root.0)?
+                .select(player, Some(&path))?
+                .unwrap();
+            assert_eq!(selected.model, model);
+            let restarted = SkinService::start(&root.0)?;
+            assert_eq!(
+                restarted.select(player, Some(&path))?.as_ref(),
+                Some(&selected)
+            );
+            let restored = restarted
+                .shared
+                .lock()
+                .ready_for(&key, &selected.sha256)
+                .unwrap();
+            assert_eq!(&*restored.bytes, bytes.as_slice());
+            for file in [
+                "skin-profiles.properties",
+                "legacy-skin-profiles.properties",
+            ] {
+                let text = std::fs::read_to_string(root.0.join(file))?;
+                assert!(text.contains(&format!("/skin/{key}/{}", selected.sha256)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn locked_registry_recovers_both_formats_without_another_transfer() {
         use std::os::windows::fs::OpenOptionsExt;
         let mut root = crate::tests::Fixture::new();

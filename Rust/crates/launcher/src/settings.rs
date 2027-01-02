@@ -380,6 +380,42 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn repeated_saves_preserve_bytes_and_mtime_until_a_real_edit() -> Result<()> {
+        let dir = std::env::current_exe()?
+            .parent()
+            .unwrap()
+            .join(format!("settings-stable-{}", std::process::id()));
+        let mut settings = Settings::open(&dir)?;
+        settings.data["futureOption"] = json!({"custom": true});
+        settings.save()?;
+        let path = &settings.path;
+        // A semantically identical document may carry BOM and user formatting.
+        let mut original = vec![0xef, 0xbb, 0xbf];
+        original.extend(serde_json::to_vec(&settings.data)?);
+        fs::write(path, &original)?;
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(stamp)?;
+        for _ in 0..3 {
+            Settings::open(&dir)?.save()?;
+            assert_eq!(fs::read(path)?, original);
+            assert_eq!(fs::metadata(path)?.modified()?, stamp);
+        }
+        let mut edited = Settings::open(&dir)?;
+        edited.data["playerName"] = "Updated".into();
+        edited.save()?;
+        let loaded = Settings::open(&dir)?;
+        assert_eq!(loaded.data["playerName"], "Updated");
+        assert_eq!(loaded.data["futureOption"]["custom"], true);
+        assert_ne!(fs::metadata(path)?.modified()?, stamp);
+        fs::remove_file(path)?;
+        fs::remove_dir(path.parent().unwrap())?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
     fn disk_conflict() -> Result<()> {
         let dir = std::env::current_exe()?
             .parent()

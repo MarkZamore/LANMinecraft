@@ -76,17 +76,18 @@ jobs:
           $plan = Get-LauncherImpact -BaseCommit (Get-PublishedLauncherCommit)
           Write-Host $plan.Reason
           "rules=$([bool]$plan.RulesOnly)" >> $env:GITHUB_OUTPUT
-          "components=$($plan.RulesOnly -and $plan.Components)" >> $env:GITHUB_OUTPUT
+          "components=$([bool]$plan.Components)" >> $env:GITHUB_OUTPUT
+          "contracts=$([bool]$plan.Full)" >> $env:GITHUB_OUTPUT
 
-      - name: Setup Java for component rule validation
-        if: steps.scope.outputs.components == 'true'
+      - name: Setup Java for contract tests
+        if: steps.scope.outputs.components == 'true' || steps.scope.outputs.contracts == 'true'
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '25'
 
-      - name: Setup .NET for component rule validation
-        if: steps.scope.outputs.components == 'true'
+      - name: Setup .NET for contract tests
+        if: steps.scope.outputs.components == 'true' || steps.scope.outputs.contracts == 'true'
         uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
@@ -96,6 +97,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ../tools/Test-LauncherComponents.ps1
+
+      - name: Check shared release contracts without publishing
+        if: steps.scope.outputs.contracts == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & ../Program.Tests/Test-ReleaseImpact.ps1
+          & ../Program.Tests/Test-Launcher.ps1 -Profile Release -ResultsDirectory "$env:GITHUB_WORKSPACE/artifacts/agent-runs/rust-migration/trx"
+          if ($LASTEXITCODE) { throw 'Release contracts failed' }
 
       - name: Restore check dependencies
         if: steps.scope.outputs.rules != 'true'

@@ -302,6 +302,34 @@ pub fn cached_steam_catalog(mc: &Path, release: u32) -> Option<Value> {
         verified_cache(mc, release).or_else(|| installed_index(mc, release).map(|(_, doc)| doc))?;
     Some(doc["steamCatalog"].take())
 }
+// Only a fully materialized candidate can replace the last usable snapshot.
+async fn prepare_remote(
+    ctx: &Preparation<'_>,
+    raw: &str,
+    cache: &Path,
+    selected: &Path,
+    network_error: &mut Option<anyhow::Error>,
+) -> Result<Option<Components>> {
+    let Ok(doc) = parsed(raw, ctx.request.release) else {
+        return Ok(None);
+    };
+    ctx.request.check()?;
+    let digest = sha256(raw.as_bytes());
+    match materialize(ctx, raw, doc, selected, true).await {
+        Ok(c) => {
+            write_json(
+                cache,
+                &json!({"schemaVersion":1,"catalogJson":raw,"catalogSha256":digest}),
+            )?;
+            Ok(Some(c))
+        }
+        Err(error) => {
+            *network_error = Some(error);
+            Ok(None)
+        }
+    }
+}
+
 pub async fn prepare(ctx: &Preparation<'_>) -> Result<Components> {
     let name = ctx.request.name()?;
     let dir = safe_join(&ctx.launcher, Path::new("Components"))?;
@@ -319,20 +347,10 @@ pub async fn prepare(ctx: &Preparation<'_>) -> Result<Components> {
         if let Ok(Ok(bytes)) =
             tokio::time::timeout(Duration::from_secs(8), ctx.get(&remote, 8 << 20)).await
             && let Ok(raw) = String::from_utf8(bytes)
-            && let Ok(doc) = parsed(&raw, release)
+            && let Some(c) =
+                prepare_remote(ctx, &raw, &cache, &selected, &mut network_error).await?
         {
-            ctx.request.check()?;
-            let digest = sha256(raw.as_bytes());
-            match materialize(ctx, &raw, doc, &selected, true).await {
-                Ok(c) => {
-                    write_json(
-                        &cache,
-                        &json!({"schemaVersion":1,"catalogJson":raw,"catalogSha256":digest}),
-                    )?;
-                    return Ok(c);
-                }
-                Err(error) => network_error = Some(error),
-            }
+            return Ok(c);
         }
     }
     ctx.request.check()?;
@@ -678,3 +696,6 @@ mod tests {
 mod adapter_checks;
 #[cfg(test)]
 mod transport_checks;
+
+#[cfg(test)]
+mod launch_checks;

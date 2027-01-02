@@ -2,6 +2,8 @@
 use super::*;
 use std::{sync::Arc, time::Duration};
 
+mod parity;
+
 impl Ui {
     pub(crate) fn list_motion(&self) -> (f32, f32, f32) {
         let s = &self.scroll[4];

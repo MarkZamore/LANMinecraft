@@ -33,6 +33,8 @@ mod metadata;
 mod migration;
 #[cfg(all(test, reference_qa))]
 mod replay;
+#[cfg(test)]
+mod replies;
 mod sync;
 #[cfg(test)]
 mod tests;

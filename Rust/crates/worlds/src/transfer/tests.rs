@@ -459,3 +459,87 @@ fn legacy_forward_before_first_launch_keeps_both_proven_characters() {
     assert_eq!(Nbt::read(&src.join("level.dat")).unwrap(), first);
     assert_eq!(Nbt::read(&src.join(&file)).unwrap(), other);
 }
+
+#[test]
+fn prepare_timeout_releases_gate_and_removes_uncommitted_transaction() {
+    // Fail at the read after Preparing, without a wall-clock sleep or a Steam client.
+    #[derive(Default)]
+    struct SilentPeer(Vec<u8>);
+    impl Read for SilentPeer {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+    impl Write for SilentPeer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl lm_steam::file::FileIo for SilentPeer {}
+
+    let root = Sandbox::new();
+    let mut session = TransferSession::new(root.to_owned(), ctx(2, "1.20.1"));
+    session.confirm = Arc::new(|_, _, _| true);
+    let sender = ctx(1, "1.20.1");
+    let id = Uuid::new_v4().simple().to_string();
+    let mut stream = SilentPeer::default();
+    let error = receive_connected(
+        &mut stream,
+        sender.steam_id,
+        "Alice",
+        Header::new(&sender, "Prepare", &id, "Мир"),
+        &session,
+        |_| Ok(()),
+        |_, _| {},
+    )
+    .unwrap_err();
+    let ack: Ack = read_json(&mut &stream.0[..]).unwrap();
+    assert!(ack.ok && ack.transfer_id == id && ack.stage == "Preparing");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(!session.is_busy());
+    assert!(session.completed_world().is_none());
+    assert!(!root.join("Personal/Transfers").join(id).exists());
+    assert!(session.begin().is_ok());
+    assert!(journal::acquire(&root).is_ok());
+}
+
+#[test]
+fn zip_budgets_overflow_and_short_declarations_do_not_expand_to_full_data() {
+    let root = Sandbox::new();
+    let limit = i64::MAX as u64;
+    for (archive_bytes, extracted) in [(limit, 0), (limit / 2 + 1, 0), (1024, limit), (u64::MAX, 1)]
+    {
+        assert_eq!(
+            archive::enough_space(&root, archive_bytes, extracted)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    let path = root.join("world.zip");
+    let mut writer = zip::ZipWriter::new(File::create_new(&path).unwrap());
+    writer
+        .start_file(
+            "level.dat",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+    writer.write_all(&[42; 64 * 1024]).unwrap();
+    drop(writer.finish().unwrap());
+    let mut bytes = fs::read(&path).unwrap();
+    let directory = bytes.windows(4).rposition(|v| v == b"PK\x01\x02").unwrap();
+    for offset in [22, directory + 24] {
+        bytes[offset..offset + 4].copy_from_slice(&8u32.to_le_bytes());
+    }
+    fs::write(&path, bytes).unwrap();
+    let dest = root.join("stage");
+    assert!(archive::extract(&path, &dest, &mut |_, _| Ok(())).is_err());
+    if let Ok(m) = fs::metadata(dest.join("level.dat")) {
+        assert!(m.len() <= 8);
+    }
+}

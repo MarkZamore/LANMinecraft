@@ -14,6 +14,8 @@ use windows::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 mod previews;
+#[cfg(test)]
+mod tests;
 mod textbox;
 pub(crate) use textbox::Textbox;
 

@@ -25,10 +25,12 @@ $assertions = 0
 # Keep the visible reference installer out of normal and narrowed release runs.
 . "$PSScriptRoot/ReleaseProfile.ps1"
 $standard = @(Read-ReleaseSelectors)
+$contracts = @(Read-ReleaseContracts $standard)
+if ($contracts.Count -ne 77) { throw "Unexpected number of retained contracts." }
 $rulesData = Import-PowerShellDataFile "$PSScriptRoot/ReleaseImpactRules.psd1"
 $excluded = '^Minecraft\.Tests\.(NativePortableHostTests|DesktopBootstrapCacheTests|RenderingStartupTests|FunctionalAuditTests|PortableRuntimeCacheTests|PowerShellChildEnvironmentTests)\.'
 if ($standard -match $excluded) { throw 'Reference installer in ordinary Release profile.' }
-foreach ($method in $rulesData.Always) {
+foreach ($method in @($rulesData.Always) + @($rulesData.Suites.Values | ForEach-Object { $_.Methods })) {
     if ("Minecraft.Tests.$method" -cnotin $standard) { throw "Missing mandatory selector: $method" }
 }
 $handoff = Get-Command (Join-Path $repositoryRoot 'Rust/crates/bootstrap/tests/Test-UpdateMigration.ps1')
@@ -86,19 +88,19 @@ $rules = @'
     Suites = @{
         Ui = @{
             DependsOn = @('Layout')
-            Methods = @('WindowCanvasTests.TheLayout_KeepsTwoColumnsAndEveryExpandedControlReachable')
+            Methods = @('ReleaseWorkflowTests.PublicationRequiresScanEvidenceForTheStagedExecutable')
         }
         Layout = @{
             DependsOn = @('Tokens')
-            Methods = @('WindowCanvasTests.TheExternalScrollbar_SpansPlayAndBodyAndScrollsOnlyTheBody')
+            Methods = @('ReleaseWorkflowTests.BuildCreatesFullUpdateBeforeStaging_AndPublishUsesThatArtifact')
         }
         Tokens = @{
             DependsOn = @()
-            Methods = @('DesignTokensTests.AppXaml_DefinesEveryTokenDesignMdNames_AndNoOthers')
+            Methods = @('ChangelogTests.SourceChangelog_IsCompleteAndNewestFirst')
         }
         Status = @{
             DependsOn = @('Tokens')
-            Methods = @('WindowCanvasTests.SteamStatus_RemainsReadableAndAlignedWithTheChangelog')
+            Methods = @('ReleaseWorkflowTests.TheDependencyAudit_IsPartOfEveryRestore')
         }
         History = @{
             DependsOn = @()
@@ -117,10 +119,10 @@ $rules = @'
 }
 '@
 $always = 'ChangelogTests.EveryVersion_IsTwoShortSentences'
-$tokens = 'DesignTokensTests.AppXaml_DefinesEveryTokenDesignMdNames_AndNoOthers'
-$layout = 'WindowCanvasTests.TheExternalScrollbar_SpansPlayAndBodyAndScrollsOnlyTheBody'
-$ui = 'WindowCanvasTests.TheLayout_KeepsTwoColumnsAndEveryExpandedControlReachable'
-$status = 'WindowCanvasTests.SteamStatus_RemainsReadableAndAlignedWithTheChangelog'
+$tokens = 'ChangelogTests.SourceChangelog_IsCompleteAndNewestFirst'
+$layout = 'ReleaseWorkflowTests.BuildCreatesFullUpdateBeforeStaging_AndPublishUsesThatArtifact'
+$ui = 'ReleaseWorkflowTests.PublicationRequiresScanEvidenceForTheStagedExecutable'
+$status = 'ReleaseWorkflowTests.TheDependencyAudit_IsPartOfEveryRestore'
 $uiMethods = @($always, $tokens, $layout, $ui)
 
 New-Item -ItemType Directory -Path $runRoot | Out-Null

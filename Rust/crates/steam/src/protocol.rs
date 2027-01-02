@@ -101,6 +101,14 @@ pub fn write_json(stream: &mut impl Write, value: &(impl Serialize + ?Sized)) ->
 mod tests {
     use super::*;
     #[test]
+    fn protocol_requires_a_positive_supported_version() {
+        assert!(!compatible(0));
+        assert!(compatible(1));
+        assert!(compatible(PROTOCOL_VERSION));
+        assert!(!compatible(PROTOCOL_VERSION + 1));
+    }
+
+    #[test]
     fn invalid_lengths_do_not_allocate() {
         for n in [0_u32, MAX_JSON_FRAME as u32 + 1, u32::MAX] {
             assert_eq!(

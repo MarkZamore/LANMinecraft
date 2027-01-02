@@ -20,7 +20,7 @@ if ($WithAdapters -and $Profile -ne 'Release') { throw '-WithAdapters is support
 if ($ReleaseImpactPlan -and ($Profile -ne 'Release' -or $WithAdapters)) {
     throw '-ReleaseImpactPlan requires -Profile Release without -WithAdapters.'
 }
-$caseBudget = if ($WithAdapters) { 783 } else { 709 }
+$caseBudget = if ($WithAdapters) { 154 } else { 93 }
 
 function Invoke-Dotnet([string[]]$DotnetArguments) {
     & dotnet @DotnetArguments
@@ -115,12 +115,19 @@ function Assert-ReleaseResults([string]$TrxPath, [string[]]$Selectors, [int]$Cas
     }
     $missing = @($Selectors | Where-Object { -not $resolved.Contains($_) })
     if ($missing.Count -ne 0) { throw ('Unresolved release selectors: ' + ($missing -join ', ')) }
+    $ran = [Collections.Generic.HashSet[string]]::new([string[]]$results.testName, [StringComparer]::Ordinal)
+    foreach ($row in $contracts) {
+        if ($expected.Contains($row.Method) -and !$ran.Contains($row.Case)) {
+            throw "Missing audited case $($row.Case)"
+        }
+    }
     return [pscustomobject]@{ Passed = $results.Count; Selectors = $Selectors.Count; Profile = 'Release' }
 }
 
 $impact = $null
 if ($Profile -eq 'Release' -or $ValidateTrx) {
     $selectors = @(Read-ReleaseSelectors)
+    $contracts = @(Read-ReleaseContracts $selectors)
     if ($ReleaseImpactPlan) {
         $impact = Read-ReleaseImpactPlan $ReleaseImpactPlan $selectors
         if ($null -ne $impact) {

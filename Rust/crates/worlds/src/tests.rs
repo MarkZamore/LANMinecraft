@@ -293,13 +293,22 @@ fn legacy_unassigned_player_never_belongs_to_recipient() {
     let mut m = read_metadata(&p).unwrap().unwrap();
     m.legacy_host_steam_id64.clear();
     json(&p.join(METADATA), &m).unwrap();
+    let named = p.join("players/OldNick.dat");
+    let unknown = Nbt::default().encode().unwrap();
+    atomic(&named, &unknown).unwrap();
     prepare_launch(&root, &root.join("game"), &a).unwrap();
     let files = children(&p.join("players")).unwrap();
-    assert_eq!(files.len(), 1);
-    assert!(filename(&files[0]).unwrap().starts_with("unassigned-"));
+    assert_eq!(files.len(), 2);
+    assert_eq!(fs::read(named).unwrap(), unknown);
+    assert!(
+        files
+            .iter()
+            .any(|file| filename(file).unwrap().starts_with("unassigned-"))
+    );
     assert!(!p.join("playerdata").exists());
     let manifest: serde_json::Value = read_json(&p.join(PLAYERS)).unwrap();
-    assert_eq!(manifest["unassignedFiles"].as_array().unwrap().len(), 1);
+    assert_eq!(manifest["unassignedFiles"].as_array().unwrap().len(), 2);
+    assert!(manifest["players"].as_array().unwrap().is_empty());
 }
 #[test]
 fn nested_old_only_and_corrupt_primary() {
@@ -345,6 +354,7 @@ fn unreadable_schema_is_never_replaced() {
     let p = world(&root, &c, "world");
     let future = br#"{"schemaVersion":99}"#;
     fs::write(p.join(METADATA), future).unwrap();
+    assert!(read_metadata(&p).is_err_and(|error| error.to_string().contains("Обновите лаунчер")));
     list_worlds(&root, Some(&c)).unwrap();
     assert!(prepare_launch(&root, &root.join("game"), &c).is_err());
     assert_eq!(fs::read(p.join(METADATA)).unwrap(), future)
@@ -816,4 +826,136 @@ fn restart_after_abrupt_process_exit_and_portable_move() {
     assert!(!p.join("playerdata/new.dat").exists());
     assert!(!root.join("current").exists());
     recover(&next).unwrap();
+}
+
+#[test]
+fn legacy_unassigned_manifest_paths_are_exact_and_tampering_is_rejected() {
+    let root = Sandbox::new();
+    let owner = ctx(1, "1.6.4");
+    let p = world(&root, &owner, "Мир");
+    let stats = p.join("stats/OldNick.json");
+    atomic(&stats, b"123").unwrap();
+    prepare_launch(&root, &root.join("game"), &owner).unwrap();
+    let manifest = p.join(PLAYERS);
+    let original: serde_json::Value = read_json(&manifest).unwrap();
+    let mut data = original.clone();
+    let entries = data["unassignedFiles"].as_array_mut().unwrap();
+    let index = entries
+        .iter()
+        .position(|f| f["path"] == "stats/OldNick.json")
+        .unwrap();
+    for alias in [
+        "stats/../stats/OldNick.json",
+        "stats/./OldNick.json",
+        "stats//OldNick.json",
+        r"stats\OldNick.json",
+        "stats/OldNick.json.",
+    ] {
+        data["unassignedFiles"][index]["path"] = alias.into();
+        json(&manifest, &data).unwrap();
+        assert!(validate_manifest(&p).is_err(), "{alias}");
+        assert_eq!(fs::read(&stats).unwrap(), b"123");
+    }
+    json(&manifest, &original).unwrap();
+    validate_manifest(&p).unwrap();
+    atomic(&stats, b"124").unwrap();
+    assert!(validate_manifest(&p).is_err());
+}
+
+#[test]
+fn legacy_profile_links_never_expose_external_data() {
+    for name in ["players", "stats"] {
+        let root = Sandbox::new();
+        let owner = ctx(1, "1.6.4");
+        let p = world(&root, &owner, "Old");
+        let before = hash(&p.join("level.dat")).unwrap();
+        let outside = root.join("outside");
+        atomic(&outside.join("personal.dat"), b"sentinel").unwrap();
+        let link = p.join(name);
+        saves::create_junction(&link, &outside).unwrap();
+        let result = prepare_launch(&root, &root.join("game"), &owner);
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+        #[cfg(not(windows))]
+        fs::remove_file(link).unwrap();
+        assert!(result.is_err());
+        assert_eq!(hash(&p.join("level.dat")).unwrap(), before);
+        assert_eq!(fs::read(outside.join("personal.dat")).unwrap(), b"sentinel");
+        assert_eq!(children(&outside).unwrap().len(), 1);
+        assert!(!p.join(PLAYERS).exists());
+    }
+}
+
+#[test]
+fn nested_handover_preserves_stats_and_requires_unlocked_complete_world() {
+    let root = Sandbox::new();
+    let a = ctx(1, "26.3");
+    let b = ctx(2, "26.3");
+    let p = world(&root, &a, "Nested");
+    let game = root.join("game");
+    let stats = p.join(format!("players/stats/{}.json", a.minecraft_uuid()));
+    let original = fs::read(p.join("level.dat")).unwrap();
+    let generation = p.join("data/minecraft/world_gen_settings.dat");
+    let backup = p.join(nbt::BACKUP);
+    atomic(&stats, b"123").unwrap();
+    atomic(&backup, b"keep").unwrap();
+    let donor = fs::read(&generation).unwrap();
+    fs::remove_file(&generation).unwrap();
+    assert!(prepare_launch(&root, &game, &b).is_err());
+    assert_eq!(fs::read(&backup).unwrap(), b"keep");
+    atomic(&generation, &donor).unwrap();
+    atomic(&p.join("session.lock"), b"busy").unwrap();
+    let lock = lock_closed(&p).unwrap().unwrap();
+    assert!(prepare_launch(&root, &game, &b).is_err());
+    drop(lock);
+    assert_eq!(fs::read(p.join("level.dat")).unwrap(), original);
+    assert_eq!(fs::read(&backup).unwrap(), b"keep");
+    prepare_launch(&root, &game, &b).unwrap();
+    validate_manifest(&p).unwrap();
+    assert_eq!(fs::read(&stats).unwrap(), b"123");
+    assert_eq!(fs::read(&generation).unwrap(), donor);
+    let manifest = p.join(PLAYERS);
+    let original: serde_json::Value = read_json(&manifest).unwrap();
+    let canonical = format!("players/stats/{}.json", a.minecraft_uuid());
+    let mut data = original.clone();
+    let entry = data["players"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .flat_map(|player| player["files"].as_array_mut().unwrap())
+        .find(|f| f["path"] == canonical)
+        .unwrap();
+    entry["path"] = canonical.replace("players/", "players/./").into();
+    json(&manifest, &data).unwrap();
+    assert!(validate_manifest(&p).is_err());
+    json(&manifest, &original).unwrap();
+    atomic(&stats, b"124").unwrap();
+    assert!(validate_manifest(&p).is_err());
+}
+
+#[test]
+fn account_handover_round_trips_an_emoji_in_the_world_name() {
+    let root = Sandbox::new();
+    let a = ctx(1, "1.20.1");
+    let b = ctx(2, "1.20.1");
+    let p = world(&root, &a, "Мир😀");
+    let path = p.join("level.dat");
+    let mut level = Nbt::read(&path).unwrap();
+    let mut payload = vec![0, 6];
+    payload.extend_from_slice(b"\xed\xa0\xbd\xed\xb8\x80");
+    let name = Tag::Value(8, payload);
+    level
+        .root
+        .ensure_group("Data")
+        .unwrap()
+        .set("LevelName", name.clone());
+    atomic(&path, &level.encode().unwrap()).unwrap();
+    for current in [&b, &a] {
+        prepare_launch(&root, &root.join("game"), current).unwrap();
+        let saved = Nbt::read(&path).unwrap();
+        assert_eq!(
+            saved.root.group("Data").unwrap().unwrap().get("LevelName"),
+            Some(&name)
+        );
+    }
 }

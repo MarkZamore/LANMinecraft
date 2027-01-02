@@ -1,9 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Compact universal adapter contracts: shared integrity/identity; mapped Forge/NeoForge;
-     named modern runtime; Fabric/intermediary; native LAN/discovery/chunks; Java.
-     Exact selectors avoid class-wide expansion; theory row counts remain reviewed.
-     Historical compatibility matrix remains unchanged in AdaptersFull.runsettings.
-     Pending Legacy Fabric tests are added only when their universal source is merged. -->
 <RunSettings>
   <RunConfiguration>
     <TestCaseFilter>FullyQualifiedName=Minecraft.Tests.IdentityAdapterAsmPackagingTests.VendoredAsmArtifacts_MatchPinnedBytes|
@@ -27,13 +22,6 @@
       FullyQualifiedName=Minecraft.Tests.ForgeHandshakeAdapterTests.ConcurrentAcknowledgement_PreservesPendingMessagesAndRejectsUnsupportedBytecode|
       FullyQualifiedName=Minecraft.Tests.ForgeHandshakeAdapterTests.Selection_UsesOnlyTheSelectedForgeLoader|
       FullyQualifiedName=Minecraft.Tests.ForgeHandshakeAdapterTests.IndependentLoaderProof_NeverEnablesIdentityOrAcceptsAFailedProof|
-      FullyQualifiedName=Minecraft.Tests.IdentityAdapterDiscoveryFallbackTests.ClientAliasCollisionWithPublisher_CannotBypassPublisherVerification|
-      FullyQualifiedName=Minecraft.Tests.IdentityAdapterDiscoveryFallbackTests.FailedClientList_PreservesOnlyIndependentlyReverifiedLoginAndHostPublication|
-      FullyQualifiedName=Minecraft.Tests.IdentityAdapterDiscoveryFallbackTests.RemainingNativeFailure_RefusesThePartialCandidate|
-      FullyQualifiedName=Minecraft.Tests.IdentityAdapterDiscoveryFallbackTests.LoginFailure_IsNeverDowngradedAsAnOptionalBrowserFailure|
-      FullyQualifiedName=Minecraft.Tests.IdentityAdapterDiscoveryFallbackTests.ClientAliasCollisionWithLogin_CannotBypassLoginVerification|
-      FullyQualifiedName=Minecraft.Tests.IdentityPreflightDiagnosticsTests.EmptyNativeFailure_PreservesWindowsStatusAndNamesTheMissingOutput|
-      FullyQualifiedName=Minecraft.Tests.IdentityPreflightDiagnosticsTests.JavaRefusal_KeepsBoundedDiagnosticTailAndItsDistinctExitCode|
       FullyQualifiedName=Minecraft.Tests.IdentityAdapterTransportCacheTests.PartialClientDiscoveryFailure_IsRetriedOnTheNextLaunch|
       FullyQualifiedName=Minecraft.Tests.IdentityAdapterSteamDiscoveryTests.Forge1201Discovery_UsesBothRuntimeNamesAndTheExactJoinDescriptor|
       FullyQualifiedName=Minecraft.Tests.IdentityAdapterSteamDiscoveryTests.DiscoveryVersion_FollowsTheReviewedPlatformTransport|
@@ -54,14 +42,7 @@
       FullyQualifiedName=Minecraft.Tests.WindowTitleMappingServiceTests.OlderNeoForge_UsesExactPatchedLoaderClient|
       FullyQualifiedName=Minecraft.Tests.WindowTitleMappingServiceTests.Named26Runtime_UsesExactPatchedLoaderOutputWithoutMappings|
       FullyQualifiedName=Minecraft.Tests.WindowTitleMappingServiceTests.IntermediaryRuntime_UsesItsMappedFactoryAndExactNativePreflightTarget|
-      FullyQualifiedName=Minecraft.Tests.JavaRuntimeCatalogTests.EveryRuntimeKeepsItsOwnFolders|
-      FullyQualifiedName=Minecraft.Tests.SteamTransportModTests.MissingMod_IsDownloadedVerifiedAndInstalled|
-      FullyQualifiedName=Minecraft.Tests.SteamTransportModTests.SupersededBuild_IsReplacedOnlyAfterVerifiedInstall|
-      FullyQualifiedName=Minecraft.Tests.SteamTransportModTests.AncestorJunction_CannotRedirectManagedCacheOrInstanceWrites|
-      FullyQualifiedName=Minecraft.Tests.JavaRuntimeCatalogTests.AMinecraftAsksForTheJavaItWasBuiltAgainst|
       FullyQualifiedName=Minecraft.Tests.PortableIdentityRegistryTests.TheAdapter_ReadsAllThreeFieldsTheLauncherWrites|
-      FullyQualifiedName=Minecraft.Tests.PortableIdentityRegistryTests.AName_TwoAccountsBothAnswerTo_IsNotClaimedByEither|
-      FullyQualifiedName=Minecraft.Tests.PortableIdentityRegistryTests.AGuestsLine_AlsoNamesWhatTheSteamTunnelWouldCallThem|
       FullyQualifiedName=Minecraft.Tests.PortableSkinSignatureTests.TheAdapter_LowersTheDemandForItsOwnSkinsOnly|
       FullyQualifiedName=Minecraft.Tests.PortableSkinSignatureTests.TheFlagIsLowered_OnlyWhereThereIsOneToLower|
       FullyQualifiedName=Minecraft.Tests.SteamTransportModTests.EveryCataloguedBuild_MatchesTheUpstreamRelease|

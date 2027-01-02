@@ -780,6 +780,19 @@ mod tests {
             let n = row["gb"].as_u64().unwrap() as u32;
             assert_eq!(row["xms"], xms(n));
             let flags = heap_flags(n);
+            let unlock = flags
+                .iter()
+                .position(|flag| flag == "-XX:+UnlockExperimentalVMOptions")
+                .unwrap();
+            for name in ["-XX:G1NewSizePercent=", "-XX:G1MaxNewSizePercent="] {
+                assert!(
+                    unlock
+                        < flags
+                            .iter()
+                            .position(|flag| flag.starts_with(name))
+                            .unwrap()
+                );
+            }
             for (idx, key) in [(4, "minYoung"), (5, "maxYoung"), (6, "g1Region")] {
                 assert!(flags[idx].contains(&format!("={}", row[key])));
             }
@@ -797,6 +810,58 @@ mod tests {
         assert_eq!(v["expected"], serde_json::json!(argv));
         assert!(merge(vec!["a".into(), "a".into()], "a", vec![]).is_err());
     }
+    #[test]
+    fn merge_preserves_option_values_and_rejects_ambiguous_commands() {
+        let args = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        for flag in ["-jar", "-m", "--module"] {
+            let base = args(&[
+                "-classpath",
+                "-Dkey=cp",
+                "-Dkey=original",
+                flag,
+                "main",
+                "-Dkey=game",
+            ]);
+            let extra = args(&["--add-opens", "-Dkey=value", "-Dkey=earlier", "-Dkey=last"]);
+            assert_eq!(
+                merge(base, "main", extra).unwrap(),
+                [
+                    "-classpath",
+                    "-Dkey=cp",
+                    "--add-opens",
+                    "-Dkey=value",
+                    "-Dkey=last",
+                    flag,
+                    "main",
+                    "-Dkey=game"
+                ]
+            );
+        }
+        for values in [vec!["other"], vec!["main", "main"], vec!["-cp", "main"]] {
+            assert!(merge(args(&values), "main", args(&["-Dtest=true"])).is_err());
+        }
+        assert!(merge(args(&["main"]), "main", args(&["--module-path"])).is_err());
+    }
+
+    #[test]
+    fn short_java8_and_explicit_expansion_stay_direct() -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let scratch = OwnedPath::directory(exe.parent().unwrap(), "argfile")?;
+        for flag in ["@user.args", "--disable-@files"] {
+            for major in [8, 17] {
+                let mut args = vec![flag.to_owned(), "main".into(), "--game".into()];
+                let original = args.clone();
+                assert!(arg_file(&scratch.0, &exe, &mut args, major, "main", false)?.is_none());
+                assert_eq!(args, original);
+                args.push("a".repeat(33000));
+                assert!(arg_file(&scratch.0, &exe, &mut args, major, "main", false).is_err());
+                assert_eq!(args[0], flag);
+                assert!(!scratch.0.join("LaunchArguments").exists());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn quotes_windows_prefix_without_losing_arguments() {
         assert_eq!(windows_len(""), 2);

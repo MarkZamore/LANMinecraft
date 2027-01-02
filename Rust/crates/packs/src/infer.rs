@@ -113,10 +113,11 @@ impl Catalogs<'_> {
             } else {
                 "https://meta.quiltmc.org/v3/versions/loader/"
             };
-            let raw = self
-                .http
-                .get(&format!("{endpoint}{game}"), LIMIT, self.cancel)
-                .await?;
+            let url = format!("{endpoint}{game}");
+            let request = self.http.get(&url, LIMIT, self.cancel);
+            #[cfg(test)]
+            let request = crate::replies::recorded_or(&url, request);
+            let raw = request.await?;
             let doc: Vec<Value> = parse(&raw)?;
             for item in doc {
                 let loader = &item["loader"];
@@ -314,7 +315,10 @@ impl Catalogs<'_> {
             !families.is_empty(),
             "Моды требуют несовместимые загрузчики или не задают версию Minecraft."
         );
-        let bytes = self.http.get(MC, LIMIT, self.cancel).await?;
+        let request = self.http.get(MC, LIMIT, self.cancel);
+        #[cfg(test)]
+        let request = crate::replies::recorded_or(MC, request);
+        let bytes = request.await?;
         let index: Value = parse(&bytes)?;
         let mut games: Vec<_> = index["versions"]
             .as_array()

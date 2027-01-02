@@ -7,8 +7,8 @@ pub(super) async fn fetch(source: &Source, http: &Http, cancel: &AtomicBool) -> 
     for _ in 0..3 {
         check(cancel)?;
         let url = fresh(&source.url("pack-manifest.json")?);
-        #[cfg(all(test, reference_qa))]
-        if let Some(raw) = replay::response(&url).await? {
+        #[cfg(test)]
+        if let Some(raw) = replies::response(&url).await? {
             return Manifest::decode(&raw);
         }
         match tokio::time::timeout(Duration::from_secs(30), http.get(&url, LIMIT, cancel)).await {
@@ -352,8 +352,8 @@ impl Job<'_> {
         asset: &Asset,
         progress: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<()> {
-        #[cfg(all(test, reference_qa))]
-        if let Some(bytes) = replay::response(url).await? {
+        #[cfg(test)]
+        if let Some(bytes) = replies::response(url).await? {
             ensure!(asset.size_bytes == bytes.len() as u64 && eq(&sha(&bytes), &asset.sha256));
             write_atomic(jar, &bytes)?;
             progress(bytes.len() as u64);

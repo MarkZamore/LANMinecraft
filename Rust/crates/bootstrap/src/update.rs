@@ -95,6 +95,21 @@ mod tests {
     use super::*;
     pub(super) const RELEASE: &[u8] = br#"{"schemaVersion":2,"commitSha":"13a16b2739cf795f89da60c3210c936dc27066c1","releaseNumber":574,"version":"574","publishedAtUtc":"2027-01-01T11:37:59Z","assetName":"LANMinecraft.exe","sha256":"a4ea08771556f7af25b49e28bca39acae360863f99d37c9d95594b9ddf10eb46","sizeBytes":14763520}"#;
     #[test]
+    fn manifest_round_trip_preserves_public_identity_and_drops_unknown_fields() -> Result<()> {
+        let mut document: serde_json::Value = serde_json::from_slice(RELEASE)?;
+        let expected = document.clone();
+        document["deltaPatches"] = serde_json::json!([{"assetName": "unused.patch"}]);
+        let serialized = serde_json::to_vec(&document)?;
+        let manifest = Manifest::parse(&[b"\xef\xbb\xbf", serialized.as_slice()].concat())?;
+        assert_eq!(serde_json::to_value(&manifest)?, expected);
+        assert_eq!(manifest.asset_name, "LANMinecraft.exe");
+        assert_eq!(manifest.schema_version, 2);
+        assert!(!manifest.available(&format!(" {} ", manifest.commit_sha)));
+        assert!(Manifest::parse(&vec![b' '; (1 << 20) + 1]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn release_manifest_validates_identity_and_ignores_extra_fields() {
         let mut json: serde_json::Value = serde_json::from_slice(RELEASE).unwrap();
         json["delta"] = serde_json::json!({"ignored":true});

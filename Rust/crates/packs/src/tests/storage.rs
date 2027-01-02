@@ -1,4 +1,6 @@
 use super::*;
+mod catalog_contracts;
+mod sync_contracts;
 
 struct Sandbox {
     library: Library,

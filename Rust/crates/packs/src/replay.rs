@@ -1,10 +1,12 @@
 //! Local comparison with the published 558 DLL. This module and both
 //! transport hooks are absent from all launcher builds.
 use super::*;
+pub(crate) use crate::replies::with_responses;
+use crate::replies::{FIXTURE, Replies};
 #[cfg(matrix_qa)]
 mod archives;
 #[cfg(matrix_qa)]
-mod matrix;
+pub(crate) mod matrix;
 mod parallel;
 use lm_io::Limits;
 use std::{
@@ -19,49 +21,6 @@ use windows_sys::Win32::{
     },
 };
 
-struct Replies {
-    bytes: HashMap<String, Arc<Vec<u8>>>,
-    n: AtomicU64,
-    total: AtomicU64,
-    delay: Duration,
-}
-tokio::task_local! {static FIXTURE:Replies;}
-
-pub(super) async fn with_responses<T>(
-    bytes: HashMap<String, Arc<Vec<u8>>>,
-    operation: impl Future<Output = T>,
-) -> (T, u64) {
-    let replies = Replies {
-        bytes,
-        n: 0.into(),
-        total: 0.into(),
-        delay: Duration::ZERO,
-    };
-    FIXTURE
-        .scope(replies, async {
-            let value = operation.await;
-            (value, FIXTURE.with(|r| r.n.load(Ordering::Relaxed)))
-        })
-        .await
-}
-
-pub(super) async fn response(url: &str) -> Result<Option<Arc<Vec<u8>>>> {
-    let key = url.split('?').next().unwrap_or(url);
-    #[cfg(matrix_qa)]
-    if let Some(result) = matrix::intercept(key) {
-        return result;
-    }
-    let Ok((bytes, delay)) = FIXTURE.try_with(|r| (r.bytes.get(key).cloned(), r.delay)) else {
-        return Ok(None);
-    };
-    let bytes = bytes.with_context(|| format!("Запрос вне записи {key}"))?;
-    tokio::time::sleep(delay).await;
-    FIXTURE.with(|r| {
-        r.n.fetch_add(1, Ordering::Relaxed);
-        r.total.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-    });
-    Ok(Some(bytes))
-}
 fn measure() -> Result<(u64, u64, u64)> {
     let mut times = [FILETIME::default(); 4];
     let mut mem = PROCESS_MEMORY_COUNTERS_EX::default();

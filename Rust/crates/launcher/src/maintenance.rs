@@ -1113,6 +1113,34 @@ mod tests {
         assert_eq!(s.sweep().entries(&dir).unwrap(), [arbitrary]);
     }
     #[test]
+    fn only_expired_idle_atomic_files_are_removed() -> Result<()> {
+        let s = Stand::new();
+        for base in ["", "Personal/", "Launcher/"] {
+            let temp = |id: &str| s.put(&format!("{base}.draft.{id}.tmp"), b"draft");
+            let abandoned = temp(&fresh());
+            let recent = temp(&fresh());
+            let held = temp(&fresh());
+            let manual = temp("mine");
+            for path in [&abandoned, &held, &manual] {
+                File::options()
+                    .write(true)
+                    .open(path)?
+                    .set_modified(UNIX_EPOCH)?;
+            }
+            let lock = File::options().read(true).share_mode(0).open(&held)?;
+            s.sweep().stale()?;
+            assert!(!abandoned.exists());
+            drop(lock);
+            assert_eq!(fs::read(&held)?, b"draft");
+            s.sweep().stale()?;
+            assert!(!held.exists());
+            for path in [recent, manual] {
+                assert_eq!(fs::read(path)?, b"draft");
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn held_log_and_orphaned_update_journal_preserve_their_inputs() {
         let s = Stand::new();
         let p = s.put("Personal/Logs/logs.log", b"held");
@@ -1218,6 +1246,47 @@ mod tests {
         for file in [a, b, c, d, e] {
             assert!(file.is_file());
         }
+    }
+    #[test]
+    fn leased_pack_is_deferred_while_independent_steps_finish_then_retried() -> Result<()> {
+        let s = Stand::new();
+        prestart(&s.mc)?;
+        let catalog = lm_packs::Library::new(s.mc.parent().unwrap())?.cached_catalog()?;
+        let busy = &catalog.packs[0].relative_path;
+        let free = &catalog.packs[1].relative_path;
+        for pack in [busy, free] {
+            s.put(&format!("Packs/{pack}/mine.txt"), b"keep");
+        }
+        let lease = lm_packs::maintenance_lease(&s.mc, busy)?;
+        let stale = s.put("Launcher/standalone-jvmargs.txt", b"legacy");
+        let checkpoint = s.mc.join(CHECKPOINT);
+        let mut steps = Vec::new();
+        let warnings = maintain_with_progress(&s.mc, &s.stop, |p| steps.push(p))?;
+        assert!(warnings.iter().any(|w| w.contains(busy)));
+        assert!(!stale.exists() && !steps.contains(&100));
+        let state: Progress = serde_json::from_slice(&fs::read(&checkpoint)?)?;
+        assert!(state.deferred_packs.contains(busy));
+        assert!(state.completed_steps.contains(&format!("pack:{free}")));
+        assert!(!state.completed_steps.contains(&format!("pack:{busy}")));
+        drop(lease);
+        steps.clear();
+        assert!(
+            maintain_with_progress(&s.mc, &s.stop, |p| {
+                if p == 100 {
+                    assert!(!checkpoint.exists());
+                }
+                steps.push(p);
+            })?
+            .is_empty()
+        );
+        assert_eq!(steps.last(), Some(&100));
+        for pack in [busy, free] {
+            assert_eq!(
+                fs::read(s.mc.join("Packs").join(pack).join("mine.txt"))?,
+                b"keep"
+            );
+        }
+        Ok(())
     }
     #[test]
     fn stops_at_checkpoints_and_resumes_completed_steps() {

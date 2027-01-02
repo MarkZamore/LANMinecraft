@@ -22,5 +22,6 @@ zip.workspace = true
 
 [dev-dependencies]
 flate2 = "1"
+junction = "1"
 lm-packs = { path = "../packs" }
 windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_Debug"] }

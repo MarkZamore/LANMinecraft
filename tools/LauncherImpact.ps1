@@ -36,7 +36,7 @@ function Get-LauncherImpact {
                 Write-Host "Verified CI-only prefix through $verified"
             }
         }
-        $components = [bool]($diff -cmatch '^[AM]\ttools/components-test-lock\.json$')
+        $components = [bool]($diff -cmatch '^[AM]\t(tools/(components-test-lock\.json|Test-LauncherComponents\.ps1)|Program\.Tests/Adapters(Full)?\.runsettings)$')
         $dirs = @()
         $files = @()
         foreach ($row in $diff) {

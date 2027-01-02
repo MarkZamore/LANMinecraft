@@ -60,12 +60,12 @@ jobs:
           $impact = Get-LauncherImpact -BaseCommit $baseCommit
           Write-Host $impact.Reason
           "components=$([bool]$impact.Components)" >> $env:GITHUB_OUTPUT
-          "legacy=$($impact.Full -or $impact.Components)" >> $env:GITHUB_OUTPUT
+          "contracts=$($impact.Full -or $impact.Components)" >> $env:GITHUB_OUTPUT
           "standard=$($impact.Full)" >> $env:GITHUB_OUTPUT
           "base=$baseCommit" >> $env:GITHUB_OUTPUT
 
       - name: Find .NET
-        if: steps.selection.outputs.legacy == 'true'
+        if: steps.selection.outputs.contracts == 'true'
         id: dotnet
         shell: pwsh
         run: |
@@ -83,20 +83,20 @@ jobs:
           "preinstalled=$answer" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Setup .NET
-        if: steps.selection.outputs.legacy == 'true' && steps.dotnet.outputs.preinstalled != 'true'
+        if: steps.selection.outputs.contracts == 'true' && steps.dotnet.outputs.preinstalled != 'true'
         uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
 
       - name: Setup Java
-        if: steps.selection.outputs.legacy == 'true'
+        if: steps.selection.outputs.contracts == 'true'
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '25'
 
       - name: Restore verification projects
-        if: steps.selection.outputs.legacy == 'true'
+        if: steps.selection.outputs.contracts == 'true'
         shell: pwsh
         run: |
           dotnet restore Program.Tests/Program.Tests.csproj -p:IncludeRenderingProbe=false -r win-x64 -p:Configuration=Debug
@@ -117,7 +117,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ./tools/Test-LauncherComponents.ps1
 
-      - name: Run Release tests
+      - name: Check shared release contracts
         if: steps.selection.outputs.standard == 'true'
         shell: pwsh
         env:

@@ -17,7 +17,7 @@ struct Gate {
     requests: AtomicU64,
 }
 tokio::task_local! {static GATE:Gate;}
-pub(super) fn intercept(key: &str) -> Option<Result<Option<Arc<Vec<u8>>>>> {
+pub(crate) fn intercept(key: &str) -> Option<Result<Option<Arc<Vec<u8>>>>> {
     GATE.try_with(|g| {
         if key == g.url {
             return Ok(Some(g.manifest.clone()));

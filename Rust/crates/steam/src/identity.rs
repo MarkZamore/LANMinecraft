@@ -270,6 +270,42 @@ mod tests {
     }
 
     #[test]
+    fn legacy_registry_preserves_keys_and_encodes_delimiters_on_rename() {
+        for value in [BASE + 1, 76561198000000001, BASE + u32::MAX as u64] {
+            let id = SteamId::new(value).unwrap();
+            let key = legacy_name(id);
+            assert_eq!(key.len(), 14);
+            assert!(valid_nickname(&key));
+            assert_eq!(legacy_steam_id(&key), Some(id));
+        }
+        for invalid in ["szzzzzzzzzzzzz", "s0000000000000"] {
+            assert_eq!(legacy_steam_id(invalid), None);
+        }
+
+        let first = SteamId::new(BASE + 1).unwrap();
+        let second = SteamId::new(BASE + 2).unwrap();
+        let mut registry = IdentityRegistry::default();
+        registry.remember(first, "SameName");
+        registry.remember(second, "SameName");
+        assert!(registry.contents().0.is_empty());
+        for name in ["Renamed", "Игрок", "Игрок|друг", "Old Name"] {
+            registry.remember(first, name);
+            let (modern, legacy) = registry.contents();
+            assert_eq!(legacy.lines().count(), 2);
+            for (line, (id, display)) in legacy.lines().zip([(first, name), (second, "SameName")]) {
+                let fields: Vec<_> = line.split('|').collect();
+                assert_eq!(fields.len(), 4);
+                assert_eq!(fields[0], id.to_string());
+                assert_eq!(fields[1], legacy_name(id));
+                assert_eq!(STANDARD.decode(fields[2]).unwrap(), display.as_bytes());
+                assert_eq!(fields[3], minecraft_uuid(id));
+            }
+            assert_eq!(modern.contains(&minecraft_uuid(first)), !name.contains('|'));
+            assert!(modern.contains(&minecraft_uuid(second)));
+        }
+    }
+
+    #[test]
     fn reject_non_individuals_and_ambiguous_names() {
         for invalid in [
             "0",

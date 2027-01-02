@@ -537,6 +537,46 @@ mod tests {
         Canvas::offscreen(820, 560, 1., &[]).unwrap().0
     }
     #[test]
+    fn every_offline_seed_provides_metadata_and_a_decodable_image() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Program/LibrarySeed");
+        let catalog = lm_packs::Catalog::seed().unwrap();
+        assert!(!catalog.packs.is_empty());
+        for entry in catalog.packs {
+            let path = root.join(format!("{}.zip", entry.storage_id()));
+            let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+            let _: serde_json::Value =
+                serde_json::from_reader(zip.by_name("library.json").unwrap()).unwrap();
+            let mut jpeg = Vec::new();
+            zip.by_name("preview.jpg")
+                .unwrap()
+                .read_to_end(&mut jpeg)
+                .unwrap();
+            let pixels = background(&jpeg).unwrap();
+            assert!(pixels.width > 0 && pixels.height > 0);
+        }
+    }
+    #[test]
+    fn transparent_preview_is_premultiplied_and_bad_input_does_not_poison_the_worker() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 128, 0, 255, 255, 0])
+                .unwrap();
+        }
+        thread::spawn(move || {
+            assert!(background(b"broken PNG").is_none());
+            let pixels = background(&bytes).unwrap();
+            assert_eq!((pixels.width, pixels.height), (2, 1));
+            assert_eq!(pixels.data, [0, 0, 128, 128, 0, 0, 0, 0]);
+        })
+        .join()
+        .unwrap();
+    }
+    #[test]
     fn embedded_background_preload_and_fallback_render_the_same_pixels() {
         static PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         let png = PNG.get_or_init(|| {

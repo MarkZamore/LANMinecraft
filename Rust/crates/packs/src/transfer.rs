@@ -595,8 +595,8 @@ fn receive(
     }
 }
 
-#[cfg(all(test, reference_qa))]
-mod tests {
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
     use std::{
         cell::Cell,
@@ -625,6 +625,7 @@ mod tests {
             Ok(())
         }
     }
+    #[cfg(reference_qa)]
     #[test]
     fn invalid_packs_root_prevents_prompt_and_lost_ack_keeps_install() -> Result<()> {
         let dir = fs::canonicalize(std::env::var("LM_PACK_QA_ROOT")?)?;
@@ -632,13 +633,22 @@ mod tests {
         let catalog = Catalog::parse(&read(&dir.join("catalog.json"), LIMIT)?)?;
         let local = Stage::new(&dir)?;
         let library = Library::new(&local.0)?;
-        let mut data = read(&dir.join("558.lanpack"), MAX)?;
+        let data = read(&dir.join("558.lanpack"), MAX)?;
+        verify_lost_ack(&library, &catalog, data, "Hide and Hunt")
+    }
+    pub(crate) fn verify_lost_ack(
+        library: &Library,
+        catalog: &Catalog,
+        mut data: Vec<u8>,
+        offered: &str,
+    ) -> Result<()> {
+        let renamed = numbered(offered, 2);
         let id = Uuid::new_v4();
         let header = serde_json::to_vec(&Header {
             protocol: PACK.into(),
             protocol_version: PROTOCOL_VERSION,
             transfer_id: id,
-            pack_name: "Hide and Hunt".into(),
+            pack_name: offered.into(),
             bytes: data.len() as u64,
             sha256: sha(&data),
         })?;
@@ -655,8 +665,8 @@ mod tests {
         fs::write(&dir, b"not a directory")?;
         assert!(
             receive(
-                &library,
-                &catalog,
+                library,
+                catalog,
                 &mut peer,
                 &header,
                 (
@@ -673,16 +683,16 @@ mod tests {
         peer.replies.clear();
         fs::remove_file(&dir)?;
         fs::create_dir(&dir)?;
-        let target = library.pack("Hide and Hunt (2)")?;
+        let target = library.pack(&renamed)?;
         let result = receive(
-            &library,
-            &catalog,
+            library,
+            catalog,
             &mut peer,
             &header,
             (
-                |name: &str, n| name == "Hide and Hunt" && n > 0,
+                |name: &str, n| name == offered && n > 0,
                 |name| {
-                    assert_eq!(name, "Hide and Hunt (2)");
+                    assert_eq!(name, renamed);
                     assert!(target.join(DESCRIPTOR).is_file());
                     stored.set(true);
                 },

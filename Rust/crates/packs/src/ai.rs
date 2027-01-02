@@ -452,3 +452,6 @@ impl PreparedPack {
         Ok(env)
     }
 }
+
+#[cfg(test)]
+mod launch_checks;

@@ -181,7 +181,33 @@ fn prepare_resume_reject_reused_pid_refresh_and_leave_fullscreen() {
     display.session.started_utc_ticks += 1;
     assert!(!n.deliver(&notice, display, 2000));
     display.session = session;
-    assert!(n.deliver(&notice, display, 2000));
+    let heartbeat = |backend: &str, pid: u32, timestamp: i64| {
+        format!("fontMode=roboto-v1\nbackend={backend}\npid={pid}\ntimestampUnixMs={timestamp}\n")
+    };
+    let publish_heartbeat = |value: &str| {
+        publish(&dir, "heartbeat.properties", value.as_bytes()).unwrap();
+    };
+    std::fs::remove_file(dir.join("heartbeat.properties")).unwrap();
+    assert!(!n.deliver(&notice, display, 2000));
+    for invalid in [
+        heartbeat("unknown", current, 2000),
+        heartbeat("lwjgl2", current + 1, 2000),
+        heartbeat("lwjgl3", current, 2002),
+        heartbeat("sdl3", current, 0),
+        heartbeat("lwjgl2", current, 2000) + "error=renderer unavailable\n",
+    ] {
+        publish_heartbeat(&invalid);
+        assert!(!n.deliver(&notice, display, 2001));
+        assert!(text().starts_with("count=0"));
+    }
+    for (i, backend) in ["lwjgl2", "lwjgl3", "sdl3"].into_iter().enumerate() {
+        publish_heartbeat(&heartbeat(backend, current, 2000));
+        assert!(n.deliver(&notice, display, 2000));
+        assert!(text().starts_with(&format!("count={}", i + 1)));
+    }
+    publish_heartbeat(&heartbeat("unknown", current, 2000));
+    assert!(!n.deliver(&notice, display, 2000));
+    publish_heartbeat(&heartbeat("sdl3", current, 2000));
     assert!(text().contains("dpiScale=1.25"));
     display.scale = 2.0;
     n.watcher.tick(Some(display), 2400);

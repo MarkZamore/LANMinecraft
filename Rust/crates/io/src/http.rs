@@ -78,6 +78,25 @@ fn target(u: &Url) -> Option<Target> {
         name: name.clone(),
     })
 }
+fn approved_redirect(previous: &[Url], next: &Url) -> bool {
+    let valid = previous.first().is_some_and(|first| {
+        if target(first).is_some() || first.host_str() == Some("api.github.com") {
+            (first.host_str() == next.host_str() && first.path() == next.path())
+                || (!first.path().contains("/releases/tags/")
+                    && matches!(
+                        next.host_str(),
+                        Some(
+                            "release-assets.githubusercontent.com"
+                                | "objects.githubusercontent.com"
+                                | "github-releases.githubusercontent.com"
+                        )
+                    ))
+        } else {
+            true
+        }
+    });
+    https(next) && valid && previous.len() <= 8
+}
 fn identity(bytes: &[u8], name: &str) -> Result<Option<Identity>> {
     let doc: serde_json::Value = serde_json::from_slice(bytes)?;
     let mut matches = doc["assets"]
@@ -189,23 +208,7 @@ impl Http {
             .pool_max_idle_per_host(8)
             .pool_idle_timeout(Duration::from_secs(25))
             .redirect(Policy::custom(|a| {
-                let valid = a.previous().first().is_some_and(|first| {
-                    if target(first).is_some() || first.host_str() == Some("api.github.com") {
-                        (first.host_str() == a.url().host_str() && first.path() == a.url().path())
-                            || (!first.path().contains("/releases/tags/")
-                                && matches!(
-                                    a.url().host_str(),
-                                    Some(
-                                        "release-assets.githubusercontent.com"
-                                            | "objects.githubusercontent.com"
-                                            | "github-releases.githubusercontent.com"
-                                    )
-                                ))
-                    } else {
-                        true
-                    }
-                });
-                if !https(a.url()) || !valid || a.previous().len() > 8 {
+                if !approved_redirect(a.previous(), a.url()) {
                     a.stop()
                 } else {
                     a.follow()

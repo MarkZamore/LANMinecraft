@@ -77,5 +77,32 @@ async fn same_size_and_mtime_cannot_authorize_an_asset_or_derived_copy() -> Resu
     }
     write_atomic(&object, content)?;
     assert!(assets(&ctx, &base, &mut files, &old, "Minecraft").await?);
+    for name in [
+        "../escape",
+        "sound/../../exit",
+        "C:/outside",
+        "sub\\unsafe",
+        "/absolute",
+    ] {
+        write_json(
+            &index,
+            &json!({"virtual":true,"objects":{(name):{"hash":hash,"size":content.len()}}}),
+        )?;
+        let old = json!({"files":{(store_path(&ctx,&index)?):{"sha256":hash_file(&index,false)?}}});
+        assert!(
+            assets(&ctx, &base, &mut files, &old, "Minecraft")
+                .await
+                .is_err(),
+            "{name}"
+        );
+    }
+    write_json(
+        &index,
+        &json!({"objects":{"modern.ogg":{"hash":hash,"size":content.len()}}}),
+    )?;
+    let old = json!({"files":{(store_path(&ctx,&index)?):{"sha256":hash_file(&index,false)?}}});
+    assert!(!assets(&ctx, &base, &mut files, &old, "Minecraft").await?);
+    assert!(!ctx.shared.join("assets/virtual/test/modern.ogg").exists());
+    assert!(!ctx.shared.join("resources/modern.ogg").exists());
     Ok(())
 }

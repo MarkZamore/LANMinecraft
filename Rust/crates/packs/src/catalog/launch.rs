@@ -176,11 +176,10 @@ impl Library {
             return Ok((raw, manifest));
         }
         let url = fresh(&source.url("pack-manifest.json")?);
-        let bytes = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            http.get(&url, LIMIT, cancel),
-        )
-        .await??;
+        let request = http.get(&url, LIMIT, cancel);
+        #[cfg(test)]
+        let request = crate::replies::recorded_or(&url, request);
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(15), request).await??;
         check(cancel)?;
         let manifest = Manifest::decode(&bytes).context(InvalidManifest)?;
         let raw = String::from_utf8(bytes)?;

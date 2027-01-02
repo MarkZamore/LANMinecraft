@@ -438,6 +438,49 @@ impl Link {
         }
         true
     }
+    fn route_header(
+        &self,
+        input: &mut VecDeque<u8>,
+        persona: impl FnOnce() -> String,
+        tx: &SyncSender<Incoming>,
+    ) -> io::Result<bool> {
+        if input.len() >= 4 {
+            let n = u32::from_be_bytes([input[0], input[1], input[2], input[3]]) as usize;
+            if !(1..=protocol::MAX_JSON_FRAME).contains(&n) {
+                return Err(invalid("Неверная длина первого кадра"));
+            }
+            if input.len() >= 4 + n {
+                let first = protocol::read_frame(input)?;
+                #[derive(serde::Deserialize)]
+                struct Header {
+                    protocol: String,
+                }
+                let header: Header = serde_json::from_slice(&first).map_err(invalid)?;
+                if !matches!(
+                    header.protocol.as_str(),
+                    protocol::HELLO
+                        | protocol::PACK
+                        | protocol::REPORT
+                        | protocol::SKIN
+                        | protocol::WAYPOINTS
+                        | protocol::NETWORK
+                        | protocol::WORLD
+                ) {
+                    return Err(invalid("Протокол не поддерживается"));
+                }
+                tx.try_send(Incoming {
+                    peer: self.peer,
+                    persona: persona(),
+                    stream: PeerStream::new(self.channel.clone()),
+                    first,
+                    protocol: header.protocol,
+                })
+                .map_err(|_| closed())?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn step(
         &mut self,
         sdk: &Native,
@@ -491,40 +534,10 @@ impl Link {
             b.paused = b.input.len() >= 16 * MIB;
             self.channel.changed.notify_all();
         }
-        if matches!(self.state, State::Header) && b.input.len() >= 4 {
-            let n = u32::from_be_bytes([b.input[0], b.input[1], b.input[2], b.input[3]]) as usize;
-            if !(1..=protocol::MAX_JSON_FRAME).contains(&n) {
-                return Err(invalid("Неверная длина первого кадра"));
-            }
-            if b.input.len() >= 4 + n {
-                let first = protocol::read_frame(&mut b.input)?;
-                #[derive(serde::Deserialize)]
-                struct Header {
-                    protocol: String,
-                }
-                let header: Header = serde_json::from_slice(&first).map_err(invalid)?;
-                if !matches!(
-                    header.protocol.as_str(),
-                    protocol::HELLO
-                        | protocol::PACK
-                        | protocol::REPORT
-                        | protocol::SKIN
-                        | protocol::WAYPOINTS
-                        | protocol::NETWORK
-                        | protocol::WORLD
-                ) {
-                    return Err(invalid("Протокол не поддерживается"));
-                }
-                tx.try_send(Incoming {
-                    peer: self.peer,
-                    persona: sdk.persona(self.peer),
-                    stream: PeerStream::new(self.channel.clone()),
-                    first,
-                    protocol: header.protocol,
-                })
-                .map_err(|_| closed())?;
-                self.state = State::Active;
-            }
+        if matches!(self.state, State::Header)
+            && self.route_header(&mut b.input, || sdk.persona(self.peer), tx)?
+        {
+            self.state = State::Active;
         }
         Ok(true)
     }
@@ -539,6 +552,14 @@ pub(crate) struct Pump {
     pub network: PeerNetwork,
     pub warnings: Vec<String>,
 }
+fn accept_friend(
+    peer: SteamId,
+    friend: impl FnOnce(SteamId) -> bool,
+    accept: impl FnOnce() -> bool,
+) -> bool {
+    friend(peer) && accept()
+}
+
 impl Pump {
     pub fn new() -> Self {
         let (tx, dial) = mpsc::sync_channel(MAX_PEERS);
@@ -607,8 +628,7 @@ impl Pump {
             if let Some(id) = peer
                 && listen == self.listen
                 && self.links.len() < MAX_PEERS
-                && sdk.friend(id)
-                && sdk.accept(conn)
+                && accept_friend(id, |peer| sdk.friend(peer), || sdk.accept(conn))
             {
                 self.links
                     .insert(conn, Link::new(id, State::Accept, Instant::now() + CONNECT));
@@ -717,6 +737,67 @@ impl Pump {
 mod tests {
     use super::*;
     #[test]
+    fn stranger_is_refused_before_accept_and_the_first_frame_routes_once() {
+        let peer = SteamId::new(76561198000000002).unwrap();
+        assert!(!accept_friend(
+            peer,
+            |_| false,
+            || panic!("accepted stranger")
+        ));
+        assert!(!accept_friend(peer, |id| id == peer, || false));
+        assert!(accept_friend(peer, |id| id == peer, || true));
+        let link = Link::new(peer, State::Header, Instant::now() + IDLE);
+        let (tx, rx) = mpsc::sync_channel(1);
+        for kind in [
+            protocol::SKIN,
+            protocol::HELLO,
+            protocol::PACK,
+            protocol::WAYPOINTS,
+            protocol::REPORT,
+            protocol::NETWORK,
+            protocol::WORLD,
+        ] {
+            let mut frame = Vec::new();
+            protocol::write_json(
+                &mut frame,
+                &serde_json::json!({"protocol":kind, "version":1}),
+            )
+            .unwrap();
+            let mut input: VecDeque<u8> = frame[..frame.len() - 1].iter().copied().collect();
+            assert!(
+                !link
+                    .route_header(&mut input, || panic!("incomplete"), &tx)
+                    .unwrap()
+            );
+            assert!(rx.try_recv().is_err());
+            input.extend([frame[frame.len() - 1], 77]);
+            assert!(
+                link.route_header(&mut input, || "Sender".into(), &tx)
+                    .unwrap()
+            );
+            let incoming = rx.try_recv().unwrap();
+            assert_eq!(incoming.protocol, kind);
+            assert_eq!(incoming.peer, peer);
+            assert_eq!(incoming.persona, "Sender");
+            assert_eq!(incoming.first, frame[4..]);
+            assert_eq!(input, [77]);
+            assert!(rx.try_recv().is_err());
+        }
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"protocol":"unknown"}),
+        ] {
+            let mut frame = Vec::new();
+            protocol::write_json(&mut frame, &value).unwrap();
+            assert!(
+                link.route_header(&mut frame.into(), || panic!("unregistered"), &tx)
+                    .is_err()
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn reliable_stream_reassembles_partial_reads_and_wakes_on_shutdown() {
         let c = Arc::new(Channel::default());
         let mut s = PeerStream::new(c.clone());
@@ -809,6 +890,154 @@ mod tests {
                 );
                 assert!(pump.dial.try_recv().is_err());
             });
+        }
+    }
+
+    #[test]
+    fn report_sender_waits_for_matching_acceptance_and_storage() {
+        use crate::reports::{Report, send_with_progress};
+        use serde_json::{Value, json};
+        use sha2::{Digest, Sha256};
+
+        // Replace the SDK only. The sender still generates the real archive,
+        // writes both frames to PeerStream and waits for confirmation.
+        struct Receiver(Arc<Channel>);
+        impl Drop for Receiver {
+            fn drop(&mut self) {
+                self.0.fail("scripted disconnect".into());
+            }
+        }
+        impl Receiver {
+            fn drain(&self, minimum: usize) -> Vec<u8> {
+                let until = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let mut b = lock(&self.0.buf);
+                    if b.size >= minimum {
+                        let bytes = b.output.drain(..).flatten().collect();
+                        b.size = 0;
+                        self.0.changed.notify_all();
+                        return bytes;
+                    }
+                    drop(b);
+                    assert!(Instant::now() < until, "receiver timed out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            fn reply(&self, value: &Value) {
+                let mut frame = Vec::new();
+                protocol::write_json(&mut frame, value).unwrap();
+                lock(&self.0.buf).input.extend(frame);
+                self.0.changed.notify_all();
+            }
+        }
+        let mut fixture = crate::tests::Fixture::new();
+        let personal = fixture.0.join("Personal");
+        fixture.1.push("Personal".into());
+        std::fs::create_dir(&personal).unwrap();
+        let peer = SteamId::new(76561198000000002).unwrap();
+        let account =
+            crate::Account::new(SteamId::new(76561198000000001).unwrap(), "Sender".into());
+        let report = Report {
+            personal: &personal,
+            game: None,
+            account: &account,
+            nickname: "Sender",
+            release: "576",
+            pack_name: "",
+            pack_hash: "",
+            message: "synthetic",
+            environment: json!({}),
+        };
+        for stage in ["Accepted", "Stored"] {
+            for fault in [
+                "reportId",
+                "protocol",
+                "stage",
+                "newer",
+                "zero",
+                "missing-protocol",
+                "missing-version",
+                "missing-stage",
+                "missing-reportId",
+                "rejected",
+                "null",
+                "eof",
+                "valid",
+            ] {
+                std::thread::scope(|scope| {
+                    let pump = Pump::new();
+                    let network = pump.network.clone();
+                    let report = &report;
+                    let sending = scope.spawn(move || {
+                        let mut progress = Vec::new();
+                        let result = send_with_progress(&network, peer, report, |n, total| {
+                            progress.push((n, total))
+                        });
+                        (result, progress)
+                    });
+                    let (id, _, reply) = pump.dial.recv_timeout(Duration::from_secs(10)).unwrap();
+                    assert_eq!(id, peer);
+                    let receiver = Receiver(Arc::default());
+                    reply.send(Ok(PeerStream::new(receiver.0.clone()))).unwrap();
+                    let header = receiver.drain(5);
+                    let m: Value = protocol::read_json(&mut header.as_slice()).unwrap();
+                    let size = m["archiveBytes"].as_u64().unwrap();
+                    assert!(size > 0);
+                    let version = protocol::PROTOCOL_VERSION - u32::from(stage == "Stored");
+                    let ack = |state: &str| {
+                        json!({
+                            "ok":true, "reportId":m["reportId"], "version":version,
+                            "protocol":protocol::REPORT, "stage":state
+                        })
+                    };
+                    if stage == "Stored" || fault == "valid" {
+                        receiver.reply(&ack("Accepted"));
+                        let data = receiver.drain(size as usize);
+                        assert_eq!(data.len() as u64, size);
+                        assert_eq!(m["archiveSha256"], format!("{:X}", Sha256::digest(data)));
+                        assert!(!sending.is_finished());
+                    }
+                    let mut response = ack(stage);
+                    match fault {
+                        "reportId" => response["reportId"] = json!("another"),
+                        "protocol" => response["protocol"] = json!(protocol::WORLD),
+                        "stage" => {
+                            response["stage"] = json!(if stage == "Accepted" {
+                                "Stored"
+                            } else {
+                                "Accepted"
+                            })
+                        }
+                        "newer" => response["version"] = json!(protocol::PROTOCOL_VERSION + 1),
+                        "zero" => response["version"] = json!(0),
+                        "rejected" => response["ok"] = json!(false),
+                        "null" => response = Value::Null,
+                        "valid" => response = ack("Stored"),
+                        "eof" => (),
+                        missing => {
+                            response
+                                .as_object_mut()
+                                .unwrap()
+                                .remove(missing.strip_prefix("missing-").unwrap());
+                        }
+                    }
+                    if fault != "eof" {
+                        receiver.reply(&response);
+                    }
+                    drop(receiver);
+                    let (result, progress) = sending.join().unwrap();
+                    assert_eq!(
+                        result.is_ok(),
+                        fault == "valid",
+                        "{stage} {fault}: {result:?}"
+                    );
+                    if stage == "Accepted" && fault != "valid" {
+                        assert!(progress.is_empty());
+                    } else {
+                        assert_eq!(progress.last(), Some(&(size, size)));
+                    }
+                });
+            }
         }
     }
 

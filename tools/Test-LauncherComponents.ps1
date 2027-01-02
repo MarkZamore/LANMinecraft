@@ -9,8 +9,7 @@ $session=Join-Path ([IO.Path]::GetFullPath($ResultsDirectory)) ('Components-'+[g
 & "$tests/Test-Launcher.ps1" -Profile AdaptersFull -ResultsDirectory $session
 if ($LASTEXITCODE) {throw 'Adapter validation failed'}
 $classes=@('NoticeOverlayAgentTests','LegacyFabricRuntimeTests','LegacyOpenAlBootstrapTests',
-    'PackRuntimeLoaderReuseTests','PortableJavaEnvironmentTests','RuntimeComponentServiceTests',
-    'RuntimeComponentCleanupTests','ManagedComponentServiceTests','RuntimeCatalogJavaTests')
+    'GameWindowPresentationTests','RuntimeCatalogJavaTests')
 $filter=($classes | ForEach-Object {"FullyQualifiedName~Minecraft.Tests.$_."}) -join '|'
 & dotnet test "$tests/Program.Tests.csproj" -c Debug --no-build --no-restore --filter $filter --logger 'trx;LogFileName=consumers.trx' --results-directory $session
 if ($LASTEXITCODE) {throw 'Component consumers failed'}

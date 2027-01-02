@@ -398,6 +398,50 @@ fn channel(store: &Store) -> Channel<'_> {
 }
 
 #[test]
+fn update_paths_stay_in_the_portable_tree() -> Result<()> {
+    let root = Fixture::new();
+    let install = root.0.join("Игры с пробелом");
+    std::fs::create_dir(&install)?;
+    for bad in [
+        "../outside.exe",
+        r"..\outside.exe",
+        r"C:\outside.exe",
+        "app:alias.exe",
+    ] {
+        assert!(Store::open(&install, bad).is_err());
+    }
+    assert!(!install.join("Minecraft").exists());
+    let store = Store::open(&install, EXE)?;
+    let expected = install
+        .canonicalize()?
+        .join("Minecraft")
+        .join("Personal")
+        .join("Updates");
+    assert_eq!(store.updates.path, expected);
+    let ready = store.updates.child("Ready")?;
+    for bad in [
+        ".",
+        "..",
+        "../file",
+        r"..\file",
+        "data:extra",
+        "file.",
+        "file ",
+    ] {
+        assert!(ready.child(bad).is_err());
+        assert!(ready.write_atomic(bad, b"wrong path").is_err());
+    }
+    let release = publish(&ready, 575, b"portable");
+    assert_eq!(pair(&ready)?, Some(release));
+    assert_eq!(
+        std::fs::read(expected.join("Ready").join(EXE))?,
+        b"portable"
+    );
+    assert!(!expected.join("file").exists());
+    Ok(())
+}
+
+#[test]
 fn r04_first_run_reads_channel_without_creating_any_directory() -> Result<()> {
     let root = Fixture::new();
     let dir = Dir::replacement_root(&root.0)?;
