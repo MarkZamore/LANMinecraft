@@ -93,9 +93,9 @@ pub fn confirm(_: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    pub(super) const RELEASE:&[u8]=br#"{"schemaVersion":2,"commitSha":"372cbd9d089d06115a3a694cadefa9b008fc080b","releaseNumber":558,"version":"558","publishedAtUtc":"2026-12-29T20:55:48.6330945Z","assetName":"LANMinecraft.exe","sha256":"169a48dc12274c3fcb29dd6d9d9e89c6feb6d7ccba11826979e9d9913e95b1c4","sizeBytes":9476096}"#;
+    pub(super) const RELEASE: &[u8] = br#"{"schemaVersion":2,"commitSha":"13a16b2739cf795f89da60c3210c936dc27066c1","releaseNumber":574,"version":"574","publishedAtUtc":"2027-01-01T11:37:59Z","assetName":"LANMinecraft.exe","sha256":"a4ea08771556f7af25b49e28bca39acae360863f99d37c9d95594b9ddf10eb46","sizeBytes":14763520}"#;
     #[test]
-    fn compatible_with_release_558_and_legacy_delta_properties() {
+    fn release_manifest_validates_identity_and_ignores_extra_fields() {
         let mut json: serde_json::Value = serde_json::from_slice(RELEASE).unwrap();
         json["delta"] = serde_json::json!({"ignored":true});
         let m = Manifest::parse(&serde_json::to_vec(&json).unwrap()).unwrap();

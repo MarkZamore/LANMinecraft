@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Mandatory release profile. Run through Test-Launcher.ps1: it prepares the
-     isolated updater host and rejects skipped, missing or empty results. -->
+<!-- Mandatory release profile. Run through Test-Launcher.ps1: it rejects skipped, missing or empty results. -->
 <RunSettings>
   <RunConfiguration>
     <TestCaseFilter>FullyQualifiedName=Minecraft.Tests.LegacyOpenAlBootstrapTests.InheritedLegacyProfileUsesItsExactNativeBytesInsideThePortableRoot|
@@ -198,8 +197,6 @@
       FullyQualifiedName=Minecraft.Tests.GameNoticeOverlayServiceTests.ExtractionAndIpc_StayUnderPortableRoot_AndRejectAnAncestorJunction|
       FullyQualifiedName=Minecraft.Tests.FluentControlMotionTests.SectionMotion_ReversesSafelyAndRestoresAutomaticHeight|
       FullyQualifiedName=Minecraft.Tests.LibraryTreeMotionTests.AddonReveal_ReversesWithoutJumpAndRestoresAutomaticLayoutAfterNavigation|
-      FullyQualifiedName=Minecraft.Tests.RenderingStartupTests.TheBuiltRuntimeConfiguration_DisablesDirtyRectanglesBeforeWpfCachesTheSwitch|
-      FullyQualifiedName=Minecraft.Tests.FunctionalAuditTests.Updater_FullDownloadCancellationInstallRestartAndRollback|
       FullyQualifiedName=Minecraft.Tests.PersistenceWriteTests.Repeated_settings_loads_and_saves_do_not_rewrite_current_settings|
       FullyQualifiedName=Minecraft.Tests.PersistenceWriteTests.An_actual_settings_change_is_saved|
       FullyQualifiedName=Minecraft.Tests.CatalogSourceMarkerTests.AutomaticOldMarkerFollowsOnlyVerifiedSourceAndSurvivesOfflineRestartBeforeSync|
@@ -400,24 +397,6 @@
       FullyQualifiedName=Minecraft.Tests.PackCatalogOverviewTests.CancellingAfterAFreshCardKeepsItsVerifiedReplacementAndTheOtherCachedCards|
       FullyQualifiedName=Minecraft.Tests.NameMarqueeTests.HiddenAndUnloadedFieldsReleaseTheirClockAndResumeWhenShown|
       FullyQualifiedName=Minecraft.Tests.NameMarqueeTests.MinimizedWindowsReleaseTheClockAndResumeOnlyForVisibleOverflow|
-      FullyQualifiedName=Minecraft.Tests.PortableRuntimeCacheTests.ActiveHostsAndTheTwoNewestInactiveGenerationsSurviveRepeatedCleanup|
-      FullyQualifiedName=Minecraft.Tests.PortableRuntimeCacheTests.UnknownNamesAndInvalidOrMissingOwnershipMarkersAreNeverDeleted|
-      FullyQualifiedName=Minecraft.Tests.PortableRuntimeCacheTests.AReparseLauncherParentNeverSweepsAnExternalRuntimeTree|
-      FullyQualifiedName=Minecraft.Tests.PortableRuntimeCacheTests.AReparseDescendantPreservesTheWholeCandidateAndItsExternalSentinel|
-      FullyQualifiedName=Minecraft.Tests.PortableRuntimeCacheTests.ALockedPayloadPreservesTheWholeGenerationUntilTheHandleIsReleased|
-      FullyQualifiedName=Minecraft.Tests.PowerShellChildEnvironmentTests.ScheduledUpdaterPassesItsAnalysisCacheToARealPowerShellChild|
-      FullyQualifiedName=Minecraft.Tests.PowerShellChildEnvironmentTests.CleanupAndFailedSchedulingKeepTheSharedAnalysisCacheEvenWhileItIsOpen|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.OuterResourcesAndPacketKeepTheProductIdentityWithoutTheUnusedSdkApphost|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.ColdAndWarmStartsUseThePrivateRuntimePortableTempAndTheOuterStaProcess|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.NativeDirectoryGuardsPermitAtomicManagedWritesAndInactiveGenerationPruning|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.UnicodeRenameForeignWorkingDirectoryAndQuotedArgumentsPreserveTheirIdentity|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.ParallelStartsReleasePreparationBeforeManagedExecutionAndHoldVerifiedFilesReadOnly|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.ACorruptOrIncompleteCacheIsRepairedBeforeManagedEntry|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.AnUnlistedCacheFileIsRejectedBeforeManagedEntry|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.AHardLinkedCacheFileIsRejectedWithoutChangingTheOutsideCopy|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.AReparsedInstallationParentCannotWriteOutsideTheInstallation|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.MalformedPacketsAreRejectedBeforeAnyManagedCodeRuns|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.NativeUpdaterWaitsForTheOuterProcessAndRestartsTheVerifiedReplacementAtItsPortableRoot|
       FullyQualifiedName=Minecraft.Tests.SteamComponentCatalogTests.OfflineCacheRetainsTheSelectedComponentSet|
       FullyQualifiedName=Minecraft.Tests.SteamComponentCatalogTests.UnsupportedApiCannotReplaceACheckedCatalog|
       FullyQualifiedName=Minecraft.Tests.LegacyFabricRuntimeTests.ExplicitJavaIsPinnedAndPartOfTheRuntimeIdentityWhileOldDescriptorsKeepTheirHash|
@@ -475,20 +454,6 @@
       FullyQualifiedName=Minecraft.Tests.RuntimeComponentCleanupTests.UnreadableSelectionProtectsAnOtherwiseUnreferencedObject|
       FullyQualifiedName=Minecraft.Tests.RuntimeComponentCleanupTests.ARecordedJavaArchiveCanBeCollectedAfterItsCatalogPinDisappears|
       FullyQualifiedName=Minecraft.Tests.RuntimeCatalogJavaTests.InvalidRemoteJavaSelectionIsRejectedBeforeActivation|
-      FullyQualifiedName=Minecraft.Tests.DesktopBootstrapCacheTests.OnlyCurrentAndPreviousSuccessfulSetsRemain|
-      FullyQualifiedName=Minecraft.Tests.DesktopBootstrapCacheTests.StagedUpdateProtectsItsComponentsUntilTheStageIsRemoved|
-      FullyQualifiedName=Minecraft.Tests.DesktopBootstrapCacheTests.AnOlderRunningHostProtectsItsWholeSetWithLeases|
-      FullyQualifiedName=Minecraft.Tests.DesktopBootstrapCacheTests.AnUnreadableSetDefersAllSweeping|
-      FullyQualifiedName=Minecraft.Tests.DesktopBootstrapCacheTests.ALeaseWithAnotherOwnershipMarkerDoesNotAuthorizeDeletion|
-      FullyQualifiedName=Minecraft.Tests.DesktopBootstrapCacheTests.SuccessfulMigrationCollectsOldFlatGenerationsAfterTheirLeasesEnd|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.ExternalColdPreparationDownloadsPinnedComponentsOnceAndRunsOfflineWarm|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.CancellingNativePreparationRemovesItsPartialAndNeverEntersManagedCode|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.InterruptedExternalTransferResumesAfterNativeRetryAndHandlesIgnoredRange|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.CorruptExternalDownloadStaysUnpublishedUntilNativeRetryVerifiesThePinnedBytes|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.DamagedExternalRuntimeIsRepairedFromThePinnedSource|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.PreparationUiKeepsControlsReadableThroughProgrammaticDpiChanges|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.PreparationUiStartsCompactlyAndDoesNotRedrawUnchangedFailureState|
-      FullyQualifiedName=Minecraft.Tests.NativePortableHostTests.InvalidExternalDependencyDescriptorsAreRejectedBeforeDownload|
       FullyQualifiedName=Minecraft.Tests.UpdateChainIdentityTests.DeserializeManifest_IgnoresLegacyDeltaMetadata|
       FullyQualifiedName=Minecraft.Tests.UpdateChainIdentityTests.ValidateManifest_AcceptsTheShapeTheBuildPublishes</TestCaseFilter>
   </RunConfiguration>

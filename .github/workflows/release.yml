@@ -99,9 +99,7 @@ jobs:
         if: steps.selection.outputs.legacy == 'true'
         shell: pwsh
         run: |
-          dotnet restore tools/PortabilityAuditHost/PortabilityAuditHost.csproj -r win-x64 -p:Configuration=Debug
-          if ($LASTEXITCODE -ne 0) { throw 'The updater test host could not be restored.' }
-          dotnet restore Program.Tests/Program.Tests.csproj -r win-x64 -p:Configuration=Debug
+          dotnet restore Program.Tests/Program.Tests.csproj -p:IncludeRenderingProbe=false -r win-x64 -p:Configuration=Debug
           if ($LASTEXITCODE -ne 0) { throw 'The tests could not be restored.' }
 
       - name: Test release impact selection

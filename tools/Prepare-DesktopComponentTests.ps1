@@ -1,6 +1,6 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([string]$LockPath = '', [switch]$NoDownload, [switch]$RustEmbedOnly)
+param([string]$LockPath = '', [switch]$NoDownload, [switch]$RustEmbedOnly, [switch]$TestAssetsOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -8,6 +8,7 @@ $customLock = [bool]$LockPath
 $candidateDirectory = ''
 $assetCandidateDirectory = ''
 if ($RustEmbedOnly) {
+    if ($TestAssetsOnly) { throw 'Select one desktop preparation mode.' }
     if ($LockPath) { throw 'Rust builds use the repository lock only.' }
     $ProgressPreference = 'SilentlyContinue'
 }
@@ -130,7 +131,13 @@ if ($assetCandidateDirectory) {
     $lock.components = @($lock.components | ForEach-Object { if ($_.kind -ceq 'assets') { $candidate.component } else { $_ } })
 }
 $identities = [Collections.Generic.List[string]]::new()
-foreach ($kind in @('desktop-runtime','assets','steam-native')) {
+$kinds = @('desktop-runtime','assets','steam-native')
+if ($TestAssetsOnly) {
+    # A separate fixture index, sharing the two immutable stores with Rust.
+    $kinds = @('assets','steam-native')
+    $lock.components = @($lock.components | Where-Object kind -CNE 'desktop-runtime')
+}
+foreach ($kind in $kinds) {
     $rows = @($lock.components | Where-Object kind -CEQ $kind)
     if ($rows.Count -ne 1) { throw "Missing or duplicate desktop component: $kind" }
     $component = $rows[0]
@@ -220,7 +227,7 @@ try {
         $locations | ConvertTo-Json -Compress
         return
     }
-    if ($assetCandidateDirectory) {
+    if ($assetCandidateDirectory -or $TestAssetsOnly) {
         Write-DesktopBytesAtomic (Join-Path $fixture 'desktop-components.json') ([Text.UTF8Encoding]::new($false).GetBytes(($lock|ConvertTo-Json -Depth 8)+"`n"))
     } else {
         Copy-DesktopFileAtomic $LockPath (Join-Path $fixture 'desktop-components.json')

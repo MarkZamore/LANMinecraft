@@ -71,32 +71,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let mode = fs::read_to_string(&scenario)?;
-    if matches!(mode.as_str(), "legacy-restart" | "legacy-crash") {
-        ensure!(
-            update::prestart(root, &second, false)? == Startup::Continue,
-            "The 558 helper did not hand over a clean installation"
-        );
-        let ready = root.join("Minecraft/Personal/Updates");
-        for name in [
-            "Ready",
-            "install-journal.json",
-            "LANMinecraft.exe.bak",
-            "rust-install.json",
-        ] {
-            ensure!(!ready.join(name).try_exists()?, "Unexpected state {name}");
-        }
-        if mode == "legacy-crash" {
-            fs::write(root.join("result.txt"), "exited-before-confirm")?;
-            std::process::exit(56);
-        }
-        // The old bootstrap has populated both caches. No network is
-        // expected. A download notification cancels the probe immediately.
-        let bundle = lm_bootstrap::prepare(root, |_| false)?;
-        ensure!(bundle.background.is_file() && bundle.steam_dll.is_file());
-        update::confirm(root)?;
-        fs::write(root.join("result.txt"), "confirmed-558")?;
-        return Ok(());
-    }
     let target = fs::read(&exe)?.ends_with(b"lm-test-new");
     ensure!(
         update::prestart(root, if target { &second } else { &first }, false)? == Startup::Continue,

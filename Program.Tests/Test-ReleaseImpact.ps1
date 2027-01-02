@@ -22,6 +22,22 @@ $worktree = Join-Path $runRoot 'files'
 $rulesPath = Join-Path $runRoot 'rules.psd1'
 $assertions = 0
 
+# Keep the visible reference installer out of normal and narrowed release runs.
+. "$PSScriptRoot/ReleaseProfile.ps1"
+$standard = @(Read-ReleaseSelectors)
+$rulesData = Import-PowerShellDataFile "$PSScriptRoot/ReleaseImpactRules.psd1"
+$excluded = '^Minecraft\.Tests\.(NativePortableHostTests|DesktopBootstrapCacheTests|RenderingStartupTests|FunctionalAuditTests|PortableRuntimeCacheTests|PowerShellChildEnvironmentTests)\.'
+if ($standard -match $excluded) { throw 'Reference installer in ordinary Release profile.' }
+foreach ($method in $rulesData.Always) {
+    if ("Minecraft.Tests.$method" -cnotin $standard) { throw "Missing mandatory selector: $method" }
+}
+$handoff = Get-Command (Join-Path $repositoryRoot 'Rust/crates/bootstrap/tests/Test-UpdateMigration.ps1')
+foreach ($option in 'Release558','Desktop','PackageDirectories','Rebuilt550Sha') {
+    if ($handoff.Parameters.ContainsKey($option)) { throw "Obsolete handoff option: $option" }
+}
+Write-Host 'PASS ordinary Release excludes archived bootstrap and old migration modes'
+
+
 function Invoke-FixtureGit([string[]]$Arguments) {
     $output = & git -C $gitRoot --work-tree $worktree @Arguments
     if ($LASTEXITCODE -ne 0) { throw ('Fixture git failed: ' + ($Arguments -join ' ')) }

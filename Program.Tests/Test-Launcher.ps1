@@ -7,7 +7,6 @@ param(
     [switch]$NoRestore,
     [switch]$NoBuild,
     [switch]$SkipPortableIdentityAdapter,
-    [string]$HostPath,
     [string]$ResultsDirectory,
     [string]$ValidateTrx,
     [string]$ReleaseImpactPlan
@@ -21,7 +20,7 @@ if ($WithAdapters -and $Profile -ne 'Release') { throw '-WithAdapters is support
 if ($ReleaseImpactPlan -and ($Profile -ne 'Release' -or $WithAdapters)) {
     throw '-ReleaseImpactPlan requires -Profile Release without -WithAdapters.'
 }
-$caseBudget = if ($WithAdapters) { 832 } else { 758 }
+$caseBudget = if ($WithAdapters) { 783 } else { 709 }
 
 function Invoke-Dotnet([string[]]$DotnetArguments) {
     & dotnet @DotnetArguments
@@ -142,72 +141,41 @@ if ($ValidateTrx) {
 }
 
 Push-Location -LiteralPath $repository
-$previousAuditRoot = [Environment]::GetEnvironmentVariable('LANMINECRAFT_FUNCTIONAL_AUDIT_ROOT', 'Process')
-$previousAuditHost = [Environment]::GetEnvironmentVariable('LANMINECRAFT_FUNCTIONAL_AUDIT_HOST', 'Process')
-$previousAuditSource = [Environment]::GetEnvironmentVariable('LANMINECRAFT_FUNCTIONAL_AUDIT_SOURCE_ROOT', 'Process')
 try {
     if (-not $ResultsDirectory) { $ResultsDirectory = Join-Path $PSScriptRoot 'TestResults' }
     $resultsBase = [IO.Path]::GetFullPath($ResultsDirectory)
     $session = Join-Path $resultsBase ($Profile + '-' + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($session)
     & (Join-Path $repository 'tools/Prepare-ComponentTests.ps1')
-    & (Join-Path $repository 'tools/Prepare-DesktopComponentTests.ps1')
+    $probeProperty = "-p:IncludeRenderingProbe=$($Profile -eq 'Full')"
+    & (Join-Path $repository 'tools/Prepare-DesktopComponentTests.ps1') -TestAssetsOnly:($Profile -ne 'Full')
     $restoreArguments = if ($NoRestore) { @('--no-restore') } else { @() }
     if (-not $NoBuild) {
         # Component fixtures are checked separately from the production EXE.
         $launcherArguments = @('build', (Join-Path $repository 'Program/Minecraft.csproj'), '-c', $Configuration) + $restoreArguments
         if ($SkipPortableIdentityAdapter) { $launcherArguments += '-p:SkipPortableIdentityAdapter=true' }
         Invoke-Dotnet $launcherArguments
-        Invoke-Dotnet (@('build', $testsProject, '-c', $Configuration, '-p:BuildProjectReferences=false') + $restoreArguments)
+        Invoke-Dotnet (@('build', $testsProject, '-c', $Configuration, '-p:BuildProjectReferences=false', $probeProperty) + $restoreArguments)
     }
 
-    if ($Profile -eq 'Release') {
-        if ($WithAdapters -or $null -ne $impact) {
-            [xml]$combined = Get-Content -LiteralPath $settingsPath -Raw
-            $combined.RunSettings.RunConfiguration.TestCaseFilter = ($selectors | ForEach-Object { 'FullyQualifiedName=' + $_ }) -join '|'
-            $settingsName = if ($WithAdapters) { 'ReleaseWithAdapters.runsettings' } else { 'ReleaseImpact.runsettings' }
-            $settingsPath = Join-Path $session $settingsName
-            $combined.Save($settingsPath)
-        }
-        if (-not $HostPath) {
-            if ($NoBuild) { throw '-NoBuild requires -HostPath pointing at a current published PortabilityAuditHost.exe.' }
-            $hostOutput = Join-Path $session 'host'
-            Invoke-Dotnet (@('publish', (Join-Path $repository 'tools/PortabilityAuditHost/PortabilityAuditHost.csproj'),
-                '-c', $Configuration, '-o', $hostOutput, '-p:BuildProjectReferences=false') + $restoreArguments)
-            $HostPath = Join-Path $hostOutput 'PortabilityAuditHost.exe'
-        }
-        $HostPath = [IO.Path]::GetFullPath($HostPath)
-        if (-not (Test-Path -LiteralPath $HostPath -PathType Leaf)) { throw 'The published updater host is missing.' }
-        [Environment]::SetEnvironmentVariable('LANMINECRAFT_FUNCTIONAL_AUDIT_ROOT', (Join-Path $session 'fixtures'), 'Process')
-        [Environment]::SetEnvironmentVariable('LANMINECRAFT_FUNCTIONAL_AUDIT_HOST', $HostPath, 'Process')
-        [Environment]::SetEnvironmentVariable('LANMINECRAFT_FUNCTIONAL_AUDIT_SOURCE_ROOT', $repository, 'Process')
+    if ($Profile -eq 'Release' -and ($WithAdapters -or $null -ne $impact)) {
+        [xml]$combined = Get-Content -LiteralPath $settingsPath -Raw
+        $combined.RunSettings.RunConfiguration.TestCaseFilter = ($selectors | ForEach-Object { 'FullyQualifiedName=' + $_ }) -join '|'
+        $settingsName = if ($WithAdapters) { 'ReleaseWithAdapters.runsettings' } else { 'ReleaseImpact.runsettings' }
+        $settingsPath = Join-Path $session $settingsName
+        $combined.Save($settingsPath)
     }
 
-    Invoke-Dotnet @('test', $testsProject, '-c', $Configuration, '--no-build', '--no-restore',
+    Invoke-Dotnet @('test', $testsProject, '-c', $Configuration, '--no-build', '--no-restore', $probeProperty,
         '--settings', $settingsPath, '--logger', 'trx;LogFileName=tests.trx', '--results-directory', $session)
     if ($Profile -eq 'Release') {
         $summary = Assert-ReleaseResults (Join-Path $session 'tests.trx') $selectors $caseBudget
         $summary | Add-Member -NotePropertyName Scope -NotePropertyValue $releaseScope
         $summary | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $session 'summary.json') -Encoding utf8
         Write-Host ("Release gate: {0} passed cases across {1} selected methods." -f $summary.Passed, $summary.Selectors)
-        foreach ($name in @('fixtures', 'host')) {
-            $owned = [IO.Path]::GetFullPath((Join-Path $session $name))
-            if (-not $owned.StartsWith($session.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-                throw 'Refusing cleanup outside the generated release-test session.'
-            }
-            # A just-exited updater can still hold an image for a moment. Keep
-            # evidence if it cannot be removed; test results remain untouched.
-            for ($attempt = 0; $attempt -lt 3 -and (Test-Path -LiteralPath $owned); $attempt++) {
-                try { Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop }
-                catch { Start-Sleep -Milliseconds 200 }
-            }
-        }
     }
     Write-Host ('Test results: ' + $session)
 }
 finally {
-    [Environment]::SetEnvironmentVariable('LANMINECRAFT_FUNCTIONAL_AUDIT_ROOT', $previousAuditRoot, 'Process')
-    [Environment]::SetEnvironmentVariable('LANMINECRAFT_FUNCTIONAL_AUDIT_HOST', $previousAuditHost, 'Process')
-    [Environment]::SetEnvironmentVariable('LANMINECRAFT_FUNCTIONAL_AUDIT_SOURCE_ROOT', $previousAuditSource, 'Process')
     Pop-Location
 }

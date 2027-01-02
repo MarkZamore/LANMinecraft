@@ -31,8 +31,11 @@ internal sealed class BootstrapLaunchContext
         components = components.Select(component => component with
             { Root = FullPath(component.Root), ManifestPath = FullPath(component.ManifestPath) }).ToArray();
         Components = Array.AsReadOnly(components);
-        if (components.Length != 3 || components.Select(component => component.Kind).Distinct(StringComparer.Ordinal).Count() != 3 ||
-            components.Any(component => component.Kind is not ("desktop-runtime" or "assets" or "steam-native")))
+        // Only the in-process test fixture may omit the legacy CLR package.
+        var kinds = components.Select(component => component.Kind).ToHashSet(StringComparer.Ordinal);
+        if (kinds.Count != components.Length ||
+            !(kinds.SetEquals(["desktop-runtime", "assets", "steam-native"]) ||
+              (fixture && kinds.SetEquals(["assets", "steam-native"]))))
             throw new InvalidDataException("Incomplete native bootstrap component selection.");
         var parsed = new Dictionary<string, ComponentFiles>(StringComparer.Ordinal);
         foreach (var component in components)

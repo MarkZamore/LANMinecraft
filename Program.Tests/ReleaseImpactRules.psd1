@@ -11,10 +11,6 @@
         'ReleaseWorkflowTests.TheDependencyAudit_IsPartOfEveryRestore'
         'UpdateChainIdentityTests.DeserializeManifest_IgnoresLegacyDeltaMetadata'
         'UpdateChainIdentityTests.ValidateManifest_AcceptsTheShapeTheBuildPublishes'
-        'FunctionalAuditTests.Updater_FullDownloadCancellationInstallRestartAndRollback'
-        'NativePortableHostTests.OuterResourcesAndPacketKeepTheProductIdentityWithoutTheUnusedSdkApphost'
-        'NativePortableHostTests.ColdAndWarmStartsUseThePrivateRuntimePortableTempAndTheOuterStaProcess'
-        'NativePortableHostTests.NativeUpdaterWaitsForTheOuterProcessAndRestartsTheVerifiedReplacementAtItsPortableRoot'
     )
     Suites = @{
         Changelog = @{

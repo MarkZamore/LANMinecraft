@@ -522,16 +522,17 @@ fn without_download(store: &Store, current: &str, pointer: Manifest) -> Option<M
 }
 
 #[test]
-fn r04_public_558_to_559_then_stale_latest_and_identical_exe_never_cycle() {
+fn r04_rust_update_then_stale_latest_and_identical_exe_never_cycle() {
     let (_root, mut store) = fixture();
-    let legacy = Manifest::parse(crate::update::tests::RELEASE).unwrap();
-    assert_eq!(legacy.release_number, 558);
-    assert_eq!(legacy.schema_version, 2);
-    assert!(without_download(&store, &legacy.commit_sha, legacy.clone()).is_none());
-    let next = release(559, b"new bytes");
+    let installed = Manifest::parse(crate::update::tests::RELEASE).unwrap();
+    store.release_floor = installed.release_number;
+    assert_eq!(installed.release_number, 574);
+    assert_eq!(installed.schema_version, 2);
+    assert!(without_download(&store, &installed.commit_sha, installed.clone()).is_none());
+    let next = release(575, b"new bytes");
     let downloaded = check_with(
         &store,
-        &legacy.commit_sha,
+        &installed.commit_sha,
         |_| true,
         || {
             Ok(Channel {
@@ -546,12 +547,12 @@ fn r04_public_558_to_559_then_stale_latest_and_identical_exe_never_cycle() {
     apply(&store, &tx).unwrap();
     store.save(&tx).unwrap();
     confirm_store(&store).unwrap();
-    store.release_floor = 559;
-    assert!(without_download(&store, &next.commit_sha, legacy).is_none());
+    store.release_floor = 575;
+    assert!(without_download(&store, &next.commit_sha, installed).is_none());
     assert!(without_download(&store, &next.commit_sha, next.clone()).is_none());
     let ready = store.updates.child("Ready").unwrap();
     // Keep an older EXE locked by a read-only handle, then retry cleanup.
-    publish(&ready, 558, b"installed version");
+    publish(&ready, 574, b"installed version");
     let lock = ready.read(EXE).unwrap().unwrap();
     assert_eq!(
         prestart_store(&store, &next.commit_sha, false).unwrap(),
@@ -563,7 +564,7 @@ fn r04_public_558_to_559_then_stale_latest_and_identical_exe_never_cycle() {
         Startup::Continue
     );
     assert!(pair(&ready).unwrap().is_none());
-    let identical = publish(&ready, 560, b"new bytes");
+    let identical = publish(&ready, 576, b"new bytes");
     assert_eq!(
         prestart_store(&store, &next.commit_sha, false).unwrap(),
         Startup::Continue
@@ -572,7 +573,7 @@ fn r04_public_558_to_559_then_stale_latest_and_identical_exe_never_cycle() {
     assert!(store.transaction().unwrap().is_none());
     assert!(matches_hash(&store.root, EXE, &next.sha256).unwrap());
     // Local QA also exercises two different builds of the same release.
-    let mut other = release(559, b"alternate");
+    let mut other = release(575, b"alternate");
     other.commit_sha = "c".repeat(40);
     let selected = check_with(
         &store,
